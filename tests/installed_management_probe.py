@@ -415,13 +415,20 @@ def host_maintenance(key: str, old: dict, new: dict, changed: list, events: dict
         last = datetime.fromisoformat(current["start_boundary"])
         delta = (last - first).total_seconds()
         if path == SPP:
+            boundary = current["start_boundary"]
+            # The Windows audit XML used Z in runs 46766725526-1/2, while the live task
+            # export used +00:00 for the very same second. Accept only these two UTC
+            # spellings; keep the identity, audit, exact deadline and XML checks.
+            audit_boundary_digests = {text_digest(boundary)}
+            if boundary.endswith("+00:00"):
+                audit_boundary_digests.add(text_digest(boundary.removesuffix("+00:00") + "Z"))
             if (
                 event["subject_sha256"] != text_digest("S-1-5-20")
                 or first.date() != last.date()
                 or not 0 < abs(delta) <= event["window_seconds"]
                 # Security 4702 contains the new definition. Match its exact deadline to the final
                 # task, whether the licensing service moved that deadline earlier or later.
-                or event.get("new_start_boundary_sha256") != text_digest(current["start_boundary"])
+                or event.get("new_start_boundary_sha256") not in audit_boundary_digests
             ):
                 return None
             field = "Triggers/CalendarTrigger/StartBoundary"
