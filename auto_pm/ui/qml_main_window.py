@@ -66,7 +66,7 @@ from auto_pm.ui.registry import FacadeRegistry
 log = logging.getLogger(__name__)
 
 
-def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
+def run_qml_gui(workspace_root: str, debug: bool = False, control_root: str = "") -> int:
     """启动 QML GUI（V0.9.0 QML 单入口）
 
     初始化 10 个后端 Service + FacadeRegistry + 5 个域 Bridge，加载 main.qml。
@@ -131,7 +131,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     frontmatter_service = spec_center_service.frontmatter_service if spec_center_service else None
 
     # M1 阶段：初始化 FacadeRegistry
-    registry = FacadeRegistry()
+    registry = FacadeRegistry(control_root)
     registry.initialize({
         "project_service": project_service,
         "change_service": change_service,
@@ -229,7 +229,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             new_spec_report_service = new_spec_center_service.report_service if new_spec_center_service else None
             new_frontmatter_service = new_spec_center_service.frontmatter_service if new_spec_center_service else None
 
-            new_registry = FacadeRegistry()
+            new_registry = FacadeRegistry(control_root)
             new_registry.initialize({
                 "project_service": new_project_service,
                 "change_service": new_change_service,

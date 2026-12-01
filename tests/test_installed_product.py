@@ -329,6 +329,8 @@ def timeout_output(stream: bytes | str | None) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=("full", "completion", "release"), default="full")
+    parser.add_argument("--require-release", action="store_true", help="Release acceptance has shipped in the tested history")
     parser.add_argument("--wheel", required=True)
     parser.add_argument("--report-dir", required=True)
     parser.add_argument("--constraints", help="Optional audited pip constraints; does not install its contents")
@@ -341,6 +343,11 @@ def main() -> int:
     constraint_args = ["--constraint", str(constraint)] if constraint else []
     reports.mkdir(parents=True, exist_ok=True)
     source = Path(__file__).resolve().parents[1]
+    full = args.profile == "full"
+    probes = [args.profile] if not full else ["completion"]
+    if full and (args.require_release or Path(__file__).with_name("installed_release_probe.py").is_file()):
+        probes.append("release")
+    print(f"Installed wheel profile {args.profile}, required probes {', '.join(probes)}", flush=True)
     trial = Path(tempfile.mkdtemp(prefix="sw008-installed-", dir=str(reports.parent)))
     assert not trial.is_relative_to(source), "Trial must be outside source checkout"
     workspaces = [trial / "工作空间 甲", trial / "工作空间 乙"]
@@ -524,7 +531,7 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
                       str(Path(__file__).with_name("installed_task_sentinel.py").resolve())]
 
     def windows_registrations(name: str) -> None:
-        if os.name == "nt":
+        if full and os.name == "nt":
             destination = reports / f"windows-{name}.json"
             baseline = ["--baseline", str(reports / "windows-before-install.json")] if name != "before-install" else []
             sentinel = ["--sentinel", str(task_marker)] if hosted_windows else []
@@ -535,12 +542,15 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
     vault_probe = str(Path(__file__).with_name("installed_vault_probe.py").resolve())
     host_vault = [sys.executable, "-I", "-B", "-X", "utf8", vault_probe]
     installed_vault = [str(python), "-I", "-B", "-X", "utf8", vault_probe]
-    vault_prepared = stage("00-prepare-vault-fixtures", [*host_vault, "prepare", str(vault_fixture)])
+    vault_prepared = full and stage("00-prepare-vault-fixtures", [*host_vault, "prepare", str(vault_fixture)])
     vault_before = snapshot(vault_fixture)
-    (reports / "vault-before-install.json").write_text(
-        json.dumps(vault_before, indent=2, ensure_ascii=False), encoding="utf-8")
+    if full:
+        (reports / "vault-before-install.json").write_text(
+            json.dumps(vault_before, indent=2, ensure_ascii=False), encoding="utf-8")
 
     def compare_vault(phase: str) -> None:
+        if not full:
+            return
         current = snapshot(vault_fixture)
         changed = sorted(key for key in current.keys() | vault_before.keys()
                          if current.get(key) != vault_before.get(key))
@@ -556,12 +566,12 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
         vault_prepared = all(locked) and stage("00-vault-enforced-read-only",
                          [*host_vault, "verify-read-only", str(vault_fixture)], category="ENVIRONMENT")
 
-    prepared = stage("00-prepare-management-projects", [*host_probe, "prepare",
+    prepared = full and stage("00-prepare-management-projects", [*host_probe, "prepare",
                      str(management_workspace), str(management_manifest)])
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")
     try:
-        if hosted_windows:
+        if full and hosted_windows:
             stage("00-create-disabled-task", [*sentinel_probe, "create", str(task_marker)],
                   category="ENVIRONMENT", host_environment=True)
         windows_registrations("before-install")
@@ -573,6 +583,14 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
             stage("02-pip-check", [str(python), "-I", "-X", "utf8", "-m", "pip", "check"])
             stage("03-installed-provenance", [str(python), "-I", "-X", "utf8", "-c", PROBE, str(source)])
             stage("04-real-console-help", [str(console), "--help"])
+            for feature in probes:
+                script = Path(__file__).with_name(f"installed_{feature}_probe.py").resolve()
+                evidence = reports / feature
+                evidence.mkdir(exist_ok=True)
+                stage(f"07-{feature}-wheel", [
+                    str(python), "-I", "-B", "-X", "utf8", str(script), str(evidence), str(console),
+                ], 300)
+        if installed and full:
             for index, root in enumerate(workspaces, 1):
                 stage(f"05-{index}-cli-read", [str(console), "--workspace", str(root),
                                               "--control-root", str(root), "project", "list"])
@@ -622,7 +640,8 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
             before_uninstall = manifests()
             if python.is_file():
                 stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
-                stage("08-repeat-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
+                if full:
+                    stage("08-repeat-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
                 stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
                 steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
             unchanged("after-uninstall", before_uninstall)
@@ -639,14 +658,21 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
             stage("10-use-projects-after-removal", [*test_probe, "post-uninstall", str(management_workspace),
                   str(management_manifest), str(retained_manifest)])
         first_failure = next((step["stage"] for step in steps if step["result"] != "PASS"), None)
-        summary = {"wheel": str(wheel), "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+        summary = {"profile": args.profile, "required_probes": probes, "wheel": str(wheel), "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                    "source": str(source), "trial": str(trial), "steps": steps,
                    "first_failure": first_failure,
                    "constraints": str(constraint) if constraint else None,
-                   "limits": ["Acceptance uses synthetic projects and offscreen QML.",
+                   "limits": ["Acceptance uses synthetic fixtures. Only the listed stages ran.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+        if step_summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            outcome = f"Failed at {first_failure}" if first_failure else "Passed"
+            with Path(step_summary).open("a", encoding="utf-8") as stream:
+                stream.write(f"### Installed wheel · {args.profile} · {outcome}\n\n")
+                stream.write("| Stage | Result | Seconds |\n| --- | --- | ---: |\n")
+                for step in steps:
+                    stream.write(f"| {step['stage']} | {step['result']} | {step.get('seconds', '')} |\n")
     return 1 if any(step["result"] != "PASS" for step in steps) else 0
 
 if __name__ == "__main__":

@@ -281,9 +281,13 @@ class ChgParser:
             log.warning("变更单文件为空或读取失败: %s", file_path)
             return ChangeRequest()
 
+        return self.parse_content(content, file_path, get_mtime(file_path))
+
+    def parse_content(self, content: str, file_path: str, mtime: float) -> ChangeRequest:
+        """Parse one stable file snapshot; callers may also validate the planned state before replacement."""
         cr = ChangeRequest(
             file_path=file_path,
-            file_mtime=get_mtime(file_path),
+            file_mtime=mtime,
         )
 
         # 从文件路径提取 domain
@@ -310,7 +314,7 @@ class ChgParser:
             self._parse_impact_analysis(sections["6"], cr)
 
         # 状态确定：优先从 §3.4 "变更状态" 字段读取（流转时写入），回退到 §8 推断
-        explicit_status = self._read_explicit_status(sections.get("3", ""))
+        explicit_status = self.explicit_status(sections.get("3", ""))
         if explicit_status:
             cr.status = cast(ChangeStatus, explicit_status)
             log.debug("状态来源: §3.4 变更状态字段 → %s", explicit_status)
@@ -638,10 +642,11 @@ class ChgParser:
 
     def _extract_project_id_from_content(self, content: str) -> str:
         """从内容中提取项目编号（从§3.0编号与项目表格）"""
-        match = re.search(r"项目编号[|：:]\s*([A-Z]+-\d{4}-\d{3})", content)
+        match = re.search(r"项目编号\s*[|：:]\s*([A-Z]+-\d{4}-\d{3})", content)
         return match.group(1) if match else ""
 
-    def _read_explicit_status(self, section3_text: str) -> str:
+    @staticmethod
+    def explicit_status(section3_text: str) -> str:
         """从 §3.4 申请信息表中读取"变更状态"字段
 
         流转时写入此字段，解析时优先读取，确保状态持久化。

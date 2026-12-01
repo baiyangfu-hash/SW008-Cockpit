@@ -19,6 +19,7 @@ from auto_pm.application.core.pm_closure_service import (
     ClosureCompletionState,
     PmClosureError,
     PmClosureService,
+    recorded_completion,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.project_scanner import ProjectScanner
@@ -88,7 +89,6 @@ _LEDGER_BUSY_MESSAGE = "收尾失败：账本正被占用（只读或被锁）�
 _CLOSE_UNEXPECTED_MESSAGE = "收尾失败：读写账本时出错（详情已写入日志），这次没有写入。" + _CLOSE_NEXT_STEP
 _LEDGER_BUSY_MARKERS = ("readonly", "read-only", "locked", "busy")
 _SYNC_PENDING_NOTE = "验收已记录，变更单与台账尚未同步完成；完成前不会显示为已完成。"
-_SYNC_COMPLETED_NOTE = "已验收并完成变更单与台账同步。"
 _UNVERIFIABLE_REASON = "无法核验验收证据：读取失败，未做任何修复。"
 _REASON_LIMIT = 200
 _LEASE_ENVIRONMENT = "AUTO_PM_EXECUTION_LEASE_TOKEN"
@@ -459,17 +459,13 @@ class PmCockpitService:
             raise PmCockpitError("无法读取该需求，已保留现场。") from error
         if mission.state is MissionState.CLOSED:
             try:
-                closed_by_closure = self._store.has_completed_closure(mission_id)
-            except (ContinuityStoreError, sqlite3.Error, OSError) as error:
-                raise PmCockpitError("无法读取该需求的收口记录，已保留现场。") from error
-            if not closed_by_closure:
-                raise PmCockpitError(
-                    "该需求已关闭，但没有经过收口（没有收口记录）：验收过的文件可能没有并回控制根，请向 PM 说明。"
-                )
+                message = recorded_completion(self._store, mission_id)
+            except PmClosureError as error:
+                raise PmCockpitError(str(error)) from error
             return PmCockpitCompletion(
                 mission_id=mission_id,
                 state=PmCockpitCompletionState.COMPLETED,
-                message=_COMPLETED_MESSAGE,
+                message=message,
             ), ""
         if mission.state is not MissionState.ACCEPTED:
             raise PmCockpitError("该需求尚未验收，不能收尾。")
@@ -624,6 +620,8 @@ class PmCockpitService:
         blocked = self._is_blocked(mission, work, facts.runs_by_work)
         action, next_action = self._next_action(mission, blocked)
         completion_state, completion_note = self._completion(mission)
+        if completion_state is PmCockpitCompletionState.UNVERIFIED:
+            next_action = "请交 PM 核对收口回执"
         return PmCockpitProjectCard(
             project_id=mapping.project_id,
             project_name=self._project_name(mapping),
@@ -643,11 +641,13 @@ class PmCockpitService:
             completion_note=completion_note,
         )
 
-    @staticmethod
-    def _completion(mission: Mission | None) -> tuple[PmCockpitCompletionState, str]:
-        """Completion is a pure function of the Mission state: only CLOSED is complete."""
+    def _completion(self, mission: Mission | None) -> tuple[PmCockpitCompletionState, str]:
         if mission is not None and mission.state is MissionState.CLOSED:
-            return PmCockpitCompletionState.COMPLETED, _SYNC_COMPLETED_NOTE
+            try:
+                note = recorded_completion(self._store, mission.mission_id)
+            except PmClosureError as error:
+                return PmCockpitCompletionState.UNVERIFIED, str(error)
+            return PmCockpitCompletionState.COMPLETED, note
         if mission is not None and mission.state is MissionState.ACCEPTED:
             return PmCockpitCompletionState.PENDING_SYNC, _SYNC_PENDING_NOTE
         return PmCockpitCompletionState.NOT_STARTED, ""

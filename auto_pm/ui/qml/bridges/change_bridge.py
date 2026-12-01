@@ -126,7 +126,7 @@ class ChangeBridge(QObject):
                 return {"success": False, "message": str(e)}
         return {"success": False, "message": "未初始化"}
 
-    @Slot("QVariant", result="QVariant")
+    @Slot("QVariantMap", result="QVariantMap")
     def transitionChange(self, command_dict: dict[str, Any]) -> dict[str, Any]:
         """变更单状态流转（M3 新增）
 
@@ -154,14 +154,17 @@ class ChangeBridge(QObject):
                 )
                 res = self._facade.transition_change(cmd)
                 if res.success and res.payload is not None:
-                    # 失效详情缓存（状态已变）
-                    project_id = command_dict.get("project_id", "")
+                    # Replay may follow another process's successful transition; refresh stale views.
+                    project_id = cmd.project_id
                     cache_key = f"{project_id}:{cmd.change_id}" if project_id else cmd.change_id
                     self._change_detail_cache.pop(cache_key, None)
                     self._change_detail_cache.pop(cmd.change_id, None)
                     self._changes_cache = []
                     self.changesChanged.emit()
-                    return dataclasses.asdict(res.payload)
+                    return {
+                        **dataclasses.asdict(res.payload.change), "success": True,
+                        "message": res.message, "outcome": res.payload.outcome, "receipt": res.payload.receipt,
+                    }
                 return {"success": False, "message": res.message}
             except Exception as e:
                 logger.warning("transitionChange failed: %s", e, exc_info=True)

@@ -31,6 +31,7 @@ class PmCockpitCompletionState(StrEnum):
     """Whether the accepted work has really been closed and synchronised."""
 
     NOT_STARTED = "NOT_STARTED"
+    UNVERIFIED = "UNVERIFIED"
     PENDING_SYNC = "PENDING_SYNC"
     COMPLETED = "COMPLETED"
 

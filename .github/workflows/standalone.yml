@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -27,6 +28,9 @@ jobs:
           cache-dependency-path: |
             requirements/windows-py312.txt
             pyproject.toml
+      - name: Select installed wheel acceptance
+        id: acceptance
+        run: python -I -B -X utf8 tests/select_installed_profile.py
       - name: Build only this repository's wheel
         shell: pwsh
         run: |
@@ -34,8 +38,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m build --wheel --outdir "$env:RUNNER_TEMP/product-wheel" .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install outside source and verify CLI, QML, workspace reads, uninstall
+      - name: Verify installed wheel (${{ steps.acceptance.outputs.profile }})
         shell: pwsh
+        env:
+          ACCEPTANCE_PROFILE: ${{ steps.acceptance.outputs.profile }}
+          REQUIRE_RELEASE_PROBE: ${{ steps.acceptance.outputs.require_release }}
         run: |
           $wheels = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/product-wheel" -Filter '*.whl')
           if ($wheels.Count -ne 1) { throw "Expected exactly one product wheel, got $($wheels.Count)" }
@@ -43,7 +50,9 @@ jobs:
           if (Test-Path -LiteralPath "requirements/windows-py312.txt") {
             $constraintArgs = @("--constraints", (Resolve-Path -LiteralPath "requirements/windows-py312.txt").Path)
           }
-          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" @constraintArgs
+          $acceptanceArgs = @("--profile", $env:ACCEPTANCE_PROFILE)
+          if ($env:REQUIRE_RELEASE_PROBE -eq "true") { $acceptanceArgs += "--require-release" }
+          python -I -X utf8 tests/test_installed_product.py @acceptanceArgs --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" @constraintArgs
           exit $LASTEXITCODE
       - name: Preserve diagnostic evidence
         if: always()

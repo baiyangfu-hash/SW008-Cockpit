@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -148,6 +149,18 @@ class ClosureCompletionReceipt(BaseModel):
     mission_id: str = Field(min_length=1)
     mission_state: MissionState
     pending_reason: str | None = None
+
+
+def recorded_completion(store: ContinuityStore, mission_id: str) -> str:
+    """Describe the existing closure only after verifying its receipt, without repeating closure effects."""
+    try:
+        payload = store.completed_closure_receipt(mission_id)
+        if payload is None:
+            raise PmClosureError("需求已关闭，但缺少收口回执；请交 PM 核对验收文件和变更台账。")
+        receipt = ClosureCompletionReceipt.model_validate(payload)
+    except (ContinuityStoreError, sqlite3.Error, OSError, ValueError) as error:
+        raise PmClosureError("需求已关闭，收口回执无法核验；请交 PM 核对验收文件和变更台账。") from error
+    return f"已验收并完成台账同步。已有收口回执 {receipt.closure_id}。"
 
 
 class PmClosureService:
