@@ -270,6 +270,21 @@ def post_uninstall(root: Path, evidence: Path, retained: Path) -> None:
         assert git(repo, "show", "HEAD:notes.txt").strip() == "edited after removal"
 
 
+def changed_windows_registrations(before: dict, after: dict) -> list[str]:
+    def comparable(section: str, snapshot: dict) -> dict | None:
+        record = snapshot.get(section)
+        if record and section.startswith(("HKCU-", "HKLM-")) and record.get("count") == 0:
+            # An empty Run/RunOnce key cannot launch a program. Preserve its raw presence in evidence.
+            return {field: value for field, value in record.items() if field != "present"}
+        return record
+
+    return sorted(
+        key
+        for key in before.keys() | after.keys()
+        if comparable(key, before) != comparable(key, after)
+    )
+
+
 def windows_state(report: Path, baseline: Path | None) -> None:
     """Compare registration definitions only. Never persist task actions or registry contents."""
     import ctypes
@@ -346,9 +361,7 @@ ConvertTo-Json -InputObject $rows.ToArray() -Compress
     report.write_text(json.dumps(result, indent=2), encoding="utf-8")
     if baseline is not None:
         before = json.loads(baseline.read_text(encoding="utf-8"))
-        changed = [
-            key for key in result.keys() | before.keys() if result.get(key) != before.get(key)
-        ]
+        changed = changed_windows_registrations(before, result)
         assert not changed, f"Windows registrations changed: {changed}"
 
 
