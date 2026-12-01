@@ -11,15 +11,20 @@ invents an approval.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 from auto_pm.contracts.decision_package import is_canonical_decision_id
 from auto_pm.contracts.user_evidence import user_evidence_problem
+
+if TYPE_CHECKING:
+    from auto_pm.contracts.continuity import CheckpointItem
 
 PROJECT_ID = "SW-2026-008"
 CHANGE_WALK = ("draft", "submitted", "under_review", "approved", "implementing")
@@ -42,6 +47,7 @@ class LedgerPort(Protocol):
     def work_state(self, work_id: str) -> str | None: ...
     def run_state(self, run_id: str) -> str | None: ...
     def checkpoint_exists(self, checkpoint_id: str) -> bool: ...
+    def read_checkpoint(self, checkpoint_id: str) -> CheckpointItem | None: ...
     def ensure_station(self, path: Path) -> None: ...
     def cleanup_station(self, path: Path) -> str: ...
 
@@ -278,19 +284,172 @@ def close_books(plan: DeployPlan, port: LedgerPort, *, change_id: str, evidence:
     return books
 
 
-def write_receipt(plan: DeployPlan, *, change_id: str, backup: str, entry_sha256: str, checks_sha256: str, rollback_command: str) -> Path:
-    """The receipt of a finished deploy: every identifier and checksum a later reader needs, and the one command that undoes the switch."""
+def original_checkpoint_checks(
+    plan: DeployPlan, checkpoint: CheckpointItem | None, *, entry_sha256: str
+) -> str:
+    """Read the self-check digest actually recorded at closure of this release and manifest entry."""
+    if (
+        checkpoint is None
+        or checkpoint.checkpoint_id != plan.checkpoint_id
+        or checkpoint.run_id != plan.run_id
+    ):
+        raise LedgerError("找不到属于本次发布 Run 的原始检查点")
+    if not re.fullmatch(r"[0-9a-f]{64}", entry_sha256):
+        raise LedgerError("原清单条目的 SHA-256 无效")
+    evidence = list(checkpoint.evidence)
+    manifest = (
+        f"release={plan.release_id} commit={plan.commit} manifest_entry_sha256={entry_sha256}"
+    )
+    confirmation = f"confirmation {plan.confirm_ref}"
+    for expected in (manifest, confirmation):
+        if evidence.count(expected) != 1:
+            raise LedgerError("原检查点与发布计划的清单条目、提交或确认引用不一致")
+        evidence.remove(expected)
+    match = (
+        re.fullmatch(r"post_checks sha256=([0-9a-f]{64})", evidence[0])
+        if len(evidence) == 1
+        else None
+    )
+    if not match:
+        raise LedgerError("原检查点缺少唯一、完整的发布自检摘要")
+    return match.group(1)
 
-    receipt = {
-        "release": plan.release_id, "commit": plan.commit, "previous": plan.old_release, "manifest_entry_sha256": entry_sha256,
-        "pointer_backup": backup, "checkpoint": plan.checkpoint_id, "run": f"{plan.run_id} SUCCEEDED", "work": f"{plan.work_id} CLOSED",
-        "change": f"{change_id} completed", "decision": plan.decision_id, "post_checks_sha256": checks_sha256,
-        "rollback_command": rollback_command, "confirmation": plan.confirm_ref, "closed_at": datetime.now(UTC).isoformat(timespec="seconds"),
+
+def _evidence_object(path: Path) -> dict:
+    def unique(items: list[tuple]) -> dict:
+        result = dict(items)
+        if len(result) != len(items):
+            raise ValueError("重复字段")
+        return result
+
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("缺少独立的证据文件")
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
+        if not isinstance(data, dict):
+            raise ValueError("证据格式无效")
+        return data
+    except (OSError, ValueError) as error:
+        raise LedgerError(f"无法核实发布证据 {path.name}：{error}") from error
+
+
+def _receipt_fields(
+    plan: DeployPlan,
+    *,
+    change_id: str,
+    backup: str,
+    entry_sha256: str,
+    checks_sha256: str,
+    rollback_command: str,
+) -> dict:
+    state = _evidence_object(plan.state_file)
+    for key, expected in {
+        "release": plan.release_id,
+        "commit": plan.commit,
+        "old_release": plan.old_release,
+        "decision_id": plan.decision_id,
+        "change_id": change_id,
+        "confirmation": plan.confirm_ref,
+        "approver": plan.approver,
+        "backup": backup,
+    }.items():
+        if state.get(key) != expected or not expected:
+            raise LedgerError(f"原发布状态与计划的 {key} 不一致")
+    approval = state.get("approval_confirmation", plan.confirm_ref)
+    if not isinstance(approval, str) or user_evidence_problem(approval):
+        raise LedgerError("原发布状态缺少有效审批引用")
+    if not all(re.fullmatch(r"[0-9a-f]{64}", h) for h in (entry_sha256, checks_sha256)):
+        raise LedgerError("发布清单条目或原检查点自检摘要无效")
+    return {
+        "release": plan.release_id,
+        "commit": plan.commit,
+        "previous": plan.old_release,
+        "manifest_entry_sha256": entry_sha256,
+        "pointer_backup": backup,
+        "checkpoint": plan.checkpoint_id,
+        "run": f"{plan.run_id} SUCCEEDED",
+        "work": f"{plan.work_id} CLOSED",
+        "change": f"{change_id} completed",
+        "decision": plan.decision_id,
+        "post_checks_sha256": checks_sha256,
+        "rollback_command": rollback_command,
+        "confirmation": plan.confirm_ref,
         "not_authorized": ["merge to main", "database rollback"],
     }
-    plan.evidence_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _check_receipt_file(path: Path, expected: dict) -> Path:
+    actual = _evidence_object(path)
+    closed_at = actual.pop("closed_at", None)
+    try:
+        closed = datetime.fromisoformat(closed_at)
+        if closed.tzinfo is None or closed > datetime.now(UTC):
+            raise ValueError("收口时间无效")
+    except (TypeError, ValueError) as error:
+        raise LedgerError("原发布回执缺少有效收口时间") from error
+    if actual != expected:
+        raise LedgerError("原发布回执与清单、确认引用或原检查点不一致")
+    return path
+
+
+def verify_receipt(
+    plan: DeployPlan,
+    *,
+    change_id: str,
+    backup: str,
+    entry_sha256: str,
+    checks_sha256: str,
+    rollback_command: str,
+) -> Path:
+    """Validate the existing receipt using evidence already verified against the ledger."""
+    expected = _receipt_fields(
+        plan,
+        change_id=change_id,
+        backup=backup,
+        entry_sha256=entry_sha256,
+        checks_sha256=checks_sha256,
+        rollback_command=rollback_command,
+    )
+    return _check_receipt_file(plan.evidence_dir / "receipt.json", expected)
+
+
+def write_receipt(
+    plan: DeployPlan,
+    *,
+    change_id: str,
+    backup: str,
+    entry_sha256: str,
+    checks_sha256: str,
+    rollback_command: str,
+) -> Path:
+    """Publish a complete receipt once. Racing or later retries must agree with the original."""
+    expected = _receipt_fields(
+        plan,
+        change_id=change_id,
+        backup=backup,
+        entry_sha256=entry_sha256,
+        checks_sha256=checks_sha256,
+        rollback_command=rollback_command,
+    )
     path = plan.evidence_dir / "receipt.json"
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    if os.path.lexists(path):
+        return _check_receipt_file(path, expected)
+    receipt = {**expected, "closed_at": datetime.now(UTC).isoformat(timespec="seconds")}
+    staging = path.with_name(f".receipt-{uuid4().hex}.tmp")
+    stream = staging.open("x", encoding="utf-8")
+    try:
+        with stream:
+            stream.write(json.dumps(receipt, ensure_ascii=False, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            if os.name == "nt":
+                # Windows rename publishes atomically and refuses an existing destination.
+                os.rename(staging, path)
+            else:
+                os.link(staging, path)
+        except FileExistsError:
+            return _check_receipt_file(path, expected)
+    finally:
+        staging.unlink(missing_ok=True)
     return path

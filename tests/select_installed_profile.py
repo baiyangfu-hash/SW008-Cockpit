@@ -33,7 +33,13 @@ RELEASE = {
     "auto_pm/application/core/release_ship.py",
     "auto_pm/application/core/release_wiring.py",
     "auto_pm/ui/cli/release.py",
-    "tests/unit_portable/test_release_recovery.py",
+    "tests/release_recovery_fixture.py",
+    "tests/unit_portable/test_release_recovery_deploy.py",
+    "tests/unit_portable/test_release_recovery_gate.py",
+    "tests/unit_portable/test_release_recovery_pointers.py",
+    "tests/unit_portable/test_release_recovery_prepared.py",
+    "tests/unit_portable/test_release_recovery_receipt.py",
+    "tests/unit_portable/test_release_recovery_status.py",
     "tests/installed_release_probe.py",
 }
 

@@ -89,8 +89,30 @@ $cockpit = "$app\Scripts\auto-pm.exe"
 & "$app\Scripts\python.exe" -m pip uninstall -y auto-pm
 ```
 
+## 核对发布中断后的状态
+
+将 `$controlRoot` 设为发布容器所属的控制根，先查看当前和上一版的配置指针、待续办的候选、原回退目标及收口回执。
+
+```powershell
+& $cockpit --control-root $controlRoot release status --json
+```
+
+如需确认该容器的启动器此刻会加载哪个版本，可在你信任的治理控制根显式运行下一条命令。它会启动该根中已提交的 `main.py`。如果容器、启动器或版本身份无法核实，请保留输出中的原因。
+
+```powershell
+& $cockpit --control-root $controlRoot release status --probe --json
+```
+
+将 `$commit` 设为候选提交，检查云端门禁和审计签字。这一步会将下载的判决存入候选证据目录。下载超时或证据缺失时，命令会说明卡住的位置和重试方式。
+
+```powershell
+& $cockpit --control-root $controlRoot release ship $commit --check-only --json
+```
+
+恢复同一次发布时，先核对候选的原确认引用、备份及实际生效版本，再按状态输出选择续办或回退。普通 wheel 用户可独立安装和卸载产品。上述命令面向维护发布容器的人员。
+
 ## 验证范围
 
-GitHub Actions 在新的 Windows runner 上构建 wheel，再从源码目录外运行已安装的 CLI 和 QML 工作台。测试使用合成工程核对工作空间切换、同名工程的账本隔离、暂停与恢复、旧 Git 钩子的停用，以及卸载后继续提交。验收还对照 Windows 启动项、计划任务和用户配置。每次运行保存结果与构建产物。
+GitHub Actions 在新的 Windows runner 上构建 wheel，再从源码目录外运行已安装的 CLI 和 QML 工作台。测试使用合成工程核对工作空间切换、同名工程的账本隔离、暂停与恢复、旧 Git 钩子的停用，以及卸载后继续提交。全量验收还核对共享规范库、重复完工回执、Windows 启动项、计划任务及用户配置。发布恢复专项在临时容器内模拟门禁下载和进程中断，逐次启动合成版本，核对实际加载路径、指针、备份与收口回执。旧发布器、门禁服务和现场部署环境由合成样例替代。每次运行保存所选范围、结果和构建产物。
 
 [Windows 验证记录](https://github.com/baiyangfu-hash/SW008-Cockpit/actions/workflows/standalone.yml) · [架构评估](docs/architecture-assessment.md)

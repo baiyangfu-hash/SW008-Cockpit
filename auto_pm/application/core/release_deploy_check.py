@@ -19,7 +19,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from auto_pm.application.core.gate_run_service import GROUPS
 from auto_pm.application.core.release_consistency import check_release_consistency
@@ -27,6 +27,11 @@ from auto_pm.contracts.user_evidence import is_user_confirmation
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.ledger_binding import LedgerBindingError, read_ledger_binding
 from auto_pm.infrastructure.process_probe import windows_command_lines
+
+if TYPE_CHECKING:
+    from auto_pm.application.core.release_ledger import DeployPlan
+    from auto_pm.contracts.continuity import CheckpointItem
+
 
 PROJECT_DIR = "01_Project自动化项目管理/Python自动化项目总库/02_在研项目/SW-2026-008_auto-pm_自动化项目管理工具"
 CONTAINER = Path("00_Infrastructure") / "auto_pm"
@@ -65,6 +70,7 @@ class Preflight:
     checks: list[Check] = field(default_factory=list)
     resume_from: str = ""
     active_release: str = ""
+    resume_phase: str = ""
     resume_after_switch: bool = False
     resume_confirmation: str = ""
     resume_approver: str = ""
@@ -84,6 +90,7 @@ class Preflight:
             "ok": self.ok,
             "commit": self.commit,
             "release_id": self.release_id,
+            "resume_phase": self.resume_phase,
             "resume_after_switch": self.resume_after_switch,
             "resume_from": self.resume_from,
             "checks": [{"name": c.name, "status": c.status, "detail": c.detail} for c in self.checks],
@@ -156,154 +163,209 @@ def _check_commit(root: Path, spec: str, report: Preflight) -> None:
     report.add("已在主线上", UNVERIFIED, "找不到 origin/main 或 main，没法判断")
 
 
-def check_release_slot(root: Path, report: Preflight) -> None:
+def original_pointers(state: dict[str, Any]) -> dict[str, str] | None:
+    keys = {"active_release.json": "original_active_sha256", "previous_release.json": "original_previous_sha256"}
+    if not any(field in state for field in keys.values()):
+        return None  # Older interrupted attempts can still establish their origin through a complete backup.
+    return {slot: str(state.get(field, "")) for slot, field in keys.items()}
+
+
+def check_release_slot(root: Path, report: Preflight, *, verify_trees: bool = True) -> None:
+    """Read actual pointers and evidence. Status can omit the separate launcher/installed-code preflight."""
+    root = Path(root)
     base = root / CONTAINER
     manifest = _json(base / "deployment_manifest.json")
     if manifest is None or not isinstance(manifest.get("releases"), dict):
-        report.add("发布槽位空闲", FAIL, "读不出 deployment_manifest.json（不是控制根或清单坏了）")
+        report.add("发布槽位", FAIL, "读不出 deployment_manifest.json，请核对控制根和清单")
         return
-    if not report.release_id:
-        report.add("发布槽位空闲", FAIL, "读不出该提交的 pyproject 版本，算不出发布号")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", report.release_id):
+        report.add("发布槽位", FAIL, "无法确认安全的发布号，请核对提交的 pyproject 版本")
         return
-    installed = manifest["releases"].get(report.release_id)
+    entries = manifest["releases"]
+    installed = entries.get(report.release_id)
     folder = base / "releases" / report.release_id
-    if report.release_id not in manifest["releases"] and not folder.exists():
-        report.add("发布槽位空闲", PASS, report.release_id)
+    evidence = root / ".auto-pm" / "reports" / f"{EVIDENCE_PREFIX}{report.release_id}"
+    absent = report.release_id not in entries and not os.path.lexists(folder)
+    if absent:
+        if os.path.lexists(evidence / "receipt.json"):
+            report.add("发布槽位", FAIL, "已有收据，但候选载荷或清单缺失，请对照原发布记录")
+            return
+        if not os.path.lexists(evidence / "state.json"):
+            report.add("发布槽位", PASS, report.release_id)
+            return
+    elif not isinstance(installed, dict) or installed.get("source_commit") != report.commit or not folder.is_dir():
+        report.add("发布槽位", FAIL, "候选目录、清单条目与提交不一致，请核对载荷及原构建记录")
         return
-    if isinstance(installed, dict) and installed.get("source_commit") == report.commit and folder.is_dir():
-        if _switched_release(root, base, report):
-            good, detail = exact_tree_ok(base, report.release_id)
-            report.add("已装候选逐文件校验", PASS if good else FAIL, detail)
-            report.add("发布槽位空闲", PASS if good else FAIL, f"{report.release_id} 仅续办原发布的切换后收口")
+    try:
+        _recover_release(root, report, evidence, installed)
+    except (OSError, ValueError, RuntimeError) as exc:
+        report.add("原发布证据", FAIL, f"无法核实 {report.release_id}：{exc}")
+        return
+    if verify_trees and not absent:
+        good, detail = exact_tree_ok(base, report.release_id)
+        report.add("已装候选逐文件校验", PASS if good else FAIL, detail)
+        if not good:
+            report.resume_phase = ""
             return
-        if original := _rolled_back_release(root, base, report):
-            good, detail = exact_tree_ok(base, report.release_id)
-            report.add("已装候选逐文件校验", PASS if good else FAIL, detail)
-            if good:
-                report.resume_from = original
-                report.add("发布槽位空闲", PASS, f"{report.release_id} 可续办已回退的发布，复用已装载荷")
-            return
-    report.add("发布槽位空闲", FAIL, f"{report.release_id} 已存在，未核实为同一次回退后的可续办发布")
+    report.add("发布槽位", PASS, f"{report.release_id} 已核对原发布记录（{report.resume_phase}）")
 
 
+def _read_release_books(root: Path, plan: DeployPlan) -> tuple[str, str, CheckpointItem | None]:
+    """Bind the original Work, Run, checkout and checkpoint to this specific approved release."""
+    store = ContinuityStore(root)
+    try:
+        work, run = store.get_work(plan.work_id), store.find_run(plan.run_id)
+        if (
+            work.work_id != plan.work_id or work.subject_project_id != "SW-2026-008"
+            or work.authorization_ref != plan.decision_id or work.owner != plan.owner
+            or work.read_only or not set(plan.paths) <= set(work.scope_paths)
+            or run is None or run.run_id != plan.run_id or run.work_id != plan.work_id
+            or run.executor_id != plan.owner or not set(plan.paths) <= set(run.owned_paths)
+            or Path(run.worktree_path).resolve() != plan.station.resolve()
+        ):
+            raise ValueError("原发布 Work/Run 的身份、授权、范围或工位不符，请核对原账目")
+        checkpoint = store.latest_checkpoint(plan.run_id)
+        if checkpoint is not None and (checkpoint.checkpoint_id != plan.checkpoint_id or checkpoint.run_id != plan.run_id):
+            raise ValueError("原 Run 的检查点与本次发布不符")
+        return str(work.state), str(run.state), checkpoint
+    finally:
+        store.close_read_snapshot()
 
-def _switched_release(root: Path, base: Path, report: Preflight) -> bool:
-    """Admit only the original, still-active deploy with verified evidence and no finished receipt."""
+
+def _recover_release(root: Path, report: Preflight, evidence: Path, installed: dict[str, Any] | None) -> None:
     from auto_pm.application.core import release_ops
+    from auto_pm.application.core.release_ledger import (
+        DeployPlan,
+        original_checkpoint_checks,
+        verify_receipt,
+    )
     from auto_pm.domain.change.change_service import ChangeService
 
-    evidence = root / ".auto-pm" / "reports" / f"{EVIDENCE_PREFIX}{report.release_id}"
     state = _json(evidence / "state.json") or {}
-    if (evidence / "receipt.json").exists():
-        return False
     confirmation = state.get("confirmation")
-    approval_confirmation = state.get("approval_confirmation", confirmation)
-    old = state.get("old_release")
-    approver = state.get("approver")
-    change_id = state.get("change_id")
-    decision_id = state.get("decision_id")
+    approval = state.get("approval_confirmation", confirmation)
+    old, approver = state.get("old_release"), state.get("approver")
+    change_id, decision_id = state.get("change_id"), state.get("decision_id")
     if (
         state.get("release") != report.release_id or state.get("commit") != report.commit
         or not isinstance(old, str) or not old or old == report.release_id
         or not isinstance(confirmation, str) or not is_user_confirmation(confirmation)
-        or not isinstance(approval_confirmation, str) or not is_user_confirmation(approval_confirmation)
-        or not isinstance(approver, str) or not approver
+        or not isinstance(approval, str) or not is_user_confirmation(approval)
+        or not isinstance(approver, str) or not approver.strip()
         or not isinstance(change_id, str) or not re.fullmatch(r"CHG-SCPT-\d{4}-\d+", change_id)
-        or not isinstance(decision_id, str) or not re.fullmatch(r"DEC-\d{8}-D" + report.commit[:7].upper(), decision_id)
+        or not isinstance(decision_id, str) or not re.fullmatch(r"DEC-\d{8}-D" + re.escape(report.commit[:7].upper()), decision_id)
     ):
-        return False
+        raise ValueError("原 state.json 中的发布、提交、变更单或用户批准信息不完整，请核对原证据目录")
+    paths = tuple((CONTAINER / name).as_posix() for name in (
+        "deployment_manifest.json", "active_release.json", "previous_release.json", f"releases/{report.release_id}"
+    ))
     decision = _json(root / ".auto-pm" / "decisions" / f"{decision_id}.json") or {}
-    paths = [
-        (CONTAINER / name).as_posix()
-        for name in (f"releases/{report.release_id}", "active_release.json", "previous_release.json", "deployment_manifest.json")
-    ]
     if (
         decision.get("decision_id") != decision_id or decision.get("change_id") != change_id
         or decision.get("project_id") != "SW-2026-008" or decision.get("decision_conclusion") != "approved"
         or decision.get("approver") != approver or not isinstance(decision.get("approved_files"), list)
         or any(path not in decision["approved_files"] for path in paths)
     ):
-        return False
+        raise ValueError("原 Decision 与变更单、批准人或四个已授权发布路径不一致，请核对原批准记录")
+    change = ChangeService(str(root)).get_change_request(change_id, project_id="SW-2026-008")
+    if change is None or change.change_number != change_id or change.project_id != "SW-2026-008":
+        raise ValueError("找不到同一项目的原变更单，请核对原账本")
+    references = {item.strip() for item in str(change.references or "").split(";")}
+    if not {f"RELEASE={report.release_id}", f"COMMIT={report.commit}", f"PREVIOUS={old}", approval} <= references:
+        raise ValueError("变更单的发布号、提交、旧版本或用户确认不符，请核对原变更单")
+
+    plan = DeployPlan(report.release_id, old, report.commit, confirmation, approver, paths,
+                      root / ".auto-pm" / "worktrees" / f"deploy-{report.release_id}", evidence, decision_id=decision_id)
+    work_state, run_state, checkpoint = _read_release_books(root, plan)
+    open_books = (work_state, run_state, change.status) == ("IN_PROGRESS", "RUNNING", "implementing") and checkpoint is None
+    receipt = evidence / "receipt.json"
+    rollback_ref = state.get("rollback_intent") or (state.get("rolled_back_with") if state.get("backup") == "" else "")
+    if installed is None and rollback_ref:
+        raise ValueError("已有回退记录，但候选载荷与清单缺失，不能重建")
+    if rollback_ref:
+        if not open_books:
+            raise ValueError("回退后的再次切换需要原 Work/Run 仍在实施中，且没有收口检查点")
+        if not isinstance(rollback_ref, str) or rollback_ref != confirmation or not is_user_confirmation(rollback_ref):
+            raise ValueError("原回退记录与用户确认不一致")
+        backup_name = state.get("rollback_backup") or state.get("backup")
+        if backup_name:
+            if not isinstance(backup_name, str):
+                raise ValueError("回退记录缺少可核实的备份路径")
+            previous_backup = Path(backup_name)
+            if previous_backup.resolve().parent != evidence.resolve():
+                raise ValueError("原回退备份不属于本次发布")
+            # Older backups may predate the origin fingerprints. The original, checked backup is still authoritative.
+            release_ops._check_backup_sums(previous_backup)
+            expected = original_pointers(state) or {slot: _sha256(previous_backup / slot) for slot in release_ops.POINTERS}
+            if any(_sha256(previous_backup / slot) != expected[slot] for slot in release_ops.POINTERS):
+                raise ValueError("回退备份的原始指针与发布状态记录不符")
+            if release_ops.pointer_release(previous_backup, "active_release.json") != old:
+                raise ValueError("原回退备份的活动版本不符，请核对原指针")
+            report.resume_from, report.resume_change_id, report.resume_backup = old, change_id, str(previous_backup)
+            if release_ops.pointer_fingerprints(root) != expected:
+                report.resume_phase = "rollback_pending"
+                raise ValueError(f"原回退尚未恢复两个指针，请用 release rollback 和原备份 {previous_backup} 完成回退")
+        if (release_ops.pointer_release(root / CONTAINER, "active_release.json") != old
+            or release_ops.pointer_release(root / CONTAINER, "previous_release.json") == report.release_id):
+            raise ValueError("回退后的有效版本与原确认不一致，请核对原始备份")
+        report.resume_phase, report.resume_from, report.resume_approver, report.resume_change_id = "rolled_back", old, approver, change_id
+        if receipt.exists() or change.status != "implementing":
+            raise ValueError("原指针已恢复，原发布账目已进入收口；请保留原收据，核对账目后再决定新发布")
+        return
+
     backup_value = state.get("backup")
     if not isinstance(backup_value, str) or not backup_value:
-        return False
+        raise ValueError("state.json 缺少本次发布的指针备份位置")
     backup = Path(backup_value)
-    try:
-        if not backup.resolve().is_relative_to(evidence.resolve()) or backup.resolve() == evidence.resolve():
-            return False
-        release_ops._check_backup_sums(backup)
-        older = release_ops.pointer_release(backup, "previous_release.json")
-        if (
-            release_ops.pointer_release(backup, "active_release.json") != old or not older
-            or release_ops.pointer_release(base, "active_release.json") != report.release_id
-            or release_ops.pointer_release(base, "previous_release.json") != old
-        ):
-            return False
-    except (OSError, ValueError, release_ops.ReleaseOpsError):
-        return False
-    change = ChangeService(str(root)).get_change_request(change_id, project_id="SW-2026-008")
-    if change is None or str(change.status) not in ("implementing", "pending_acceptance", "accepting", "completed"):
-        return False
-    references = {item.strip() for item in str(change.references or "").split(";")}
-    if not {f"RELEASE={report.release_id}", f"COMMIT={report.commit}", f"PREVIOUS={old}", approval_confirmation} <= references:
-        return False
+    if not backup.is_absolute() or backup.resolve().parent != evidence.resolve() or evidence.resolve().parent != (root / ".auto-pm" / "reports").resolve():
+        raise ValueError("指针备份不在本次发布的证据目录内")
+    if installed is None:
+        container = root / CONTAINER
+        if (os.path.lexists(backup) or change.status != "implementing"
+                or release_ops.pointer_fingerprints(root) != original_pointers(state)
+                or release_ops.pointer_release(container, "active_release.json") != old
+                or release_ops.pointer_release(container, "previous_release.json") != state.get("original_previous_release")):
+            raise ValueError("候选尚未安装，但备份、原指针或变更单无法证明本次发布仍可构建")
+        phase = "prepared"
+    else:
+        phase = release_ops.switch_phase(root, report.release_id, old, backup, original_pointers=original_pointers(state), commit=report.commit)
+    if phase == "before_switch":
+        phase = "installed"
+    if phase not in ("prepared", "installed", "partial_switch", "switched"):
+        raise ValueError("无法识别本次发布指针的切换阶段")
+    if phase != "switched" and not open_books:
+        raise ValueError("指针尚未切换，但原 Work/Run、变更单或检查点并非实施中状态，请核对账目")
+    entry_sha, checks_sha = "", ""
+    if phase == "switched":
+        if checkpoint is None:
+            if not open_books:
+                raise ValueError("原 Work/Run 或变更单已开始收口，但没有本次发布检查点")
+        else:
+            if (run_state not in ("RUNNING", "VERIFYING", "SUCCEEDED")
+                    or work_state not in ("IN_PROGRESS", "VERIFYING", "ACCEPTED", "CLOSED")
+                    or (run_state != "SUCCEEDED" and work_state != "IN_PROGRESS")
+                    or change.status not in ("implementing", "pending_acceptance", "accepting", "completed")
+                    or (change.status != "implementing" and work_state != "CLOSED")):
+                raise ValueError("原检查点与 Work/Run 或变更单的收口次序不符，请核对原账目")
+            entry_sha = hashlib.sha256(json.dumps(installed, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+            checks_sha = original_checkpoint_checks(plan, checkpoint, entry_sha256=entry_sha)
+    older = release_ops.pointer_release(backup if backup.exists() else root / CONTAINER, "previous_release.json")
+    if not older or state.get("original_previous_release", older) != older:
+        raise ValueError("原上一版本与指针证据不符，请核对原始备份")
+    if receipt.exists():
+        if phase != "switched" or change.status != "completed":
+            raise ValueError("存在完工收据，但当前指针或变更单未证明该候选为已完成的现役发布")
+        verify_receipt(plan, change_id=change_id, backup=str(backup), entry_sha256=entry_sha,
+                       checks_sha256=checks_sha, rollback_command=f"main.py release rollback {backup}")
+        phase = "completed"
+    report.resume_phase = phase
     report.resume_from = old
-    report.resume_after_switch = True
+    report.resume_after_switch = phase in ("switched", "completed")
     report.resume_confirmation = confirmation
     report.resume_approver = approver
     report.resume_change_id = change_id
     report.resume_backup = str(backup)
     report.resume_older = older
-    return True
-
-
-def _rolled_back_release(root: Path, base: Path, report: Preflight) -> str:
-    """An occupied slot is reusable only with the original approval and recorded rollback."""
-    from auto_pm.domain.change.change_service import ChangeService
-
-    evidence = root / ".auto-pm" / "reports" / f"{EVIDENCE_PREFIX}{report.release_id}"
-    state = _json(evidence / "state.json") or {}
-    failed_ref = state.get("rolled_back_with")
-    if (
-        not isinstance(failed_ref, str)
-        or not is_user_confirmation(failed_ref)
-        or state.get("backup") != ""
-        or (evidence / "receipt.json").exists()
-    ):
-        return ""
-    change_id = state.get("change_id")
-    decision_id = state.get("decision_id")
-    if not isinstance(change_id, str) or not re.fullmatch(r"CHG-SCPT-\d{4}-\d+", change_id):
-        return ""
-    if not isinstance(decision_id, str) or not re.fullmatch(r"DEC-\d{8}-D" + report.commit[:7].upper(), decision_id):
-        return ""
-    decision = _json(root / ".auto-pm" / "decisions" / f"{decision_id}.json") or {}
-    approved_paths = (
-        CONTAINER / "releases" / report.release_id,
-        CONTAINER / "deployment_manifest.json",
-        CONTAINER / "active_release.json",
-        CONTAINER / "previous_release.json",
-    )
-    approved_files = decision.get("approved_files")
-    if (
-        decision.get("decision_id") != decision_id
-        or decision.get("change_id") != change_id
-        or decision.get("project_id") != "SW-2026-008"
-        or decision.get("decision_conclusion") != "approved"
-        or not isinstance(approved_files, list)
-        or any(path.as_posix() not in approved_files for path in approved_paths)
-    ):
-        return ""
-    active = str((_json(base / "active_release.json") or {}).get("release_id") or "")
-    previous = (_json(base / "previous_release.json") or {}).get("release_id")
-    if not active or report.release_id in (active, previous):
-        return ""
-    change = ChangeService(str(root)).get_change_request(change_id, project_id="SW-2026-008")
-    if change is None or str(change.status) != "implementing":
-        return ""
-    references = {item.strip() for item in str(change.references or "").split(";")}
-    expected = {f"RELEASE={report.release_id}", f"COMMIT={report.commit}", f"PREVIOUS={active}"}
-    return active if expected <= references else ""
 
 
 def _check_pointers(base: Path, report: Preflight) -> list[str]:
@@ -636,22 +698,215 @@ def preflight(
     return report
 
 
-def status(root: Path) -> dict[str, Any]:
-    """``release status``: what is configured, what is installed, and the latest deploy receipt on disk.  Read-only."""
+def _require_committed_launcher(root: Path, relative: Path) -> None:
+    """Check regular launcher source against HEAD, allowing the normal CRLF checkout conversion."""
+    from auto_pm.infrastructure.control_root_guard import (
+        clean_git_environment,
+        require_safe_workspace_path,
+    )
 
-    root = Path(root)
+    file = require_safe_workspace_path(root, relative, label="启动器")
+    if not file.is_file():
+        raise ValueError(f"缺少启动器文件 {relative}")
+    # Read blob bytes directly. Git worktree filters are user-defined commands.
+    blob = subprocess.run(
+        ["git", "-C", str(root), "cat-file", "blob", f"HEAD:{relative.as_posix()}"],
+        capture_output=True, env=clean_git_environment(), timeout=GIT_TIMEOUT_SECONDS, check=False,
+    )
+    if blob.returncode or blob.stdout.replace(b"\r\n", b"\n") != file.read_bytes().replace(b"\r\n", b"\n"):
+        raise ValueError(f"{relative} 未受 HEAD 跟踪或内容与 HEAD 不同")
+
+
+def _status_runtime(root: Path, active: str | None, releases: list[str], probe: bool) -> dict[str, Any]:
+    """Identify the current process, or the selected controlled launcher on explicit request."""
+    from auto_pm.application.core import release_wiring
+    from auto_pm.application.core.workspace_context_service import (
+        WorkspaceContextError,
+        WorkspaceContextService,
+    )
+    from auto_pm.infrastructure.control_root_guard import (
+        ControlRootGuardError,
+        require_control_root,
+        require_safe_workspace_path,
+    )
+
+    launcher = root / "main.py"
+    result: dict[str, Any] = {
+        "status": "unverified", "source": "launcher" if probe else "current_process",
+        "launcher_present": launcher.is_file(), "configured_release_id": active, "effective_release_id": None,
+        "runtime_load_path": None, "runtime_fallback_reason": None, "message": "",
+    }
+    try:
+        if probe and not launcher.is_file():
+            raise ValueError("此控制根缺少 main.py 启动器")
+        context = WorkspaceContextService(str(root)).resolve(project_id=release_wiring.IDENTITY_PROJECT, start_path=root)
+        if Path(context.runtime_root) != CONTAINER or context.configured_release_id != active:
+            raise ValueError("已登记项目的运行目录或当前发布指针与该容器不一致")
+        if probe:
+            require_control_root(root)
+            _require_committed_launcher(root, Path("main.py"))
+            _require_committed_launcher(root, CONTAINER / "launcher" / "bootstrap.py")
+            seen = release_wiring.cockpit_identity(root)
+        else:
+            seen = context.model_dump()
+        effective, load = seen.get("effective_release_id"), seen.get("runtime_load_path")
+        result.update(runtime_load_path=load, runtime_fallback_reason=seen.get("runtime_fallback_reason"))
+        if seen.get("configured_release_id") != active:
+            raise ValueError("启动身份与本次读取的配置指针不同，请重新查询")
+        if not isinstance(effective, str) or effective not in releases or not isinstance(load, str) or not load:
+            raise ValueError(seen.get("runtime_fallback_reason") or "没有取得已登记发布的加载路径")
+        expected = root / CONTAINER / "releases" / effective / "auto_pm" / "__init__.py"
+        if not require_safe_workspace_path(root, expected, label="发布包").is_file() or (root / load).resolve() != expected:
+            raise ValueError("加载路径与该发布登记的包文件不一致")
+        result.update(
+            status="verified" if effective == active and not seen.get("runtime_fallback_reason") else "diverged",
+            effective_release_id=effective,
+            message=f"{'控制根启动器新进程' if probe else '当前进程'}实际加载 {effective}"
+                    + (f"（与配置版本 {active} 不一致）" if effective != active else ""),
+        )
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError, ControlRootGuardError, WorkspaceContextError) as error:
+        result["message"] = f"实际生效版本未核实：{error}"
+    return result
+
+
+def _release_command(*arguments: str) -> str:
+    """A copyable command for the caller's platform, including quoted paths."""
+    import shlex
+
+    if os.name == "nt":
+        def quote(arg: str) -> str:
+            return arg if re.fullmatch(r"[\w./:-]+", arg) else "'" + arg.replace("'", "''") + "'"
+        return " ".join(quote(arg) for arg in ("auto-pm", *arguments))
+    return shlex.join(("auto-pm", *arguments))
+
+
+def _historical_receipt(record: dict[str, Any], state: dict[str, Any], path: Path) -> None:
+    """Cross-reference an archived receipt. It cannot authorize resuming or rolling back."""
+    from auto_pm.application.core.release_ledger import DeployPlan, LedgerError, verify_receipt
+
+    receipt = _json(path) or {}
+    try:
+        plan = DeployPlan(record["release_id"], state["old_release"], record["commit"], state["confirmation"],
+                          state["approver"], (), path.parent, path.parent, decision_id=state["decision_id"])
+        # This verifies the complete receipt against the original state. Its checkpoint digest is
+        # recorded evidence, not an independent replay of the historical ledger and payload.
+        verify_receipt(plan, change_id=state["change_id"], backup=state["backup"],
+                       entry_sha256=receipt["manifest_entry_sha256"], checks_sha256=receipt["post_checks_sha256"],
+                       rollback_command=f"main.py release rollback {state['backup']}")
+    except (LedgerError, KeyError, TypeError, ValueError) as error:
+        record["detail"] = f"历史回执与原状态无法互证：{error}"
+        return
+    record.update(phase="historical_receipt", receipt_status="identity_matched", change_id=state["change_id"],
+                  rollback_target=plan.old_release, next_step="保留历史回执。原检查点和当时的启动结果须结合历史账目核实。")
+    # The old backup path is evidence, never a suggested rollback for today's pointers.
+    record["recorded_backup"] = receipt["pointer_backup"]
+
+
+def _status_candidate(root: Path, release: str, directory: Path, active: str | None) -> dict[str, Any]:
+    from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
+
+    receipt = directory / "receipt.json"
+    candidate: dict[str, Any] = {
+        "release_id": release, "commit": None, "phase": "unverified", "verified": False,
+        "rollback_target": None, "backup": None, "backup_exists": False, "receipt": None,
+        "receipt_status": "missing", "change_id": None, "tree_verification": "not_run",
+        "can_resume": False, "rollback_command": None,
+        "next_step": f"核对 {directory} 下的 state.json、原审批、备份和回执，再查询状态。",
+    }
+    try:
+        require_safe_workspace_path(root, directory / "state.json", label="部署状态")
+        require_safe_workspace_path(root, receipt, label="部署回执")
+        candidate["receipt"] = str(receipt) if receipt.is_file() else None
+        if candidate["receipt"]:
+            candidate["receipt_status"] = "unverified"
+        state = _json(directory / "state.json") or {}
+        commit = state.get("commit")
+        if not isinstance(commit, str) or not _FULL_SHA.fullmatch(commit) or state.get("release") != release:
+            return candidate
+        candidate["commit"] = commit
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]*", release) or not release.endswith("-" + commit[:7]):
+            return candidate
+        report = Preflight(commit=commit, release_id=release)
+        check_release_slot(root, report, verify_trees=False)
+        if active and active != release and candidate["receipt"] and report.resume_phase != "rollback_pending":
+            _historical_receipt(candidate, state, receipt)
+            return candidate
+        if not report.resume_phase:
+            candidate["detail"] = report.checks[-1].detail if report.checks else "发布身份未核实"
+            return candidate
+        ship_check = _release_command("--control-root", str(root), "release", "ship", commit, "--check-only", "--json")
+        backup = report.resume_backup or None
+        backup_exists = bool(backup and Path(backup).is_dir())
+        rollback = _release_command("--control-root", str(root), "release", "rollback", backup) if backup_exists else None
+        phase = report.resume_phase
+        if phase == "completed":
+            next_step = "保存原部署回执，核对启动版本。"
+        elif phase == "rollback_pending":
+            next_step = f"原回退尚未恢复两个指针。请经用户确认后按原备份完成回退：{rollback}"
+        elif not report.ok:
+            next_step = report.checks[-1].detail
+        else:
+            description = {"prepared": "原发布建账完毕，尚未构建候选", "installed": "已登记候选，尚未切换", "partial_switch": "切换中断",
+                           "switched": "指针已切换，收口尚未完成", "rolled_back": "再次切换需要新的用户确认"}[phase]
+            next_step = f"{description}。请先核对门禁及原审批：{ship_check}"
+        candidate.update(
+            phase=phase, verified=True, rollback_target=report.resume_from or None,
+            backup=backup, backup_exists=backup_exists, rollback_command=rollback,
+            receipt_status="verified" if phase == "completed" else candidate["receipt_status"],
+            can_resume=report.ok and phase != "completed", change_id=report.resume_change_id or None, next_step=next_step,
+        )
+    except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as error:
+        candidate["detail"] = f"读取部署证据失败：{error}"
+    return candidate
+
+
+def status(root: Path, *, probe: bool = False) -> dict[str, Any]:
+    """Read release pointers, observed runtime identity and durable recovery evidence."""
+    root = Path(root).resolve()
     base = root / CONTAINER
     pointers: dict[str, Any] = {}
-    for name in ("active_release.json", "previous_release.json"):
-        data = _json(base / name)
-        pointers[name.split("_")[0]] = {"release_id": (data or {}).get("release_id"), "updated_at": (data or {}).get("updated_at")}
-    manifest = _json(base / "deployment_manifest.json")
-    releases = sorted((manifest or {}).get("releases", {})) if manifest else []
-    receipts = sorted((root / ".auto-pm" / "reports").glob(f"{EVIDENCE_PREFIX}*/receipt.json"), key=lambda p: p.stat().st_mtime) if (root / ".auto-pm" / "reports").is_dir() else []
-    consistency = check_release_consistency(str(root))
+    for slot in ("active", "previous"):
+        data = _json(base / f"{slot}_release.json") or {}
+        release_id = data.get("release_id")
+        pointers[slot] = {"release_id": release_id if isinstance(release_id, str) and release_id else None, "updated_at": data.get("updated_at")}
+    active, previous = (pointers[key]["release_id"] for key in ("active", "previous"))
+    manifest = _json(base / "deployment_manifest.json") or {}
+    entries = manifest.get("releases")
+    releases = sorted(entries) if isinstance(entries, dict) else []
+    runtime = _status_runtime(root, active, releases, probe)
+    reports = root / ".auto-pm" / "reports"
+    candidates = [_status_candidate(root, path.name[len(EVIDENCE_PREFIX):], path, active)
+                  for path in sorted(reports.glob(f"{EVIDENCE_PREFIX}*")) if path.is_dir()]
+    latest: tuple[int, str] | None = None
+    for candidate in candidates:
+        if path := candidate["receipt"]:
+            try:
+                stamp = (Path(path).stat().st_mtime_ns, path)
+            except OSError:
+                continue
+            if latest is None or stamp > latest:
+                latest = stamp
+    try:
+        consistency = check_release_consistency(str(root))
+    except (OSError, ValueError, TypeError) as error:
+        consistency = {"status": "fail", "failures": [f"发布记录无法核实：{error}"]}
+    historical = [c for c in candidates if c["phase"] == "historical_receipt"]
+    candidates = [c for c in candidates if c["phase"] != "historical_receipt"]
+    open_releases = [c for c in candidates if c["phase"] != "completed"]
+    if open_releases:
+        next_step = (open_releases[0]["next_step"] if len(open_releases) == 1 else "逐项核对下列未收口候选及对应的下一步。")
+    elif not runtime["launcher_present"]:
+        next_step = "如需核对实际启动版本，请选择含 main.py 启动器和已登记运行容器的控制根。"
+    elif runtime["status"] != "verified":
+        command = _release_command("--control-root", str(root), "release", "status", "--probe", "--json")
+        next_step = ("核对控制根启动器、加载路径和指针后再查询。" if probe
+                     else f"在信任此控制根的前提下，用新进程核对实际启动版本：{command}")
+    else:
+        next_step = "当前没有待续办的部署。"
     return {
-        "pointers": pointers,
-        "installed_releases": releases,
+        "pointers": pointers, "configured_active": active, "configured_previous": previous,
+        "effective_release": runtime["effective_release_id"], "runtime_identity": runtime,
+        "installed_releases": releases, "candidates": candidates, "historical_receipts": historical,
         "consistency": {"status": consistency.get("status"), "failures": consistency.get("failures", [])},
-        "last_receipt": str(receipts[-1]) if receipts else None,
+        "last_receipt": latest[1] if latest else None, "next_step": next_step,
     }
