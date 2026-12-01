@@ -34,6 +34,25 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 
 已有外置账本绑定继续校验工作空间身份，按只读方式使用。受 Git 管理的控制根保留其账本和审批约束。需要查看独立控制根的数据时，可以用全局选项 `--control-root` 指定该目录。
 
+## 多个工程共用一个 Obsidian 规范库
+
+选择已有库中包含 `spec_registry.json` 的目录。当前用户选择一次，其他工作空间和下次启动都会使用它。规范正文、附件和登记表留在原处，仍可用 Obsidian 维护。未配置规范库时也能打开、切换和浏览普通工程。
+
+```powershell
+$cockpit = "$app\Scripts\auto-pm.exe"
+& $cockpit spec vault set "D:\资料\团队规范库"
+& $cockpit --workspace $workspace spec vault show
+& $cockpit --workspace $workspace spec report --output "$trial\reports\规范报告.md"
+```
+
+专业工作台的规范中心也可以选库。若某个工程已在 `PM_SESSION` 中记录规范基线，可以将下例的项目编号替换为实际编号，核对记录的版本与当前规范。报告请选择库外的输出位置。
+
+```powershell
+& $cockpit --workspace $workspace project snapshot SW-2099-901 --dry-run --json
+```
+
+已绑定的库暂时无法读取时，可用 `spec vault show` 核对路径，重新选择正确目录。执行 `spec vault clear` 会清除用户绑定；有旧版 `00_Obsidian_Base全局规范文件仓库` 子目录的工程将重新使用该处的规范。
+
 ## 暂停管理与卸载
 
 关闭专业工作台会结束这个窗口的文件监听。要让同一工作空间在下次打开时也暂停，请关闭工具栏的自动同步，或执行下列命令。暂停后仍可浏览工程、用自己的编辑器修改文件。正在执行的同步可以完成。其他工作空间各自保留原来的选择。

@@ -1897,7 +1897,7 @@ class ContinuityStore:
             return self._get_planning_draft(row)
 
     def get_planning_draft_specs(
-        self, request_id: str
+        self, request_id: str, *, require_binding: bool = True
     ) -> tuple[tuple[str, str, str], ...]:
         """Read the immutable spec bindings used to hash one planning card."""
 
@@ -1911,7 +1911,7 @@ class ContinuityStore:
                 FROM planning_draft_spec_bindings WHERE request_id=? ORDER BY spec_id""",
                 (request_id,),
             ).fetchall()
-        if not rows:
+        if not rows and require_binding:
             raise ContinuityStoreError("PlanningDraft 尚未绑定真实规范版本")
         return tuple(
             (str(row["spec_id"]), str(row["canonical_path"]), str(row["version"]))

@@ -11,11 +11,14 @@ M4 第 1 批重构：3 个 Slot 改用 dataclasses.asdict() 转换 DTO 为 dict 
 """
 import logging
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from auto_pm.application.spec_facade import SpecFacade
+from auto_pm.domain.spec.core.vault import bind_spec_vault, resolve_spec_vault
+from auto_pm.ui.factories import make_spec_center_service
 
 logger = logging.getLogger(__name__)
 
@@ -23,16 +26,60 @@ logger = logging.getLogger(__name__)
 class SpecBridge(QObject):
     specCheckCompleted = Signal(int, int, int)  # error_count, warning_count, info_count
 
-    def __init__(self, facade: SpecFacade | None = None, parent: QObject | None = None) -> None:
+    vaultChanged = Signal()
+
+    def __init__(
+        self, facade: SpecFacade | None = None, parent: QObject | None = None, *, workspace_root: str = ""
+    ) -> None:
         super().__init__(parent)
         self._facade = facade
+        self._workspace_root = workspace_root
 
-    def set_facade(self, facade: SpecFacade | None) -> None:
+    def set_facade(self, facade: SpecFacade | None, workspace_root: str = "") -> None:
         self._facade = facade
+        self._workspace_root = workspace_root
+        self.vaultChanged.emit()
 
-    @Property(bool, constant=True)
+    @Property(bool, notify=vaultChanged)
     def hasService(self) -> bool:
         return self._facade is not None
+
+    @Slot(result="QVariant")
+    def getVaultStatus(self) -> dict[str, Any]:
+        root = ""
+        bound = False
+        try:
+            if not self._workspace_root:
+                raise ValueError("未指定工作空间")
+            vault = resolve_spec_vault(Path(self._workspace_root))
+            root, bound = str(vault.root), vault.bound
+            status = vault.status()
+            message = {
+                "ready": f"{'共享规范库（只读）' if bound else '工作空间规范库'}：{root}",
+                "unconfigured": "未配置规范库。请选择含 spec_registry.json 的目录。",
+                "unreadable": f"无法读取规范登记表：{vault.registry_path}",
+            }[status]
+        except (ValueError, OSError) as error:
+            status, message = "unreadable", str(error)
+        return {"status": status, "root": root, "bound": bound, "message": message}
+
+    @Slot(QUrl, result="QVariant")
+    def selectSpecVault(self, folder: QUrl) -> dict[str, Any]:
+        if not folder.isLocalFile() or not folder.toLocalFile():
+            return {"success": False, "message": "请选择本地规范库目录"}
+        try:
+            bind_spec_vault(Path(folder.toLocalFile()))
+        except (ValueError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        self.refreshVault()
+        status = self.getVaultStatus()
+        return {"success": status["status"] == "ready", "message": status["message"]}
+
+    @Slot()
+    def refreshVault(self) -> None:
+        if self._facade and self._workspace_root:
+            self._facade.replace_spec_center(make_spec_center_service(self._workspace_root))
+        self.vaultChanged.emit()
 
     @Slot(str, result="QVariant")
     @Slot(result="QVariant")
@@ -65,12 +112,13 @@ class SpecBridge(QObject):
             res = self._facade.get_spec_center_overview()
             if res.success and res.payload:
                 return asdict(res.payload)
-        return {}
+            return {"error": res.message}
+        return {"error": "规范服务未初始化"}
 
     @Slot(str, result=list)
     def listSpecEntries(self, filter_domain: str = "") -> list[Any]:
         if self._facade:
-            domain = filter_domain if filter_domain else None
+            domain = filter_domain if filter_domain not in ("", "all") else None
             res = self._facade.list_spec_center_entries(domain)
             if res.success and res.payload:
                 return [asdict(e) for e in res.payload]
@@ -94,8 +142,9 @@ class SpecBridge(QObject):
             return {"success": res.success, "message": res.message}
         return {"success": False, "message": "未初始化"}
 
+    @Slot(str, QUrl, result="QVariant")
     @Slot(str, result="QVariant")
-    def generateSpecReport(self, fmt: str = "markdown") -> dict[str, Any]:
+    def generateSpecReport(self, fmt: str = "markdown", output_file: QUrl | None = None) -> dict[str, Any]:
         """生成规范报告（M5 CHG-120 新增）
 
         Args:
@@ -106,7 +155,9 @@ class SpecBridge(QObject):
             {"success": False, "message": ...}
         """
         if self._facade:
-            res = self._facade.generate_spec_report(fmt)
+            if not output_file or not output_file.isLocalFile() or not output_file.toLocalFile():
+                return {"success": False, "message": "请选择规范库以外的报告文件"}
+            res = self._facade.generate_spec_report(fmt, Path(output_file.toLocalFile()))
             if res.success and res.payload is not None:
                 return asdict(res.payload)
             return {"success": res.success, "message": res.message}
