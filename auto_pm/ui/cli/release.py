@@ -20,6 +20,7 @@ from auto_pm.app_context import AppContext
 from auto_pm.application.core import release_deploy_check as check
 from auto_pm.application.core import release_ops as ops
 from auto_pm.application.core import release_wiring as wiring
+from auto_pm.application.core.github_integration import DISABLED, github_enabled
 from auto_pm.application.core.memory_gate_arming import arm_for_heavy_job
 from auto_pm.application.core.release_deploy import DeployError
 from auto_pm.application.core.release_ledger import LedgerError
@@ -173,6 +174,14 @@ def release_ship(ctx: click.Context, commit: str, check_only: bool, confirm_ref:
 
     from auto_pm.application.core import release_ship as ship_mod
 
+    root = _root(ctx)
+    if not github_enabled(root):
+        if as_json:
+            click.echo(json.dumps({"ok": False, "gate": {"state": "disabled", "next_step": DISABLED},
+                                   "next_step": DISABLED}, ensure_ascii=False))
+        else:
+            click.echo(DISABLED, err=True)
+        ctx.exit(2)
     if not check_only:
         missing = [flag for flag, value in (("--confirm-ref", confirm_ref), ("--approver", approver)) if not value]
         if missing:
@@ -181,7 +190,6 @@ def release_ship(ctx: click.Context, commit: str, check_only: bool, confirm_ref:
             raise click.ClickException(f"--confirm-ref 不被接受：{problem}；没有用户原话或看板点击记录不批准、不发版")
         require_runtime_identity_for_workspace(ctx)
         arm_for_heavy_job("deploy-gate")
-    root = _root(ctx)
     report = ship_mod.ship(
         root, commit, github=ship_mod.GhCli(root), confirm_ref="" if check_only else confirm_ref.strip(), approver=approver,
     )

@@ -1,0 +1,85 @@
+"""Workspace GitHub opt-in and read-only connectivity. Local data has no dependency on it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from auto_pm.application.core.paths import get_config_file_path, write_user_preference
+
+DISABLED = "GitHub 集成已关闭；本地功能照常。可在默认驾驶舱启用。"
+LEGACY = Path(".auto-pm/reports/local_merge/github_mode.json")
+REPO_RE = re.compile(
+    r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+    r"([\w.-]+/[\w.-]+?)(?:\.git)?/?", re.ASCII | re.IGNORECASE
+)
+
+
+def preference_path(root: str | Path) -> Path:
+    key = os.path.normcase(str(Path(root).resolve()))
+    digest = hashlib.sha256(os.fsencode(key)).hexdigest()
+    return Path(get_config_file_path()).parent / "github" / (digest + ".json")
+
+
+def github_enabled(root: str | Path) -> bool:
+    try:
+        value = preference_path(root).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        # Respect an explicit setting from the previous product without rewriting its ledger.
+        try:
+            legacy = json.loads((Path(root) / LEGACY).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return isinstance(legacy, dict) and legacy.get("mode") == "开"
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return value == "true"
+
+
+def save_github_enabled(root: str | Path, enabled: bool) -> None:
+    write_user_preference(preference_path(root), "true" if enabled else "false")
+
+
+def probe_github(root: str | Path) -> tuple[str, str]:
+    """Return a safe status, never raw remote URLs, tokens or process output."""
+    env = {
+        **os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
+        "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1", "GIT_TERMINAL_PROMPT": "0",
+    }
+    # API traffic must target github.com, not a user's default enterprise host.
+    env.pop("GH_HOST", None)
+
+    def read(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            args, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=timeout, check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+
+    try:
+        remote = read(["git", "remote", "get-url", "origin"], 2)
+    except (OSError, subprocess.TimeoutExpired):
+        return "unconfigured", "无法读取本地 Git 的 origin。"
+    match = REPO_RE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
+    if not match or any(part in (".", "..") for part in match[1].split("/")):
+        return "unconfigured", "未配置指向 github.com 的 origin。"
+    repo = match[1]
+    if not github_enabled(root):
+        return "disabled", DISABLED
+    try:
+        info = read(["gh", "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".full_name"], 7)
+    except FileNotFoundError:
+        return "unconfigured", "未安装 GitHub CLI（gh）；本地功能照常。"
+    except (OSError, subprocess.TimeoutExpired):
+        return "unavailable", "GitHub 暂不可用或连接超时；本地功能照常。"
+    if info.returncode == 0 and info.stdout.strip().casefold() == repo.casefold():
+        return "connected", f"已连接：{repo}"
+    detail = info.stderr.casefold()
+    if "gh auth login" in detail or re.search(r"http\s+(401|403|404)", detail):
+        if "rate limit" not in detail:
+            return "permission", "无法访问该仓库，请检查 gh 登录、仓库地址和权限。"
+    return "unavailable", "GitHub 暂不可用或未返回可核验的仓库；本地功能照常。"

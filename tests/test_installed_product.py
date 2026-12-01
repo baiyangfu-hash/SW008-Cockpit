@@ -347,6 +347,8 @@ def main() -> int:
     probes = [args.profile] if not full else ["completion"]
     if full and (args.require_release or Path(__file__).with_name("installed_release_probe.py").is_file()):
         probes.append("release")
+    if full and Path(__file__).with_name("installed_github_probe.py").is_file():
+        probes.append("github")
     print(f"Installed wheel profile {args.profile}, required probes {', '.join(probes)}", flush=True)
     trial = Path(tempfile.mkdtemp(prefix="sw008-installed-", dir=str(reports.parent)))
     assert not trial.is_relative_to(source), "Trial must be outside source checkout"

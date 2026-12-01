@@ -1,0 +1,107 @@
+"""Run the optional GitHub probe separately from local cockpit operations."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+from threading import Thread
+
+from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
+
+from auto_pm.application.core.github_integration import (
+    DISABLED,
+    github_enabled,
+    probe_github,
+    save_github_enabled,
+)
+
+
+class GithubIntegrationBridge(QObject):
+    changed = Signal()
+
+    def __init__(self, root: str, parent: QObject) -> None:
+        super().__init__(parent)
+        self._root = root
+        self._enabled = github_enabled(root)
+        self._message = "尚未检查 GitHub 连接。" if self._enabled else DISABLED
+        self._state = "unchecked" if self._enabled else "disabled"
+        self._job: Future[tuple[str, str]] | None = None
+        self._stale = False
+        self._closed = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._poll)
+
+    @Property(bool, notify=changed)
+    def active(self) -> bool:
+        return self._enabled
+
+    @Property(str, notify=changed)
+    def state(self) -> str:
+        return self._state
+
+    @Property(str, notify=changed)
+    def message(self) -> str:
+        return self._message
+
+    def _show(self, state: str, message: str) -> None:
+        self._state, self._message = state, message
+        self.changed.emit()
+
+    @Slot(bool)
+    def setActive(self, enabled: bool) -> None:
+        if self._closed or self._enabled == enabled:
+            return
+        try:
+            save_github_enabled(self._root, enabled)
+        except (OSError, ValueError, RuntimeError):
+            self._show(self._state, "无法保存 GitHub 设置；原设置未改变。")
+            return
+        self._enabled = enabled
+        if not enabled:
+            self._stale = self._job is not None
+            self._show("disabled", DISABLED)
+        else:
+            self.refresh()
+
+    @Slot()
+    def refresh(self) -> None:
+        if self._closed or not self._enabled:
+            return
+        self._show("checking", "正在后台检查 GitHub 连接…")
+        if self._job is not None:
+            return
+        job: Future[tuple[str, str]] = Future()
+        self._job = job
+        root = self._root
+
+        def run() -> None:
+            try:
+                job.set_result(probe_github(root))
+            except Exception:
+                job.set_result(("unavailable", "无法核对 GitHub 连接；本地功能照常。"))
+
+        try:
+            Thread(target=run, name="cockpit-github-check", daemon=True).start()
+        except RuntimeError:
+            self._job = None
+            self._show("unavailable", "无法启动 GitHub 连接检查；本地功能照常。")
+            return
+        self._timer.start()
+
+    def _poll(self) -> None:
+        if self._job is None or not self._job.done():
+            return
+        result = self._job.result()
+        self._job = None
+        self._timer.stop()
+        stale, self._stale = self._stale, False
+        if self._closed or not self._enabled:
+            return
+        if stale:
+            self.refresh()
+        else:
+            self._show(*result)
+
+    def close(self) -> None:
+        self._closed = True
+        self._timer.stop()

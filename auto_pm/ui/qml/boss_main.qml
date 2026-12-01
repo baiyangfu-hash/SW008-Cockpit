@@ -73,6 +73,7 @@ ApplicationWindow {
         pendingCards: root.snapshot.pending_cards || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
+        github: pmCockpitBridge.githubIntegration
         statusMessage: root.statusMessage
         actionAlert: root.actionAlert
         onActionAlertDismissed: root.clearActionAlert(root.actionAlertKey)
@@ -195,7 +196,10 @@ ApplicationWindow {
         onCloseRequested: opened = false
     }
 
-    Component.onCompleted: pmCockpitBridge.startSnapshotRefresh()
+    Component.onCompleted: {
+        pmCockpitBridge.startSnapshotRefresh()
+        pmCockpitBridge.githubIntegration.refresh()
+    }
     onClosing: function(close) {
         if (root.closesBridgeOnDestruction)
             pmCockpitBridge.beginShutdown()

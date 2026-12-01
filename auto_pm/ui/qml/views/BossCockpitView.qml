@@ -21,6 +21,7 @@ Item {
     // A failed action (start, approval, acceptance, closure) stays on screen until the user dismisses it;
     // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
     property string actionAlert: ""
+    property var github: null
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
     signal draftInputChanged()
     signal evidenceRequested(string projectId)
@@ -139,6 +140,40 @@ Item {
                 font.pixelSize: Theme.fontSizeSm
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
+            }
+
+            GroupBox {
+                title: "GitHub（可选）"
+                Layout.fillWidth: true
+
+                ColumnLayout {
+                    anchors.fill: parent
+                    RowLayout {
+                        Switch {
+                            objectName: "githubIntegrationSwitch"
+                            text: checked ? "已启用" : "已关闭"
+                            checked: root.github ? root.github.active : false
+                            onToggled: {
+                                root.github.setActive(checked)
+                                // Restore the binding even when saving the preference was refused.
+                                checked = Qt.binding(function() { return root.github.active })
+                            }
+                            Accessible.name: "启用或关闭 GitHub 集成"
+                        }
+                        Button {
+                            objectName: "githubRefreshButton"
+                            text: "重新检查"
+                            enabled: !!root.github && root.github.active && root.github.state !== "checking"
+                            onClicked: root.github.refresh()
+                        }
+                    }
+                    Label {
+                        objectName: "githubConnectionStatus"
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        text: root.github ? root.github.message : ""
+                    }
+                }
             }
 
             GroupBox {

@@ -8,7 +8,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import QObject, Property, QRunnable, QThreadPool, QTimer, Signal, Slot
 
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
@@ -24,6 +24,8 @@ from auto_pm.contracts.pm_cockpit import (
 )
 from auto_pm.contracts.pm_facade import PmIntent
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
+
+from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
 
 log = logging.getLogger(__name__)
 
@@ -209,6 +211,7 @@ class PmCockpitBridge(QObject):
         self._facade = facade
         self._workspace_root = workspace_root
         self._control_root = control_root or workspace_root
+        self._github = GithubIntegrationBridge(self._control_root, self)
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
         self._thread_pool = thread_pool or QThreadPool.globalInstance()
@@ -238,6 +241,10 @@ class PmCockpitBridge(QObject):
         self._snapshot_refresh_timer.setInterval(snapshot_interval_ms)
         self._snapshot_refresh_timer.timeout.connect(self.requestSnapshot)
         self.destroyed.connect(self._disable_snapshot_delivery)
+
+    @Property(QObject, constant=True)
+    def githubIntegration(self) -> QObject:
+        return self._github
 
     @Slot(result="QVariant")
     def loadSnapshot(self) -> dict[str, Any]:
@@ -288,6 +295,7 @@ class PmCockpitBridge(QObject):
     def beginShutdown(self) -> None:
         """Seal the cockpit for good: no new work from any entry and no start again; never waits, never deletes anything, safe to repeat."""
         self._closing = True
+        self._github.close()
         self.stopSnapshotRefresh()
 
     @Slot(str, result="QVariant")
