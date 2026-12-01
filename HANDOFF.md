@@ -1,5 +1,7 @@
 # SW008-Cockpit 云端开发交接
 
+总计划见[可靠性与易用性实施计划](docs/reliability-plan.md)。当前工作沿用第一张卡及其已有 PR。
+
 ## 从这里接手
 
 在 Codex Cloud 的 `SW008-Cockpit` 环境中开发，在 `baiyangfu-hash/SW008-Cockpit` 的 GitHub Actions 上做 Windows 安装验证。用户的日常工程目录由用户自己管理。此次工作的目标是让已有功能容易使用、能从失败中恢复。
