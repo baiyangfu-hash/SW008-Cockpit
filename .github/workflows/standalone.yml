@@ -1,0 +1,53 @@
+name: Standalone installed product
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: standalone-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  windows-installed-wheel:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build only this repository's wheel
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m build --wheel --outdir "$env:RUNNER_TEMP/product-wheel" .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install outside source and verify CLI, QML, workspace reads, uninstall
+        shell: pwsh
+        run: |
+          $wheels = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/product-wheel" -Filter '*.whl')
+          if ($wheels.Count -ne 1) { throw "Expected exactly one product wheel, got $($wheels.Count)" }
+          $constraintArgs = @()
+          if (Test-Path -LiteralPath "requirements/windows-py312.txt") {
+            $constraintArgs = @("--constraints", (Resolve-Path -LiteralPath "requirements/windows-py312.txt").Path)
+          }
+          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" @constraintArgs
+          exit $LASTEXITCODE
+      - name: Preserve diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-windows-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/installed-product-report
+            ${{ runner.temp }}/product-wheel
+          if-no-files-found: warn
+          retention-days: 14

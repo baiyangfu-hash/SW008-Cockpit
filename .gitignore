@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+coverage/
+.coverage*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.env
+.auto-pm/
+.auto-pm-workspace

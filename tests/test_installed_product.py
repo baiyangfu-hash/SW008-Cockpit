@@ -1,0 +1,263 @@
+"""Direct acceptance harness: installed wheel only; no source-tree product imports."""
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+PROBE = r"""
+import importlib, importlib.metadata as md, json, sys
+from pathlib import Path
+dist = md.distribution("auto-pm")
+entries = [e for e in dist.entry_points if e.group == "console_scripts" and e.name == "auto-pm"]
+assert len(entries) == 1, f"Expected one auto-pm console entry, got {entries!r}"
+module = importlib.import_module(entries[0].module)
+import auto_pm
+for path in (Path(auto_pm.__file__).resolve(), Path(module.__file__).resolve()):
+    assert path.is_relative_to(Path(sys.prefix).resolve()), f"Import outside clean venv: {path}"
+assert not any(Path(p).resolve() == Path(sys.argv[1]).resolve() for p in sys.path if p)
+entries[0].load()
+print(json.dumps({"console": entries[0].value, "package": auto_pm.__file__,
+                  "entry_module": module.__file__, "python": sys.executable}, ensure_ascii=False))
+"""
+READ = r"""
+import json, sys
+from pathlib import Path
+from auto_pm.app_context import AppContext
+from auto_pm.application.core.pm_cockpit_service import PmCockpitService
+workspace = Path(sys.argv[1]).resolve()
+ctx = AppContext(str(workspace), str(workspace))
+assert Path(ctx.workspace_root).resolve() == workspace
+assert Path(ctx.control_root).resolve() == workspace
+value = PmCockpitService(workspace, control_root=workspace).snapshot().model_dump(mode="json")
+for name in ("projects", "boards", "pending_scope_cards"):
+    if name in value:
+        assert not value[name], f"Data inherited by empty workspace: {name}={value[name]!r}"
+print(json.dumps({"workspace": str(workspace), "snapshot": value}, ensure_ascii=False))
+"""
+GUI = r"""
+import importlib.metadata as md, json, sys
+from pathlib import Path
+from PySide6.QtCore import QTimer, qInstallMessageHandler, QtMsgType
+from PySide6.QtGui import QGuiApplication
+workspace, artifact = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+messages = []
+def message(kind, context, text):
+    messages.append((int(kind), text))
+    print(f"QT[{int(kind)}] {text}", file=sys.stderr, flush=True)
+qInstallMessageHandler(message)
+app = QGuiApplication(["installed-product-smoke"])
+observed = {"window_loaded": False, "visible": False, "errors": []}
+def finish():
+    try:
+        windows = list(app.topLevelWindows())
+        observed["window_loaded"] = bool(windows)
+        observed["visible"] = any(w.isVisible() for w in windows)
+        for window in windows:
+            if window.isVisible() and hasattr(window, "grabWindow"):
+                image = window.grabWindow()
+                if not image.isNull():
+                    image.save(str(artifact))
+                    observed["screenshot"] = str(artifact)
+                    break
+    except BaseException as exc:
+        observed["errors"].append(repr(exc))
+    finally:
+        app.quit()
+# Exercise installed entry's actual gui command; only add a timed normal quit.
+# No replacement of services, product resources, path resolver, or persistence.
+QTimer.singleShot(4000, finish)
+entry = next(e for e in md.distribution("auto-pm").entry_points
+             if e.group == "console_scripts" and e.name == "auto-pm")
+result = entry.load().main(args=["--workspace", str(workspace), "--control-root", str(workspace),
+                                "gui", "--debug"], standalone_mode=False)
+bad = [text for kind, text in messages if kind in (int(QtMsgType.QtCriticalMsg), int(QtMsgType.QtFatalMsg))
+       or any(token in text for token in ("ReferenceError:", "TypeError:", "failed to load component",
+                                          "is not installed", "is not a type"))]
+print(json.dumps({"gui": observed, "entry_result": result, "qml_errors": bad}, ensure_ascii=False))
+assert observed["window_loaded"] and observed["visible"], "No visible default QML window"
+assert not observed["errors"] and not bad, "GUI or QML error; see captured diagnostics"
+assert result in (None, 0), f"GUI exit code: {result}"
+"""
+CHECK_CLI = r"""
+import json, subprocess, sys
+from pathlib import Path
+console, workspace, expected, foreign = sys.argv[1:]
+assert not (Path(workspace) / ".git").exists(), "Fixture must not be a Git workspace"
+proc = subprocess.run([console, "--workspace", workspace, "--control-root", workspace,
+                       "project", "list", "--json"], capture_output=True,
+                      text=True, encoding="utf-8", errors="strict", timeout=90)
+print(proc.stdout, end="")
+print(proc.stderr, file=sys.stderr, end="")
+assert proc.returncode == 0, f"Actual console failed: exit={proc.returncode}"
+rows = json.loads(proc.stdout)
+ids = [row["project_id"] for row in rows]
+assert ids == [expected], f"Selected {workspace}: expected only {expected}, got {ids}"
+assert foreign not in ids
+print(json.dumps({"selected_workspace": workspace, "actual_project_ids": ids}, ensure_ascii=False))
+"""
+
+ABSENT = r"""
+import importlib.metadata as md, importlib.util
+assert importlib.util.find_spec("auto_pm") is None, "auto_pm importable after uninstall"
+try:
+    md.distribution("auto-pm")
+except md.PackageNotFoundError:
+    pass
+else:
+    raise AssertionError("auto-pm distribution metadata remains")
+print("uninstall: package and distribution metadata absent")
+"""
+
+def snapshot(root: Path) -> dict[str, str]:
+    value = {}
+    for path in sorted(root.rglob("*")):
+        key = path.relative_to(root).as_posix()
+        if path.is_symlink():
+            value[key] = "LINK:" + str(path.readlink())
+        elif path.is_file():
+            value[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+        elif path.is_dir():
+            value[key + "/"] = "DIR"
+    return value
+
+def clean_environment(trial: Path) -> dict[str, str]:
+    # Preserve OS identity/HOME; remove old control roots and Python source injection.
+    env = {k: v for k, v in os.environ.items()
+           if not k.upper().startswith(("AUTO_PM_", "CODEX_", "PYTHONPATH", "PYTHONHOME"))
+           and k.upper() not in {"VIRTUAL_ENV", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT"}}
+    for key in ("APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        path = trial / "user-config" / key
+        path.mkdir(parents=True, exist_ok=True)
+        env[key] = str(path)
+    env.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
+    return env
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wheel", required=True)
+    parser.add_argument("--report-dir", required=True)
+    parser.add_argument("--constraints", help="Optional audited pip constraints; does not install its contents")
+    args = parser.parse_args()
+    wheel, reports = Path(args.wheel).resolve(), Path(args.report_dir).resolve()
+    assert wheel.is_file(), f"Missing wheel: {wheel}"
+    constraint = Path(args.constraints).resolve() if args.constraints else None
+    if constraint is not None:
+        assert constraint.is_file(), f"Missing constraints: {constraint}"
+    constraint_args = ["--constraint", str(constraint)] if constraint else []
+    reports.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve().parents[1]
+    trial = Path(tempfile.mkdtemp(prefix="sw008-installed-", dir=str(reports.parent)))
+    assert not trial.is_relative_to(source), "Trial must be outside source checkout"
+    workspaces = [trial / "工作空间 甲", trial / "工作空间 乙"]
+    for root in workspaces:
+        root.mkdir()
+    caller = trial / "启动位置 outside source"
+    caller.mkdir()
+    watched = [*workspaces, caller]
+    before = {str(root): snapshot(root) for root in watched}
+    env, steps = clean_environment(trial), []
+    venv_root = trial / "clean-venv"
+    python = venv_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    console = venv_root / ("Scripts/auto-pm.exe" if os.name == "nt" else "bin/auto-pm")
+
+    def stage(name: str, argv: list[str], timeout: int = 120, category: str = "PRODUCT") -> bool:
+        print(f"::group::{name}", flush=True)
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(argv, cwd=caller, env=env, capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=timeout)
+            output, code = proc.stdout + "\n" + proc.stderr, proc.returncode
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            output, code = repr(exc), -1
+        print(output, flush=True)
+        print(f"exit={code}\n::endgroup::", flush=True)
+        (reports / (name + ".log")).write_text(output, encoding="utf-8")
+        label = "PASS" if code == 0 else category
+        if code and re.search(r"TLS|SSLError|ConnectionError|connection timed out|Temporary failure|"
+                              r"Could not fetch URL|Network is unreachable|WinError 10060", output, re.I):
+            label = "ENVIRONMENT"
+        steps.append({"stage": name, "result": label, "exit": code,
+                      "seconds": round(time.monotonic() - started, 2)})
+        return code == 0
+
+    def unchanged(name: str) -> None:
+        changes = {str(root): {"before": before[str(root)], "after": snapshot(root)}
+                   for root in watched if snapshot(root) != before[str(root)]}
+        (reports / (name + "-workspace-changes.json")).write_text(
+            json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
+        steps.append({"stage": name + "-workspace-unchanged",
+                      "result": "PRODUCT" if changes else "PASS", "changes": changes})
+
+    ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
+                  180, category="ENVIRONMENT")
+    installed = ready and stage("01-install-wheel", [str(python), "-I", "-X", "utf8", "-m", "pip", "install",
+                                         "--disable-pip-version-check", *constraint_args, str(wheel)], 900)
+    try:
+        if installed:
+            stage("02-pip-check", [str(python), "-I", "-X", "utf8", "-m", "pip", "check"])
+            stage("03-installed-provenance", [str(python), "-I", "-X", "utf8", "-c", PROBE, str(source)])
+            stage("04-real-console-help", [str(console), "--help"])
+            for index, root in enumerate(workspaces, 1):
+                stage(f"05-{index}-cli-read", [str(console), "--workspace", str(root),
+                                              "--control-root", str(root), "project", "list"])
+                stage(f"06-{index}-snapshot-read", [str(python), "-I", "-X", "utf8", "-c", READ, str(root)])
+                stage(f"07-{index}-gui-start-exit", [str(python), "-I", "-X", "utf8", "-c", GUI, str(root),
+                                                    str(reports / f"gui-{index}.png")], 90)
+                unchanged(f"workspace-{index}")
+            # Completely synthetic scanner fixtures; no repository/registry/database is copied.
+            identities = ("SW-2099-901", "SW-2099-902")
+            for index, root in enumerate(workspaces):
+                folder = root / f"{identities[index]}_合成项目 {index + 1}"
+                folder.mkdir()
+                content = json.dumps({"project_id": identities[index],
+                                      "project_name": f"合成项目 {index + 1}",
+                                      "stack": "python", "business_line": "SW"},
+                                     ensure_ascii=False, indent=2).encode("utf-8")
+                metadata = folder / ".copier-answers.yml"  # JSON is valid YAML.
+                metadata.write_bytes(content)
+                # Extend expected fixture state only; never accept unexplained earlier product writes.
+                before[str(root)][folder.name + "/"] = "DIR"
+                before[str(root)][folder.name + "/.copier-answers.yml"] = hashlib.sha256(content).hexdigest()
+            (reports / "synthetic-projects-before.json").write_text(
+                json.dumps(before, ensure_ascii=False, indent=2), encoding="utf-8")
+            for index, root in enumerate(workspaces):
+                stage(f"07-project-isolation-{index + 1}",
+                      [str(python), "-I", "-X", "utf8", "-c", CHECK_CLI, str(console), str(root),
+                       identities[index], identities[1 - index]])
+                unchanged(f"synthetic-project-{index + 1}")
+            (reports / "synthetic-projects-after.json").write_text(
+                json.dumps({str(root): snapshot(root) for root in watched},
+                           ensure_ascii=False, indent=2), encoding="utf-8")
+    finally:
+        # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
+        for root in workspaces:
+            sentinel = root / "用户资料 保留.txt"
+            content = "uninstall must preserve this user file\n".encode("utf-8")
+            sentinel.write_bytes(content)
+            before[str(root)][sentinel.name] = hashlib.sha256(content).hexdigest()
+        if python.is_file():
+            stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
+            stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
+            steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
+        unchanged("after-uninstall")
+        summary = {"wheel": str(wheel), "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                   "source": str(source), "trial": str(trial), "steps": steps,
+                   "constraints": str(constraint) if constraint else None,
+                   "limits": ["Synthetic projects prove scanner selection, not nonempty-ledger isolation.",
+                              "Offscreen QML startup/normal shutdown is not manual usability acceptance.",
+                              "No product mutations, migrations, or old-state operations; only synthetic test fixtures.",
+                              "Product logs may use the hosted runner's disposable real user profile."]}
+        (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
+    return 1 if any(step["result"] != "PASS" for step in steps) else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())
