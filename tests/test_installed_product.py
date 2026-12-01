@@ -232,6 +232,8 @@ def exercise():
                 assert "路径不存在" in message, message
             elif error == "reload":
                 assert "重载失败" in message and ".auto-pm" in message, message
+            elif error == "sync":
+                assert "重载失败" in message and "has no attribute 'get'" in message, message
             elif error == "save":
                 assert "已打开" in message and "保存失败" in message, message
             else:
@@ -261,7 +263,7 @@ QTimer.singleShot(200, exercise)
 result = entry.load().main(args=[*args, "gui", "--advanced", "--debug"], standalone_mode=False)
 bad_qml = [text for kind, text in messages if kind in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg)
            or any(token in text for token in ("ReferenceError:", "TypeError:", "failed to load component",
-                                              "is not installed", "is not a type"))]
+                                              "is not installed", "is not a type", "Binding loop detected"))]
 assert not errors and not bad_qml, "\n".join(errors + bad_qml)
 assert result in (None, 0), f"Professional workbench exit code: {result}"
 """
@@ -312,6 +314,11 @@ WORKBENCH_INDEX = {
     ".auto-pm/index.db-shm",
 }
 
+def timeout_output(stream: bytes | str | None) -> str:
+    if isinstance(stream, bytes):
+        return stream.decode("utf-8", errors="replace")
+    return stream or ""
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", required=True)
@@ -347,8 +354,11 @@ def main() -> int:
             proc = subprocess.run(argv, cwd=caller, env=env, capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", timeout=timeout)
             output, code = proc.stdout + "\n" + proc.stderr, proc.returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            output, code = repr(exc), -1
+        except subprocess.TimeoutExpired as exc:
+            stdout, stderr = timeout_output(exc.stdout), timeout_output(exc.stderr)
+            output, code = f"{argv[0]} exceeded its {timeout}s deadline.\n{stdout}\n{stderr}", -1
+        except OSError as exc:
+            output, code = f"{argv[0]}: {exc}", -1
         print(output, flush=True)
         print(f"exit={code}\n::endgroup::", flush=True)
         (reports / (name + ".log")).write_text(output, encoding="utf-8")
@@ -364,11 +374,11 @@ def main() -> int:
         return {str(root): snapshot(root) for root in watched}
 
     def unchanged(name: str, expected: dict[str, dict[str, str]] = before,
-                  *, allow_workbench_index: bool = False) -> None:
+                  *, indexed_workspaces: tuple[Path, ...] = ()) -> None:
         changes = {}
         for root in watched:
             original, actual = expected[str(root)], snapshot(root)
-            ignored = WORKBENCH_INDEX if allow_workbench_index and root in workspaces else set()
+            ignored = WORKBENCH_INDEX if root in indexed_workspaces else set()
             if any(original.get(key) != actual.get(key) for key in original.keys() | actual.keys()
                    if key not in ignored):
                 changes[str(root)] = {"before": original, "after": actual}
@@ -393,11 +403,17 @@ def main() -> int:
         config = config_home / "auto-pm" / ".auto-pm-workspace"
         missing = trial / "不存在 的工作空间"
         broken = trial / "重载失败 的工作空间"
+        failed_sync = trial / "索引失败 的工作空间"
         broken.mkdir()
         # DatabaseManager.init_schema() must fail before replacing the active workbench.
         (broken / ".auto-pm").write_text("file blocks creation of the SQLite directory", encoding="utf-8")
-        watched.append(broken)
-        before[str(broken)] = snapshot(broken)
+        # This workspace's SQLite schema succeeds, while index sync returns status=failed.
+        malformed_project = failed_sync / "SW-2099-903_合成项目 3"
+        malformed_project.mkdir(parents=True)
+        (malformed_project / ".copier-answers.yml").write_text("- malformed-payload\n", encoding="utf-8")
+        watched.extend((broken, failed_sync))
+        for root in (broken, failed_sync):
+            before[str(root)] = snapshot(root)
         (reports / "professional-workspace-before.json").write_text(
             json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -423,6 +439,7 @@ def main() -> int:
             launch("explicit-a-overrides-b", 0, 0, 1, 1, explicit=True)
             launch("invalid-path-keeps-b", 1, 1, 1, 1, target=missing, error="invalid")
             launch("reload-failure-keeps-b", 1, 1, 1, 1, target=broken, error="reload")
+            launch("index-sync-failure-keeps-b", 1, 1, 1, 1, target=failed_sync, error="sync")
             launch("restart-after-reload-failure", 1, 1, 1, 1)
             try:
                 if set_read_only("lock", "preferences", config.parent):
@@ -435,7 +452,7 @@ def main() -> int:
             set_read_only("restore", "installation", venv_root)
             (reports / "professional-workspace-after.json").write_text(
                 json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
-            unchanged("professional-use", allow_workbench_index=True)
+            unchanged("professional-use", indexed_workspaces=(*workspaces, failed_sync))
 
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")

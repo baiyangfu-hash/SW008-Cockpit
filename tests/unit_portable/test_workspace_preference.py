@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -91,6 +92,26 @@ def test_unusable_workspace_preferences_fall_back_to_discovery(
 
     legacy.write_text(str(file_path), encoding="utf-8")
     assert paths.WorkspacePaths.resolve().workspace_root == caller
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows normalizes trailing spaces in directory names")
+def test_saved_workspace_preserves_trailing_spaces(
+    tmp_path: Path, preference_locations: tuple[Path, Path]
+) -> None:
+    _, legacy = preference_locations
+    previous = tmp_path / "历史 工作区"
+    neighbor = tmp_path / "新 工作区"
+    selected = tmp_path / "新 工作区 "
+    for workspace in (previous, neighbor, selected):
+        workspace.mkdir()
+    legacy.write_text(str(previous), encoding="utf-8")
+    paths.write_workspace_preference(str(selected))
+
+    assert paths.read_workspace_preference() == selected
+
+    selected.rmdir()
+
+    assert paths.read_workspace_preference() == previous
 
 
 def test_workspace_preference_replaces_the_previous_file_atomically(

@@ -208,11 +208,10 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             # 2. 重新创建所有 Services
             new_project_service = ProjectService(workspace_root=new_path, db=new_db)
             new_change_service = ChangeService(workspace_root=new_path, db=new_db)
-            # 同步缓存
-            try:
-                new_project_service.sync_to_cache()
-            except Exception as exc:
-                sys.stderr.write(f"[WARNING] 切换工作空间自动同步数据库索引失败: {exc}\n")
+            # 项目列表使用索引。同步失败时继续使用原工作空间。
+            sync_result = new_project_service.sync_to_cache()
+            if sync_result.get("status") == "failed":
+                raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
 
             # 自动对账自愈
             try:

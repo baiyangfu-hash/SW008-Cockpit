@@ -473,10 +473,13 @@ class WorkbenchUseCases:
         def failure(message: str) -> CommandOutcome[dict[str, Any]]:
             saved_workspace = read_workspace_preference()
             payload["saved_workspace_root"] = str(saved_workspace) if saved_workspace else ""
+            saved_status = (
+                f"已保存的工作空间为 {saved_workspace}。"
+                if saved_workspace else "未找到可恢复的工作空间偏好。"
+            )
             return CommandOutcome(
                 False,
-                f"{message}。当前打开 {payload['workspace_root']}，"
-                f"已保存的工作空间为 {saved_workspace or '无'}。",
+                f"{message}。当前打开 {payload['workspace_root']}。{saved_status}",
                 payload,
             )
 

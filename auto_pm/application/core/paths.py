@@ -25,10 +25,10 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 # ── 工作空间级目录 ─────────────────────────────────────────
 
@@ -163,16 +163,13 @@ def read_workspace_preference() -> Path | None:
         try:
             configured = config_file.read_bytes().decode("utf-8")
             # 新记录写入完整绝对路径，保留路径自身的空白字符；旧记录可包含首尾空白。
-            if config_file == user_config and Path(configured).is_absolute():
-                workspace = Path(configured)
-                if workspace.is_dir():
-                    return workspace
-            configured = configured.strip()
+            if config_file != user_config:
+                configured = configured.strip()
             if configured:
                 workspace = _absolute_from(config_file.parent, configured)
                 if workspace.is_dir():
                     return workspace
-        except (OSError, UnicodeError, ValueError):
+        except (OSError, ValueError):
             continue
     return None
 
@@ -181,19 +178,22 @@ def write_workspace_preference(workspace: str) -> None:
     """用同一目录中的临时文件原子替换用户偏好。"""
     config_file = Path(get_config_file_path())
     config_file.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = None
+    temporary_path = config_file.with_name(f"{uuid4().hex}.tmp")
+    staged = False
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="", dir=config_file.parent, delete=False
+        # Windows 的 tempfile 会在 ACL 拒绝时重复尝试。独占创建让权限错误立即返回。
+        with open(
+            temporary_path, "x", encoding="utf-8", newline="",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
         ) as temporary:
-            temporary_path = Path(temporary.name)
+            staged = True
             temporary.write(workspace)
             temporary.flush()
             os.fsync(temporary.fileno())
         os.replace(temporary_path, config_file)
-        temporary_path = None
+        staged = False
     finally:
-        if temporary_path is not None:
+        if staged:
             temporary_path.unlink(missing_ok=True)
 
 

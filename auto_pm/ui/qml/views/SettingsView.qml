@@ -165,7 +165,6 @@ Rectangle {
         anchors.leftMargin: Theme.spacingMd
         anchors.rightMargin: Theme.spacingMd
         visible: resultMessage !== ""
-        height: visible ? implicitHeight : 0
         text: resultMessage
         font.pixelSize: Theme.fontSizeSm
         color: Theme.textPrimary
@@ -176,7 +175,7 @@ Rectangle {
     ScrollView {
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: resultBanner.bottom
+        anchors.top: resultBanner.visible ? resultBanner.bottom : navBar.bottom
         anchors.bottom: parent.bottom
         anchors.margins: Theme.spacingMd
         visible: errorMessage === ""
