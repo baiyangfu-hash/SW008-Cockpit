@@ -22,6 +22,20 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 & "$app\Scripts\auto-pm.exe" --workspace $workspace gui
 ```
 
+## 查看工程的管理数据
+
+普通工程可以直接打开，无需初始化 Git。专业工作台的 SQLite 索引位于当前用户的数据目录中。Windows 默认使用 `%LOCALAPPDATA%\auto-pm\workspaces`，每个工作空间的完整路径对应一个子目录。同名工程位于不同工作空间时，各自使用独立的索引和默认账本位置。
+
+下列命令显示当前选择的工程、控制根、账本和索引路径。它也适用于尚未创建账本的工程。
+
+```powershell
+& "$app\Scripts\auto-pm.exe" --workspace $workspace continuity location
+```
+
+已有外置账本绑定继续校验工作空间身份，按只读方式使用。受 Git 管理的控制根保留其账本和审批约束。需要查看独立控制根的数据时，可以用全局选项 `--control-root` 指定该目录。
+
+## 卸载试用包
+
 关闭窗口后可用下述命令卸载本次安装的应用包。虚拟环境里的依赖属于该试用环境。
 
 ```powershell

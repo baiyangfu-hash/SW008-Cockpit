@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import secrets
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cached_property
 from pathlib import Path
 
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
@@ -19,6 +21,7 @@ from auto_pm.application.core.pm_closure_service import (
     PmClosureService,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.contracts.continuity import (
     CheckpointItem,
     RunItem,
@@ -60,7 +63,14 @@ from auto_pm.contracts.pm_cockpit import (
 )
 from auto_pm.contracts.pm_facade import PlanningApprovalResult, PmConfirmationCard, PmRunOutcome
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping, WorkspaceRegistry
-from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.domain.models import ProjectInfo
+from auto_pm.infrastructure.continuity_store import (
+    ContinuityStore,
+    ContinuityStoreBindingError,
+    ContinuityStoreError,
+)
+
+_CockpitProject = WorkspaceProjectMapping | ProjectInfo
 
 log = logging.getLogger(__name__)
 
@@ -146,11 +156,20 @@ class PmCockpitService:
             if selected.is_absolute()
             else (self._control_root / selected).resolve()
         )
-        self._store = store or ContinuityStore(self._control_root)
+        self._scan_if_unregistered = registry_path is None and self._control_root == self._workspace_root
+        self._store_override = store
         self._closure_service = closure_service
         self._facade_override = facade
         self._approver = approver.strip()
         self._now = now or (lambda: datetime.now(UTC))
+
+    @cached_property
+    def _store(self) -> ContinuityStore:
+        return self._store_override or ContinuityStore(self._control_root)
+
+    def require_registered_project(self, project_id: str) -> None:
+        if not any(mapping.project_id == project_id for mapping in self._mappings(False)):
+            raise PmCockpitError("所选项目不在工作空间项目清单中。")
 
     def _real_facade(self) -> PmFacadeService:
         """The facade of the governed control root; execution runs against the GUI's own root."""
@@ -159,11 +178,15 @@ class PmCockpitService:
     def snapshot(self) -> PmCockpitSnapshot:
         """Return the default screen's complete status without initializing any persistence."""
         try:
-            mappings = self._mappings()
+            discovered = self._use_project_files()
+            mappings = self._mappings(discovered)
         except PmCockpitError as error:
             return PmCockpitSnapshot(projects=(), notices=(str(error),))
 
-        store_note = self._store_note()
+        try:
+            store_note = self._store_note()
+        except ContinuityStoreBindingError as error:
+            store_note = str(error)
         cards: list[PmCockpitProjectCard] = []
         activities: list[PmCockpitActivity] = []
         pending: list[PmCockpitPendingScopeCard] = []
@@ -175,9 +198,16 @@ class PmCockpitService:
                 continue
             try:
                 facts = self._snapshot_facts(mapping.project_id)
-                cards.append(self._card(mapping, facts))
+                card = self._card(mapping, facts)
+                if discovered:
+                    card = card.model_copy(update={
+                        "user_action": CockpitUserAction.NONE,
+                        "next_user_action": "可查看此项目的本机记录。",
+                    })
+                cards.append(card)
                 activities.extend(self._activities(mapping.project_id, facts))
-                pending.extend(self._pending_cards(mapping, facts, notices))
+                if not discovered:
+                    pending.extend(self._pending_cards(mapping, facts, notices))
                 boards.append(
                     self._board(
                         mapping,
@@ -187,7 +217,7 @@ class PmCockpitService:
                     )
                 )
             except (ContinuityStoreError, sqlite3.Error, OSError, ValueError) as error:
-                note = "连续性记录无法安全读取；驾驶舱没有尝试修复或重建它。"
+                note = str(error) if isinstance(error, ContinuityStoreBindingError) else "连续性记录无法安全读取。"
                 notices.append(f"{mapping.project_id}: {note}")
                 cards.append(self._unavailable_card(mapping, note, error))
         notices.append(self._capability_notice())
@@ -199,7 +229,7 @@ class PmCockpitService:
             notices=tuple(dict.fromkeys(notices)),
         )
 
-    def _board(self, mapping: WorkspaceProjectMapping, board: MissionBoard) -> PmCockpitMissionBoard:
+    def _board(self, mapping: _CockpitProject, board: MissionBoard) -> PmCockpitMissionBoard:
         """The four columns, read-only (TD-071 card 4): who is in hand, who waits for you, who is put down and why."""
 
         now = self._now()
@@ -260,8 +290,12 @@ class PmCockpitService:
 
     def evidence(self, project_id: str) -> PmCockpitEvidence:
         """Return bounded provenance for the evidence drawer, never execution credentials."""
-        mapping = self._mapping(project_id)
-        store_note = self._store_note()
+        discovered = self._use_project_files()
+        mapping = self._mapping(project_id, discovered)
+        try:
+            store_note = self._store_note()
+        except ContinuityStoreBindingError as error:
+            raise PmCockpitError(str(error)) from error
         if store_note:
             return self._empty_evidence(mapping.project_id, store_note)
         try:
@@ -287,6 +321,11 @@ class PmCockpitService:
         )
         currency, currency_reason = self._evidence_currency(mission)
         resume = self._resume(mission, work, run, facts, currency, currency_reason)
+        if discovered:
+            resume = resume.model_copy(update={
+                "user_action": CockpitUserAction.NONE,
+                "reason": "此项目可浏览本机记录，执行管理操作需先登记。",
+            })
         graph = tuple(
             PmCockpitWorkNode(
                 work_id=work.work_id,
@@ -474,7 +513,23 @@ class PmCockpitService:
             message=_PENDING_SYNC_MESSAGE,
         ), receipt.pending_reason or ""
 
-    def _mappings(self) -> tuple[WorkspaceProjectMapping, ...]:
+    def _use_project_files(self) -> bool:
+        return (
+            self._scan_if_unregistered
+            and not os.path.lexists(self._control_root / self._REGISTRY_RELATIVE_PATH)
+            and not os.path.lexists(self._workspace_root / ".git")
+        )
+
+    def _mappings(self, discovered: bool) -> tuple[_CockpitProject, ...]:
+        if discovered:
+            try:
+                projects = ProjectScanner(str(self._workspace_root)).scan()
+            except (OSError, ValueError, AttributeError) as error:
+                raise PmCockpitError(f"无法读取工程目录中的项目资料：{error}") from error
+            return tuple(
+                project for project in projects
+                if Path(project.path).resolve().is_relative_to(self._workspace_root)
+            )
         self._require_workspace_path(self._registry_path)
         if not self._registry_path.is_file():
             raise PmCockpitError("工作空间项目清单不存在，驾驶舱已保持只读并停止加载。")
@@ -486,8 +541,8 @@ class PmCockpitService:
             raise PmCockpitError("工作空间项目清单格式无效，驾驶舱没有猜测项目归属。") from error
         return registry.projects
 
-    def _mapping(self, project_id: str) -> WorkspaceProjectMapping:
-        for mapping in self._mappings():
+    def _mapping(self, project_id: str, discovered: bool) -> _CockpitProject:
+        for mapping in self._mappings(discovered):
             if mapping.project_id == project_id:
                 return mapping
         raise PmCockpitError("该项目不在工作空间项目清单中，无法显示未经登记的状态。")
@@ -562,7 +617,7 @@ class PmCockpitService:
         )
 
     def _card(
-        self, mapping: WorkspaceProjectMapping, facts: _ProjectFacts
+        self, mapping: _CockpitProject, facts: _ProjectFacts
     ) -> PmCockpitProjectCard:
         mission = self._primary_mission(facts.missions)
         work = self._primary_work(mission, facts.works)
@@ -599,7 +654,7 @@ class PmCockpitService:
 
     def _pending_cards(
         self,
-        mapping: WorkspaceProjectMapping,
+        mapping: _CockpitProject,
         facts: _ProjectFacts,
         notices: list[str],
     ) -> tuple[PmCockpitPendingScopeCard, ...]:
@@ -647,7 +702,7 @@ class PmCockpitService:
 
     def _unavailable_card(
         self,
-        mapping: WorkspaceProjectMapping,
+        mapping: _CockpitProject,
         note: str,
         error: Exception | None = None,
     ) -> PmCockpitProjectCard:
@@ -1034,9 +1089,10 @@ class PmCockpitService:
         return CockpitUserAction.NONE, "向 PM 描述下一项需求"
 
     def _read_set(self) -> tuple[str, ...]:
-        paths = [self._relative(self._registry_path)]
+        paths = [self._relative(self._registry_path)] if self._registry_path.is_file() else []
         if self._store.db_path.is_file():
-            paths.append(self._relative(self._store.db_path))
+            database = self._store.db_path
+            paths.append(self._relative(database) if database.is_relative_to(self._control_root) else str(database))
         return tuple(paths)
 
     @staticmethod
@@ -1056,7 +1112,9 @@ class PmCockpitService:
         }.get(value, value)
 
     @staticmethod
-    def _project_name(mapping: WorkspaceProjectMapping) -> str:
+    def _project_name(mapping: _CockpitProject) -> str:
+        if isinstance(mapping, ProjectInfo):
+            return mapping.name
         leaf = Path(mapping.project_root).name
         prefix = f"{mapping.project_id}_"
         return leaf.removeprefix(prefix).replace("_", " ") or mapping.project_id

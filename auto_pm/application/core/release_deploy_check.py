@@ -15,7 +15,6 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -25,6 +24,7 @@ from typing import Any
 from auto_pm.application.core.gate_run_service import GROUPS
 from auto_pm.application.core.release_consistency import check_release_consistency
 from auto_pm.contracts.user_evidence import is_user_confirmation
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.ledger_binding import LedgerBindingError, read_ledger_binding
 from auto_pm.infrastructure.process_probe import windows_command_lines
 
@@ -551,8 +551,12 @@ def _check_deploy_conflicts(root: Path, report: Preflight) -> None:
     if binding is not None:
         report.add("无残留发布冲突", FAIL, "当前外置账本仅支持读取，暂不能记录发布操作")
         return
-    db = root / ".auto-pm" / "continuity.db"
-    if not db.is_file():
+    try:
+        store = ContinuityStore(root)
+    except (ContinuityStoreError, OSError, ValueError) as error:
+        report.add("无残留发布冲突", UNVERIFIED, str(error))
+        return
+    if not store.db_path.exists():
         report.add("无残留发布冲突", PASS, "本机账本未初始化（无残留发布任务）")
         return
     slug = re.sub(r"[^A-Za-z0-9]+", "-", report.release_id).strip("-").upper() if report.release_id else ""
@@ -560,8 +564,7 @@ def _check_deploy_conflicts(root: Path, report: Preflight) -> None:
     allowed_run = f"RUN-DEPLOY-{slug}" if (report.resume_from and slug) else ""
     conflicts: list[str] = []
     try:
-        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-        try:
+        with store._read_connection() as conn:
             tables = {
                 row[0]
                 for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -594,11 +597,11 @@ def _check_deploy_conflicts(root: Path, report: Preflight) -> None:
                 ).fetchall():
                     if run_id != allowed_run:
                         conflicts.append(f"{run_id}({state})")
-        finally:
-            conn.close()
-    except sqlite3.Error as exc:
+    except (ContinuityStoreError, OSError) as exc:
         report.add("无残留发布冲突", UNVERIFIED, f"只读打开 continuity.db 失败：{exc}")
         return
+    finally:
+        store.close_read_snapshot()
     unique_conflicts = list(dict.fromkeys(conflicts))
     if unique_conflicts:
         report.add(

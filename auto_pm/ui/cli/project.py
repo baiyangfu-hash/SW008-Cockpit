@@ -1425,18 +1425,20 @@ def cmd_import(
     console.print(f"  导入路径: {dest_path}")
 
     # 同步到 DB 缓存（如果 DB 已存在）
-    db_path = os.path.join(app_ctx.workspace_root, ".auto-pm", "index.db")
-    if os.path.isfile(db_path):
-        try:
-            from auto_pm.db.connection import DatabaseManager
+    from auto_pm.db.connection import DatabaseManager
 
-            db = DatabaseManager(app_ctx.workspace_root)
+    db = None
+    try:
+        db = DatabaseManager(app_ctx.workspace_root)
+        if db.exists():
             db.init_schema()
-            svc_with_db = ProjectService(app_ctx.workspace_root, db=db)
-            svc_with_db.sync_to_cache(force_full=True)
+            ProjectService(app_ctx.workspace_root, db=db).sync_to_cache(force_full=True)
             console.print("[green]DB 缓存已同步[/green]")
-        except Exception as e:
-            console.print(f"[yellow]DB 缓存同步失败（不影响导入）: {e}[/yellow]")
+    except Exception as e:
+        console.print(f"[yellow]DB 缓存同步失败（不影响导入）: {e}[/yellow]")
+    finally:
+        if db is not None:
+            db.close()
 
 
 @project_group.command(name="register")

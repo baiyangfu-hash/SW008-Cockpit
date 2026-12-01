@@ -48,6 +48,7 @@ from pathlib import Path
 from PySide6.QtCore import QTimer, qInstallMessageHandler, QtMsgType
 from PySide6.QtGui import QGuiApplication
 workspace, artifact = Path(sys.argv[1]).resolve(), Path(sys.argv[2])
+expected = json.loads(sys.argv[3]) if len(sys.argv) == 4 else None
 messages = []
 def message(kind, context, text):
     messages.append((int(kind), text))
@@ -62,6 +63,18 @@ def finish():
         observed["visible"] = any(w.isVisible() for w in windows)
         for window in windows:
             if window.isVisible() and hasattr(window, "grabWindow"):
+                if expected is not None:
+                    from PySide6.QtQml import qmlContext
+                    bridge = qmlContext(window).contextProperty("pmCockpitBridge")
+                    result = bridge.loadSnapshot()
+                    cards = result["snapshot"]["projects"]
+                    observed["ledger_cards"] = cards
+                    assert result["success"] and len(cards) == 1, result
+                    for key, value in expected["card"].items():
+                        assert cards[0][key] == value, cards[0]
+                    if expected.get("binding_error"):
+                        notices = " ".join(result["snapshot"]["notices"])
+                        assert "绑定" in notices and "身份" in notices, notices
                 image = window.grabWindow()
                 if not image.isNull():
                     image.save(str(artifact))
@@ -73,11 +86,13 @@ def finish():
         app.quit()
 # Exercise installed entry's actual gui command; only add a timed normal quit.
 # No replacement of services, product resources, path resolver, or persistence.
-QTimer.singleShot(4000, finish)
+QTimer.singleShot(400 if expected else 4000, finish)
 entry = next(e for e in md.distribution("auto-pm").entry_points
              if e.group == "console_scripts" and e.name == "auto-pm")
-result = entry.load().main(args=["--workspace", str(workspace), "--control-root", str(workspace),
-                                "gui", "--debug"], standalone_mode=False)
+args = ["--workspace", str(workspace)]
+if expected is None:
+    args += ["--control-root", str(workspace)]
+result = entry.load().main(args=[*args, "gui", "--debug"], standalone_mode=False)
 bad = [text for kind, text in messages if kind in (int(QtMsgType.QtCriticalMsg), int(QtMsgType.QtFatalMsg))
        or any(token in text for token in ("ReferenceError:", "TypeError:", "failed to load component",
                                           "is not installed", "is not a type"))]
@@ -231,7 +246,7 @@ def exercise():
             if error == "invalid":
                 assert "路径不存在" in message, message
             elif error == "reload":
-                assert "重载失败" in message and ".auto-pm" in message, message
+                assert "重载失败" in message and "not a database" in message, message
             elif error == "sync":
                 assert "重载失败" in message and "has no attribute 'get'" in message, message
             elif error == "save":
@@ -307,13 +322,6 @@ def clean_environment(trial: Path) -> dict[str, str]:
                QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
     return env
 
-WORKBENCH_INDEX = {
-    ".auto-pm/",
-    ".auto-pm/index.db",
-    ".auto-pm/index.db-wal",
-    ".auto-pm/index.db-shm",
-}
-
 def timeout_output(stream: bytes | str | None) -> str:
     if isinstance(stream, bytes):
         return stream.decode("utf-8", errors="replace")
@@ -373,23 +381,20 @@ def main() -> int:
     def manifests() -> dict[str, dict[str, str]]:
         return {str(root): snapshot(root) for root in watched}
 
-    def unchanged(name: str, expected: dict[str, dict[str, str]] = before,
-                  *, indexed_workspaces: tuple[Path, ...] = ()) -> None:
+    def unchanged(name: str, expected: dict[str, dict[str, str]] = before) -> None:
         changes = {}
         for root in watched:
             original, actual = expected[str(root)], snapshot(root)
-            ignored = WORKBENCH_INDEX if root in indexed_workspaces else set()
-            if any(original.get(key) != actual.get(key) for key in original.keys() | actual.keys()
-                   if key not in ignored):
+            if original != actual:
                 changes[str(root)] = {"before": original, "after": actual}
         (reports / (name + "-workspace-changes.json")).write_text(
             json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
         steps.append({"stage": name + "-workspace-unchanged",
                       "result": "PRODUCT" if changes else "PASS", "changes": changes})
 
-    def set_read_only(action: str, name: str, target: Path) -> bool:
+    def set_read_only(action: str, name: str, target: Path, group: str = "workbench") -> bool:
         backup = trial / f"{name}-permissions.json"
-        return stage(f"07-workbench-{action}-{name}",
+        return stage(f"07-{group}-{action}-{name}",
                      [sys.executable, "-I", "-B", "-X", "utf8", "-c", PERMISSIONS,
                       action, str(target), str(backup)], category="ENVIRONMENT")
 
@@ -405,8 +410,19 @@ def main() -> int:
         broken = trial / "重载失败 的工作空间"
         failed_sync = trial / "索引失败 的工作空间"
         broken.mkdir()
-        # DatabaseManager.init_schema() must fail before replacing the active workbench.
-        (broken / ".auto-pm").write_text("file blocks creation of the SQLite directory", encoding="utf-8")
+        poison_cache = """
+import sys
+from pathlib import Path
+from auto_pm.db.connection import DatabaseManager
+workspace = Path(sys.argv[1])
+cache = Path(DatabaseManager(str(workspace)).db_path)
+assert not cache.is_relative_to(workspace)
+cache.parent.mkdir(parents=True, exist_ok=True)
+cache.write_bytes(b"deliberately invalid SQLite cache")
+"""
+        if not stage("07-workbench-prepare-broken-cache",
+                     [str(python), "-I", "-B", "-X", "utf8", "-c", poison_cache, str(broken)]):
+            return
         # This workspace's SQLite schema succeeds, while index sync returns status=failed.
         malformed_project = failed_sync / "SW-2099-903_合成项目 3"
         malformed_project.mkdir(parents=True)
@@ -452,7 +468,46 @@ def main() -> int:
             set_read_only("restore", "installation", venv_root)
             (reports / "professional-workspace-after.json").write_text(
                 json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
-            unchanged("professional-use", indexed_workspaces=(*workspaces, failed_sync))
+            unchanged("professional-use")
+
+    def check_ledgers() -> None:
+        probe = Path(__file__).with_name("installed_ledger_probe.py").resolve()
+        command = [str(python), "-I", "-B", "-X", "utf8", str(probe)]
+        manifest = reports / "ledger-fixtures.json"
+        if not stage("07-ledger-fixtures", [*command, "prepare", str(trial / "账本验收"), str(manifest)]):
+            return
+        fixtures = json.loads(manifest.read_text(encoding="utf-8"))
+        for folder in fixtures["watched"]:
+            watched.append(Path(folder))
+            before[folder] = snapshot(Path(folder))
+        (reports / "ledger-before.json").write_text(json.dumps(
+            manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
+        locked = []
+        try:
+            for name, folder in fixtures["read_only"].items():
+                locked.append((name, Path(folder)))
+                if not set_read_only("lock", name, Path(folder), "ledger"):
+                    return
+            cases = fixtures["cases"]
+            for index, case in enumerate([*cases, cases[0]], 1):
+                name = case["name"]
+                step = f"07-ledger-{index}-{name}"
+                stage(step + "-cli", [*command, "read", str(console), str(manifest), name])
+                card = {"project_id": fixtures["project_id"], "project_name": fixtures["project_name"],
+                        "mission_id": fixtures["mission_id"]}
+                if name == "mismatch":
+                    card["mission_id"] = ""
+                else:
+                    card["mission"] = case["title"]
+                expected = {"card": card, "binding_error": name == "mismatch"}
+                stage(step + "-gui", [str(python), "-I", "-B", "-X", "utf8", "-c", GUI,
+                      case["workspace"], str(reports / (step + ".png")), json.dumps(expected)], 90)
+        finally:
+            for name, folder in reversed(locked):
+                set_read_only("restore", name, folder, "ledger")
+        (reports / "ledger-after.json").write_text(json.dumps(
+            manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
+        unchanged("ledger-reads")
 
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")
@@ -494,6 +549,7 @@ def main() -> int:
             (reports / "synthetic-projects-after.json").write_text(
                 json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
             check_professional_workbench(identities)
+            check_ledgers()
     finally:
         # Add a separate sentinel and preserve the complete pre-uninstall manifests.
         for root in workspaces:
@@ -511,7 +567,6 @@ def main() -> int:
                    "first_failure": first_failure,
                    "constraints": str(constraint) if constraint else None,
                    "limits": ["Acceptance uses synthetic projects and offscreen QML.",
-                              "Professional workbench manages its existing SQLite index in each workspace.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)

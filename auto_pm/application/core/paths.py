@@ -243,8 +243,10 @@ class WorkspacePaths:
 
     @property
     def state_root(self) -> Path:
-        """Keep the legacy state location during the compatibility phase."""
-        return self.control_root / ".auto-pm"
+        """Directory containing the selected continuity ledger, including a legacy binding."""
+        from auto_pm.infrastructure.continuity_store import ContinuityStore
+
+        return ContinuityStore(self.control_root).db_path.parent
 
 
 #: 工具自己的发布目录（相对工作区）。项目绝不能创建在它下面：回退到旧版本时会连项目一起被换掉（N1）。

@@ -23,6 +23,7 @@ from auto_pm.contracts.pm_cockpit import (
     PmCockpitSnapshot,
 )
 from auto_pm.contracts.pm_facade import PmIntent
+from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 
 log = logging.getLogger(__name__)
 
@@ -205,11 +206,9 @@ class PmCockpitBridge(QObject):
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
-        self._facade = facade or (
-            PmFacadeService(control_root, execution_root=workspace_root)
-            if control_root
-            else PmFacadeService(workspace_root)
-        )
+        self._facade = facade
+        self._workspace_root = workspace_root
+        self._control_root = control_root or workspace_root
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
         self._thread_pool = thread_pool or QThreadPool.globalInstance()
@@ -342,9 +341,7 @@ class PmCockpitBridge(QObject):
         except ValueError:
             return {"success": False, "message": "请先选择这件事的类型：迭代、缺陷、紧急或技术债。"}
         try:
-            projects = self._service.snapshot().projects
-            if project_id not in {card.project_id for card in projects}:
-                return {"success": False, "message": "所选项目不在工作空间项目清单中。"}
+            self._service.require_registered_project(project_id)
             current_input = (project_id, objective, criteria, intake_kind.value)
             request_id = self._planning_request_id
             if current_input != self._planning_input or request_id is None:
@@ -357,8 +354,10 @@ class PmCockpitBridge(QObject):
             )
             self._planning_input = current_input
             self._planning_request_id = request_id
+            if self._facade is None:
+                self._facade = PmFacadeService(self._control_root, execution_root=self._workspace_root)
             draft = self._facade.create_classified_planning_draft(intent, intake_kind)
-        except (PmCockpitError, PmFacadeError, ValidationError, OSError, ValueError) as error:
+        except (PmCockpitError, PmFacadeError, ContinuityStoreError, ValidationError, OSError, ValueError) as error:
             return {"success": False, "message": f"草稿未保存：{error}"}
         return {
             "success": True,
