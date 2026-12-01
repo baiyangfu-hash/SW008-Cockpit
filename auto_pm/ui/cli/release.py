@@ -1,4 +1,4 @@
-"""Release CLI (D-146, card 1): ``release status`` and ``release deploy <commit> --check-only``.  Read-only; the real deploy comes in a later card.
+"""Release inspection, preflight, deployment and rollback commands.
 
 退出码：0 可以部署／状态已打印／部署完成；1 用法错误；2 没部署、指针没动：预检没通过（有失败或没法核实的项），或真部署停在切换之前
 （建账、构建中途停了，照信息重跑同一条命令接着做）；3 部署中途失败，指针已回退（账目保持打开，重试要新的用户确认引用）；
@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -39,25 +40,59 @@ def _root(ctx: click.Context) -> Path:
 
 @click.group(name="release")
 def release_group() -> None:
-    """发版：状态与部署前预检（只读）。"""
+    """查看发布状态、预检、部署或回退。"""
 
 
 @release_group.command(name="status")
 @click.option("--json", "as_json", is_flag=True, help="机器可读输出")
+@click.option("--probe", is_flag=True, help="运行所选受信控制根中与 HEAD 一致的 main.py，以新进程核对真实加载版本。")
 @click.pass_context
-def release_status(ctx: click.Context, as_json: bool) -> None:
-    """配置的有效版本与上一版、已装发布、发布记录是否互相一致、最近一次部署回执。"""
-
-    info = check.status(_root(ctx))
+def release_status(ctx: click.Context, as_json: bool, probe: bool) -> None:
+    """查看配置指针、实际加载版本、发布回执和待续办候选。"""
+    info = check.status(_root(ctx), probe=probe)
     if as_json:
         click.echo(json.dumps(info, ensure_ascii=False, indent=2))
         return
-    for slot, pointer in info["pointers"].items():
-        click.echo(f"{slot}: {pointer['release_id'] or '读不出'}（{pointer['updated_at'] or '无时间'}）")
-    click.echo(f"已装发布 {len(info['installed_releases'])} 个；发布记录一致性：{info['consistency']['status']}")
+    click.echo(f"配置的当前版本 {info['configured_active'] or '读不出'}，上一版本 {info['configured_previous'] or '读不出'}")
+    click.echo(info["runtime_identity"]["message"])
+    if not info["runtime_identity"]["launcher_present"]:
+        click.echo("所选控制根缺少 main.py 启动器。")
+    click.echo(f"已登记发布 {len(info['installed_releases'])} 个；发布记录一致性：{info['consistency']['status']}")
     for failure in info["consistency"]["failures"][:5]:
         click.echo(f"  ✗ {failure}")
     click.echo(f"最近部署回执：{info['last_receipt'] or '没有'}")
+    for history in info["historical_receipts"]:
+        click.echo(f"历史回执 {history['release_id']}：{history['receipt']}（原状态标识一致，历史检查点未核实）")
+    for candidate in info["candidates"]:
+        click.echo(f"{candidate['release_id']} [{candidate['phase']}] 原回退目标 {candidate['rollback_target'] or '未核实'}")
+        if candidate["backup"]:
+            label = "原备份" if candidate["backup_exists"] else "预留备份路径（尚未建立）"
+            click.echo(f"  {label}：{candidate['backup']}")
+        if candidate["rollback_command"]:
+            click.echo(f"  回退命令（需用户确认）：{candidate['rollback_command']}")
+        if candidate["receipt"]:
+            click.echo(f"  回执：{candidate['receipt']}")
+        if candidate.get("detail"):
+            click.echo(f"  {candidate['detail']}")
+        click.echo(f"  {candidate['next_step']}")
+    click.echo(f"下一步：{info['next_step']}")
+
+
+def _release_observation(root: Path, release_id: str) -> dict[str, Any]:
+    info = check.status(root)
+    return {
+        "configured_active": info["configured_active"], "configured_previous": info["configured_previous"],
+        "effective_release": info["effective_release"], "runtime_identity": info["runtime_identity"],
+        "candidate": next((item for item in info["candidates"] if item["release_id"] == release_id), None),
+    }
+
+
+def _print_observation(info: dict[str, Any], next_step: str) -> None:
+    click.echo(f"配置的当前版本 {info['configured_active'] or '未核实'}，上一版本 {info['configured_previous'] or '未核实'}")
+    click.echo(info["runtime_identity"]["message"])
+    if candidate := info["candidate"]:
+        click.echo(f"候选状态 {candidate['phase']}，原回退目标 {candidate['rollback_target'] or '未核实'}")
+    click.echo(f"下一步：{next_step}")
 
 
 @release_group.command(name="deploy")
@@ -87,27 +122,40 @@ def release_deploy(
             raise click.ClickException(f"--confirm-ref 不被接受：{problem}；没有用户原话不批准、不部署")
         require_runtime_identity_for_workspace(ctx)  # a real deploy writes the ledger and the pointers: the runtime identity must be clean first
         arm_for_heavy_job("deploy-gate")  # D-168: armed = the memory gate MAY freeze this process tree while it builds and checks; D-174: the adapter disarms before the pointers move; never raises
-    report = check.preflight(_root(ctx), commit, gate_verdict=gate_verdict, audit_signoff=audit_signoff)
-    if as_json and check_only:
-        click.echo(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
-    else:
+    root = _root(ctx)
+    report = check.preflight(root, commit, gate_verdict=gate_verdict, audit_signoff=audit_signoff)
+    data = report.to_dict()
+    exit_code = 0 if report.ok else 2
+    if not as_json:
         for line in report.render():
             click.echo(line)
-    if not report.ok:
-        ctx.exit(2)
-    if check_only:
-        ctx.exit(0)
-    assert drill_script is not None  # narrowed by the missing-options check above
-    try:
-        result = wiring.real_deploy(_root(ctx), report, approver=approver, confirm_ref=confirm_ref, card_file=card_file, drill_script=drill_script)
-    except LedgerError as error:  # a malformed confirmation reference stops before the books are touched
-        raise click.ClickException(str(error)) from error
-    except DeployError as error:
-        click.echo(f"部署没有完成：{error}")
-        # CHG-SCPT-2026-709: 4 only when the pointers may have moved; a stop before the switch is 2 (nothing deployed).
-        ctx.exit(3 if error.rolled_back else 4 if error.pointers_moved else 2)
-    click.echo(f"已部署 {result.release_id}，变更单 {result.change_id} 已完成，回执 {result.receipt}")
-    click.echo(f"回退命令：main.py release rollback {result.backup}")
+    next_step = ("核对本次批准、演练脚本及变更范围后，再决定是否部署。"
+                 if report.ok else "核对未通过的预检项及缺失的证据，再重跑本次预检。")
+    if report.ok and not check_only:
+        assert drill_script is not None
+        try:
+            result = wiring.real_deploy(root, report, approver=approver, confirm_ref=confirm_ref, card_file=card_file, drill_script=drill_script)
+        except LedgerError as error:
+            raise click.ClickException(str(error)) from error
+        except DeployError as error:
+            exit_code = 3 if error.rolled_back else 4 if error.pointers_moved else 2
+            data["result"] = {"ok": False, "message": str(error), "rolled_back": error.rolled_back, "pointers_moved": error.pointers_moved}
+            next_step = "核对原发布状态、指针、备份及收口证据，运行 auto-pm release status --json 后按候选提示处理。"
+        else:
+            data["result"] = {"ok": True, "release_id": result.release_id, "change_id": result.change_id,
+                              "receipt": str(result.receipt), "backup": str(result.backup),
+                              "message": f"已部署 {result.release_id}，变更单 {result.change_id} 已完成，回执 {result.receipt}"}
+            next_step = "保存原部署回执，核对启动版本。"
+        if not as_json:
+            click.echo(data["result"]["message"])
+        data["ok"] = data["result"]["ok"]
+    data["release_state"] = _release_observation(root, report.release_id)
+    data["next_step"] = next_step
+    if as_json:
+        click.echo(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        _print_observation(data["release_state"], next_step)
+    ctx.exit(exit_code)
 
 
 @release_group.command(name="ship")
@@ -138,10 +186,23 @@ def release_ship(ctx: click.Context, commit: str, check_only: bool, confirm_ref:
         root, commit, github=ship_mod.GhCli(root), confirm_ref="" if check_only else confirm_ref.strip(), approver=approver,
     )
     data = report.to_dict()
+    data["release_state"] = _release_observation(root, report.release_id)
+    candidate = data["release_state"]["candidate"]
+    if report.gate["state"] != "pass":
+        next_step = report.gate.get("next_step") or "核对本次提交的云端判决后重跑发版预检。"
+    elif report.audit["state"] != "present":
+        next_step = f"补齐本次候选的独立审计签字 {report.audit.get('path', '')}，再重跑预检。"
+    elif candidate:
+        next_step = candidate["next_step"]
+    elif report.result and not report.result.get("ok"):
+        next_step = "运行 auto-pm release status --json 核对本次部署的指针和原始备份。"
+    else:
+        next_step = ("经用户确认后可按本次预检部署。" if report.can_switch else "核对未通过的预检项后重跑。")
+    data["next_step"] = next_step
     if as_json:
         click.echo(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        click.echo(f"发版：提交 {report.commit[:12] or '?'} → {report.release_id or '?'}（现役 {report.active_release or '?'}）")
+        click.echo(f"发版：提交 {report.commit[:12] or '?'} → {report.release_id or '?'}（预检时的配置指针 {report.active_release or '?'}）")
         click.echo(f"  门禁：{report.gate['state']} {report.gate.get('run_url', '')} {report.gate['detail']}")
         click.echo(f"  审计签字：{report.audit['state']} {report.audit['detail']}")
         for item in data["preflight"]["checks"]:
@@ -151,6 +212,7 @@ def release_ship(ctx: click.Context, commit: str, check_only: bool, confirm_ref:
         click.echo(f"  能切换：{'是' if report.can_switch else '否'}")
         if report.result:
             click.echo(f"  结果：{report.result['message']}")
+        _print_observation(data["release_state"], next_step)
     if report.result is None:
         ctx.exit(0 if report.can_switch else 2)
     if report.result["ok"]:
@@ -178,13 +240,20 @@ def release_rollback(ctx: click.Context, backup_dir: Path, approval_evidence_ref
     refuse_agent_approval("退回发布版本（release rollback）", approval_evidence_ref)
     warn_runtime_identity(ctx, wiring.IDENTITY_PROJECT)  # the runtime may be exactly what is broken: warn, never refuse
     try:
-        result = ops.rollback(_root(ctx), backup_dir, wiring.cockpit_identity)
-    except ops.ReleaseOpsError as error:
-        raise click.ClickException(str(error)) from error
+        result = wiring.real_rollback(_root(ctx), backup_dir)
+    except (DeployError, ops.ReleaseOpsError) as error:
+        next_step = "保留原备份，运行 auto-pm release status --json 核对当前双指针及原回退目标。"
+        if as_json:
+            click.echo(json.dumps({"ok": False, "backup": str(backup_dir), "message": str(error),
+                                   "next_step": next_step}, ensure_ascii=False, indent=2))
+            ctx.exit(1)
+        raise click.ClickException(f"{error}。下一步：{next_step}") from error
+    result["next_step"] = "保留原备份和候选资料，运行 auto-pm release status --json 核对记录。"
     if as_json:
         click.echo(json.dumps(result, ensure_ascii=False, indent=2, default=str))
     else:
-        click.echo(f"已回退，有效版本 {result['active']}")
+        click.echo(f"回退目标 {result['active']}，启动器核实生效版本 {result['identity']['effective_release_id']}")
+        click.echo(f"下一步：{result['next_step']}")
 
 
 @release_group.command(name="trial")

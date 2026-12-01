@@ -140,6 +140,9 @@ def test_native_maintenance_needs_exact_identity_leaf_and_audit(monkeypatch, cas
         "window_seconds": 15,
     }
 
+    if path == probe.SPP:
+        event["new_start_boundary_sha256"] = probe.text_digest(new_time)
+
     def accepted(row, events):
         after = probe.scheduled_tasks_snapshot([row])
         audit = {key: events}
@@ -177,6 +180,29 @@ def test_native_maintenance_needs_exact_identity_leaf_and_audit(monkeypatch, cas
         )
     if path == probe.SPP:
         assert not accepted(update, [{**event, "window_seconds": 1}])
+        earlier = old_time.replace("12:10:03", "12:10:01")
+        earlier_row = {**original, "xml": xml.replace(old_time, earlier)}
+        audited_earlier = {**event, "new_start_boundary_sha256": probe.text_digest(earlier)}
+        assert accepted(earlier_row, [audited_earlier])
+        assert not accepted(earlier_row, [event])
+        assert not accepted(earlier_row, [{**audited_earlier, "window_seconds": 1}])
+        assert not accepted(earlier_row, [{**audited_earlier, "new_start_boundary_sha256": probe.text_digest(old_time)}])
+        three_seconds = old_time.replace("12:10:03", "12:10:00")
+        assert accepted(
+            {**original, "xml": xml.replace(old_time, three_seconds)},
+            [{**audited_earlier, "new_start_boundary_sha256": probe.text_digest(three_seconds)}],
+        )
+        too_early = old_time.replace("12:10:03", "12:09:40")
+        assert not accepted(
+            {**original, "xml": xml.replace(old_time, too_early)},
+            [{**audited_earlier, "new_start_boundary_sha256": probe.text_digest(too_early)}],
+        )
+        another_day = old_time.replace("2030-01-01", "2029-12-31")
+        assert not accepted(
+            {**original, "xml": xml.replace(old_time, another_day)},
+            [{**audited_earlier, "new_start_boundary_sha256": probe.text_digest(another_day), "window_seconds": 90000}],
+        )
+        assert not accepted(update, [{key: value for key, value in event.items() if key != "new_start_boundary_sha256"}])
     if path == probe.PUSH:
         assert not accepted(
             update, [{**event, "event_local_second_sha256": probe.text_digest(old_time)}]

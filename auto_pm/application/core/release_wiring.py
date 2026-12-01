@@ -40,8 +40,10 @@ from auto_pm.application.core.release_deploy_check import (
     Preflight,
     check_release_slot,
     exact_tree_ok,
+    original_pointers,
 )
 from auto_pm.application.core.release_ledger import PROJECT_ID, DeployPlan, LedgerError, pick_change
+from auto_pm.contracts.continuity import CheckpointItem
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 
 COMMAND_TIMEOUT_SECONDS = 300
@@ -186,14 +188,16 @@ class CockpitLedgerPort:
         found = self._store.find_run(run_id)
         return None if found is None else str(found.state)
 
-    def checkpoint_exists(self, checkpoint_id: str) -> bool:
+    def read_checkpoint(self, checkpoint_id: str) -> CheckpointItem | None:
         try:
-            self._store.get_checkpoint(checkpoint_id)
-        except Exception as error:  # noqa: BLE001
+            return self._store.get_checkpoint(checkpoint_id)
+        except ContinuityStoreError as error:
             if "不存在" in str(error):
-                return False
+                return None
             raise
-        return True
+
+    def checkpoint_exists(self, checkpoint_id: str) -> bool:
+        return self.read_checkpoint(checkpoint_id) is not None
 
     def ensure_station(self, path: Path) -> None:
         if (Path(path) / ".git").exists():
@@ -277,14 +281,26 @@ class ReleaseOpsAdapter:
         try:
             return ops.build(self._root, self._repo, self._commit)
         except Exception as error:  # noqa: BLE001 - whatever build raised, the deploy stops with its own error type
-            raise DeployError(f"构建发布失败，什么都没留下：{error}", pointers_moved=False) from error
+            raise DeployError(f"构建未完成，尚未切换指针；请用 release status 核对候选目录与清单：{error}", pointers_moved=False) from error
 
-    def switch(self, backup: Path) -> dict[str, Any]:
-        disarm_this_process()  # D-174: from here until the process exits the memory gate must not be able to freeze a half-verified switch
-        return ops.switch(self._root, self._release_id, self.active_release(), backup, self._identity)
+    def previous_release(self) -> str:
+        return ops.pointer_release(ops.container_of(self._root), "previous_release.json")
 
-    def rollback(self, backup: Path) -> dict[str, Any]:
-        return ops.rollback(self._root, backup, self._identity)
+    def pointer_fingerprints(self) -> dict[str, str]:
+        return ops.pointer_fingerprints(self._root)
+
+    def switch_phase(self, backup: Path, old: str, pointers: dict[str, str] | None) -> str:
+        try:
+            return ops.switch_phase(self._root, self._release_id, old, backup, original_pointers=pointers, commit=self._commit)
+        except (ops.ReleaseOpsError, OSError) as error:
+            raise DeployError(f"无法核实指针与本次备份 {backup}，请运行 release status 核对：{error}") from error
+
+    def switch(self, backup: Path, old: str, pointers: dict[str, str] | None) -> dict[str, Any]:
+        disarm_this_process()
+        return ops.switch(self._root, self._release_id, old, backup, self._identity, original_pointers=pointers, commit=self._commit)
+
+    def rollback(self, backup: Path, pointers: dict[str, str] | None) -> dict[str, Any]:
+        return ops.rollback(self._root, backup, self._identity, original_pointers=pointers)
 
     def manifest_entry_sha256(self, release_id: str) -> str:
         """The same digest ``build`` reports, read back from the manifest, so a resumed deploy still has it for the receipt."""
@@ -470,7 +486,7 @@ def plan_for(
 
     base = Path(root)
     container = ops.container_of(base)
-    old = report.resume_from if getattr(report, "resume_after_switch", False) else ops.pointer_release(container, "active_release.json")
+    old = report.resume_from or ops.pointer_release(container, "active_release.json")
     stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%SZ")
     evidence = base / ".auto-pm" / "reports" / f"{EVIDENCE_PREFIX}{report.release_id}"
     prefix = CONTAINER.as_posix()
@@ -481,7 +497,15 @@ def plan_for(
         release_id=report.release_id, old_release=old, commit=report.commit, confirm_ref=confirm_ref, approver=approver, paths=paths,
         station=base / ".auto-pm" / "worktrees" / f"deploy-{report.release_id}", evidence_dir=evidence, card_file=card_file,
     )
-    backup = Path(report.resume_backup) if getattr(report, "resume_after_switch", False) else evidence / f"pointer_backup_{stamp}"
+    backup = evidence / f"pointer_backup_{stamp}"
+    if report.resume_backup and report.resume_phase != "rolled_back":
+        backup = Path(report.resume_backup)
+    elif backup.exists():
+        # A fresh user confirmation after rollback must keep the previous attempt's original backup.
+        suffix = 1
+        while backup.exists():
+            suffix += 1
+            backup = evidence / f"pointer_backup_{stamp}_{suffix}"
     return plan, backup
 
 
@@ -491,6 +515,7 @@ def _deployment_lock(root: Path) -> Iterator[None]:
     path = root / ".auto-pm" / "reports" / "release-deploy.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
+        handle.seek(0)
         try:
             if sys.platform == "win32":
                 import msvcrt
@@ -503,6 +528,56 @@ def _deployment_lock(root: Path) -> Iterator[None]:
         except OSError as error:
             raise rd.DeployError("控制根已有发布在执行", pointers_moved=False) from error
         yield
+
+
+def _rollback_state_file(root: Path, offered: Path, resolved: Path) -> Path | None:
+    reports = (root / ".auto-pm" / "reports").resolve()
+    states = set()
+    # Check both sides of a backup directory link, including requests for a nested copy within an owned evidence folder.
+    for parent in (offered.parent.resolve(), resolved.parent):
+        if not parent.is_relative_to(reports):
+            continue
+        parts = parent.relative_to(reports).parts
+        if parts and os.path.normcase(parts[0]).startswith(os.path.normcase(EVIDENCE_PREFIX)):
+            path = reports / parts[0] / "state.json"
+            if os.path.lexists(path):
+                states.add(path)
+    if len(states) > 1:
+        raise rd.DeployError("回退备份跨越两个已有状态记录的发布目录，请核对原备份")
+    return next(iter(states), None)
+
+
+def real_rollback(root: Path, backup: Path, *, identity: ops.Identity | None = None) -> dict[str, Any]:
+    """A user-requested pointer restoration shares the deployment lock with build/switch/closure."""
+    with _deployment_lock(root):
+        offered = Path(backup)
+        backup = offered.resolve()
+        path = _rollback_state_file(root, offered, backup)
+        if path is None:
+            return ops.rollback(root, backup, identity or cockpit_identity)
+
+        state = rd.read_deploy_state(path)
+        release = state.get("release")
+        if not isinstance(release, str) or os.path.normcase(EVIDENCE_PREFIX + release) != os.path.normcase(path.parent.name):
+            raise rd.DeployError(f"原发布身份与 {path} 不一致，请核对发布号和原备份")
+        recorded = state.get("backup") or state.get("rollback_backup")
+        try:
+            same = isinstance(recorded, str) and Path(recorded).is_absolute() and backup.samefile(recorded)
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise rd.DeployError(f"回退备份与 {path} 记载的本次备份不符，请核对原备份路径")
+        confirmation = state.get("confirmation")
+        if not isinstance(confirmation, str) or not confirmation.strip():
+            raise rd.DeployError("原发布状态缺少确认引用，请核对该备份对应的发布证据")
+        pointers = original_pointers(state)
+        ops._check_backup_sums(backup)
+        if pointers and any(hashlib.sha256((backup / slot).read_bytes()).hexdigest() != expected for slot, expected in pointers.items()):
+            raise ops.ReleaseOpsError("原指针备份与本次发布记录不一致，已停止回退")
+        rd.update_deploy_state(path, rollback_intent=confirmation, rollback_backup=recorded)
+        result = ops.rollback(root, backup, identity or cockpit_identity, original_pointers=pointers)
+        rd.update_deploy_state(path, rolled_back_with=confirmation)
+        return result
 
 
 def real_deploy(
@@ -532,12 +607,17 @@ def _deploy_locked(
         raise rd.DeployError(f"部署前读不到原现役版本：{error}", pointers_moved=False) from error
     observed = Preflight(commit=report.commit, release_id=report.release_id)
     check_release_slot(base, observed)
-    resume_fields = ("resume_from", "resume_after_switch", "resume_confirmation", "resume_approver", "resume_change_id", "resume_backup", "resume_older")
+    resume_fields = ("resume_phase", "resume_from", "resume_after_switch", "resume_confirmation", "resume_approver", "resume_change_id", "resume_backup", "resume_older")
     if current != report.active_release or not observed.ok or any(getattr(observed, key) != getattr(report, key) for key in resume_fields):
-        raise rd.DeployError("发布槽位或现役版本在预检后变化，请重新预检", pointers_moved=False)
-    if report.resume_after_switch and (confirm_ref != report.resume_confirmation or approver != report.resume_approver):
-        raise rd.DeployError("续办必须使用原发布的确认引用与批准人", pointers_moved=True)
+        raise rd.DeployError("发布槽位或现役版本在预检后变化，请重新预检",
+                             pointers_moved=current != report.active_release or report.resume_after_switch or observed.resume_phase == "partial_switch")
+    if report.resume_approver and approver != report.resume_approver:
+        raise rd.DeployError("续办必须核对原 Decision 的批准人", pointers_moved=report.resume_after_switch or report.resume_phase == "partial_switch")
+    if report.resume_confirmation and (confirm_ref != report.resume_confirmation or approver != report.resume_approver):
+        raise rd.DeployError("续办必须使用原发布的确认引用与批准人", pointers_moved=report.resume_phase in ("partial_switch", "switched", "completed"))
     if card_file is None:
+        if report.resume_from and not release_card.card_path(base, report.release_id).is_file():
+            raise rd.DeployError("找不到原发布实施卡，请提供原 --card-file，不能为续办补造入账卡", pointers_moved=report.resume_after_switch)
         try:
             card_file = release_card.ensure_card(
                 base, release_id=report.release_id, old_release=report.resume_from or ops.pointer_release(ops.container_of(base), "active_release.json"), commit=report.commit,
@@ -546,16 +626,35 @@ def _deploy_locked(
             raise rd.DeployError(f"入账卡没生成，什么都没写、指针没动：{error}", pointers_moved=False) from error
     plan, backup = plan_for(base, report, approver=approver, confirm_ref=confirm_ref, card_file=card_file)
     container = ops.container_of(base)
-    older = report.resume_older if report.resume_after_switch else ops.pointer_release(container, "previous_release.json")
+    older = report.resume_older or ops.pointer_release(container, "previous_release.json")
     identity: ops.Identity = cockpit_identity
     run = cockpit_runner(base)
     store = ContinuityStore(base)
     ledger = CockpitLedgerPort(base, run=run, changes=ChangeService(str(base)), store=store)
-    resume_run = ledger.run_state(plan.run_id) if report.resume_after_switch else None
-    if report.resume_after_switch and resume_run not in ("RUNNING", "VERIFYING", "SUCCEEDED"):
-        raise rd.DeployError("原发布 Run 不在可续办状态，未创建新的 Run", pointers_moved=True)
-    if report.resume_after_switch and resume_run == "SUCCEEDED" and not ledger.checkpoint_exists(plan.checkpoint_id):
-        raise rd.DeployError("原发布 Run 已成功但缺少原检查点，不能补造收口证据", pointers_moved=True)
+    resume_run = None
+    if report.resume_from:
+        try:
+            work = store.get_work(plan.work_id)
+            run_record = store.find_run(plan.run_id)
+            if (
+                work.subject_project_id != PROJECT_ID or work.authorization_ref != plan.decision_id
+                or work.owner != plan.owner or work.read_only or not set(plan.paths) <= set(work.scope_paths)
+                or run_record is None or run_record.work_id != work.work_id or run_record.executor_id != plan.owner
+                or not set(plan.paths) <= set(run_record.owned_paths) or Path(run_record.worktree_path).resolve() != plan.station.resolve()
+            ):
+                raise LedgerError("原发布 Work/Run 的项目、Decision、工位、执行人或范围不一致")
+            resume_run = str(run_record.state)
+            checkpoint = ledger.read_checkpoint(plan.checkpoint_id)
+            if resume_run not in ("RUNNING", "VERIFYING", "SUCCEEDED"):
+                raise LedgerError("原发布 Run 不在可续办状态")
+            if resume_run == "SUCCEEDED" and checkpoint is None:
+                raise LedgerError("原发布 Run 已成功但缺少原检查点，不能补造收口证据")
+            if not report.resume_after_switch and (resume_run != "RUNNING" or work.state != "IN_PROGRESS" or checkpoint is not None):
+                raise LedgerError("指针尚未切换，原 Work/Run/检查点却不处于实施中，请核对原账目")
+        except (ContinuityStoreError, LedgerError) as error:
+            raise rd.DeployError(f"原发布账目无法核实：{error}", pointers_moved=report.resume_after_switch or report.resume_phase == "partial_switch") from error
+        finally:
+            store.close_read_snapshot()
     if report.resume_from and resume_run != "SUCCEEDED":
         rd.require_new_confirmation(plan)
         try:

@@ -17,12 +17,16 @@ Opening the release-intake pull requests stays a separate step (``release_intake
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -38,7 +42,7 @@ _MERGE_PR = re.compile(r"^Merge pull request #(\d+) from \S+\s*(.*)$")
 class GitHubPort(Protocol):
     def gate_runs(self, commit: str) -> list[dict[str, Any]]: ...
 
-    def download_verdict(self, run_id: int, commit: str, dest: Path) -> Path | None: ...
+    def download_verdict(self, run_id: int, commit: str, dest: Path, *, attempt: int = 1) -> Path | None: ...
 
 
 @dataclass
@@ -80,95 +84,122 @@ def candidate_dir(root: Path, release_id: str) -> Path:
     return Path(root) / CANDIDATES_DIR / release_id
 
 
+def _full_gate(content: bytes, commit: str) -> tuple[bool, str]:
+    verdict = json.loads(content.decode("utf-8"))
+    if not isinstance(verdict, dict):
+        return False, "判决文件的顶层不是 JSON 对象"
+    return check.validate_full_gate_verdict(verdict, commit)
+
+
 def _gate(
     root: Path, commit: str, release_id: str, github: GitHubPort
 ) -> tuple[dict[str, Any], Path | None]:
-    target = candidate_dir(root, release_id) / "gate_verdict.json"
+    folder = candidate_dir(root, release_id)
+    target = folder / "gate_verdict.json"
+    marker = folder / "gate_verdict.run"
+    retry = f"auto-pm release ship {commit} --check-only"
+    info: dict[str, Any] = {
+        "state": "error", "run_id": None, "run_attempt": None, "run_url": "",
+        "verdict_path": "", "verdict_sha256": "", "next_step": retry,
+    }
+
+    def blocked(state: str, reason: str) -> tuple[dict[str, Any], None]:
+        info.update(state=state, detail=f"{reason}。下一步：{retry}")
+        return info, None
+
     try:
         runs = github.gate_runs(commit)
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
-        if target.is_file():
-            note = target.with_name("gate_verdict.run")
-            cached = note.read_text(encoding="utf-8").strip() if note.is_file() else ""
-            return _verdict_info(
-                target,
-                commit,
-                int(cached) if cached.isdigit() else None,
-                "",
-                "拿不到 GitHub 上的运行记录，用的是上次下载的判决（可能不是最新一轮）",
-            ), target
-        return {
-            "state": "error",
-            "run_id": None,
-            "run_url": "",
-            "verdict_path": "",
-            "verdict_sha256": "",
-            "detail": f"拿不到 GitHub 上的运行记录：{error}",
-        }, None
-    if not runs:
-        return {
-            "state": "missing",
-            "run_id": None,
-            "run_url": "",
-            "verdict_path": "",
-            "verdict_sha256": "",
-            "detail": f"提交 {commit[:12]} 还没跑过云端 gate-full",
-        }, None
-    run = runs[0]  # newest first
-    run_id, url = int(run["id"]), str(run.get("url", ""))
-    if run.get("status") != "completed":
-        return {
-            "state": "running",
-            "run_id": run_id,
-            "run_url": url,
-            "verdict_path": "",
-            "verdict_sha256": "",
-            "detail": "云端 gate-full 还在跑",
-        }, None
-    run_note = target.with_name("gate_verdict.run")
-    cached_run = run_note.read_text(encoding="utf-8").strip() if run_note.is_file() else ""
-    if target.is_file() and cached_run != str(run_id):
-        target.unlink()  # a newer gate run of the same commit: the cached verdict belongs to another run
-    if not target.is_file():
-        downloaded = github.download_verdict(run_id, commit, target.parent)
-        if downloaded is None:
-            return {
-                "state": "error",
-                "run_id": run_id,
-                "run_url": url,
-                "verdict_path": "",
-                "verdict_sha256": "",
-                "detail": "运行结束了，但下载不到判决产物",
-            }, None
-        if downloaded != target:
-            shutil.copyfile(downloaded, target)
-        run_note.write_text(str(run_id), encoding="utf-8")
-    return _verdict_info(target, commit, run_id, url, ""), target
+        if not runs:
+            return blocked("missing", f"未找到提交 {commit[:12]} 的 gate-full 运行，请先完成该提交的全量门禁")
+        run = runs[0]  # The port returns the most recent run first.
+        run_id, attempt = run["id"], run["attempt"]
+        if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+            return blocked("error", "无法核实 gate-full 的运行编号或尝试次数")
+        info.update(run_id=run_id, run_attempt=attempt, run_url=run.get("url", ""))
+        if run.get("commit") != commit:
+            return blocked("error", "云端运行的提交与候选提交不一致")
+        if run.get("status") != "completed":
+            return blocked("running", "等待当前 gate-full 运行结束")
+        if run.get("conclusion") != "success":
+            return blocked("fail", f"本次 gate-full 结论为 {run.get('conclusion') or '未知'}，请先处理门禁结果")
 
+        identity = {"commit": commit, "run_id": run_id, "attempt": attempt}
+        objects = folder / "gate-evidence"
 
-def _verdict_info(
-    path: Path, commit: str, run_id: int | None, url: str, note: str
-) -> dict[str, Any]:
-    data = check._json(path)  # noqa: SLF001 - reuse release preflight JSON reader
-    if data is None:
-        return {
-            "state": "error",
-            "run_id": run_id,
-            "run_url": url,
-            "verdict_path": str(path),
-            "verdict_sha256": "",
-            "detail": "判决文件读不出",
-        }
-    ok, reason = check.validate_full_gate_verdict(data, commit)
-    detail = f"{note}；{reason}" if (note and not ok) else (note or reason)
-    return {
-        "state": "pass" if ok else "fail",
-        "run_id": run_id,
-        "run_url": url,
-        "verdict_path": str(path),
-        "verdict_sha256": check._sha256(path),  # noqa: SLF001 - the same digest the audit line carries
-        "detail": detail,
-    }
+        def evidence_path(digest: str) -> Path:
+            return objects / f"{run_id}-{attempt}-{digest}.json"
+
+        receipt = check._json(marker)
+        digest = (receipt or {}).get("sha256")
+        content = None
+        if (isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)
+                and receipt == {**identity, "sha256": digest}):
+            try:
+                cached = evidence_path(digest).read_bytes()
+            except OSError:
+                pass
+            else:
+                if hashlib.sha256(cached).hexdigest() == digest:
+                    try:
+                        valid, detail = _full_gate(cached, commit)
+                    except ValueError:
+                        valid, detail = False, ""
+                    if valid:
+                        content = cached
+                        if target.is_file() and target.read_bytes() == cached:
+                            immutable = evidence_path(digest)
+                            info.update(state="pass", detail=detail, verdict_path=str(immutable), verdict_sha256=digest, next_step="")
+                            return info, immutable
+
+        folder.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".gate-") as area:
+            scratch = Path(area)
+            if content is None:
+                if attempt == 1:
+                    download = github.download_verdict(run_id, commit, scratch)
+                else:
+                    download = github.download_verdict(run_id, commit, scratch, attempt=attempt)
+                if download is None:
+                    return blocked("missing", "本次 gate-full 缺少可验证的判决产物，请核对运行工件")
+                try:
+                    source = download.resolve(strict=True)
+                except RuntimeError as error:
+                    raise ValueError("本次工件下载路径无效") from error
+                if not source.is_relative_to(scratch.resolve()) or not source.is_file():
+                    return blocked("error", "下载没有返回本次暂存目录中的判决文件")
+                content = source.read_bytes()
+                # A rerun may have started or a different run may have completed during the download.
+                latest = github.gate_runs(commit)
+                if not latest or latest[0] != run:
+                    return blocked("error", "下载期间 gate-full 的运行状态发生变化，请核对当前运行")
+
+            valid, detail = _full_gate(content, commit)
+            if not valid:
+                return blocked("fail", detail)
+            digest = hashlib.sha256(content).hexdigest()
+            immutable = evidence_path(digest)
+            objects.mkdir(exist_ok=True)
+
+            def publish(path: Path, payload: bytes) -> None:
+                try:
+                    if path.read_bytes() == payload:
+                        return
+                except FileNotFoundError:
+                    pass
+                staged = scratch / "publish.tmp"
+                staged.write_bytes(payload)
+                os.replace(staged, path)
+
+            # The preflight and audit always consume these exact bytes, even across concurrent runs.
+            publish(immutable, content)
+            publish(marker, json.dumps({**identity, "sha256": digest}).encode("utf-8"))
+            publish(target, content)  # Preserve the conventional filename for other readers.
+            info.update(state="pass", detail=detail, verdict_path=str(immutable), verdict_sha256=digest, next_step="")
+            return info, immutable
+    except subprocess.TimeoutExpired:
+        return blocked("error", "获取本次 gate-full 证据超时，请确认 GitHub 可访问后重试")
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as error:
+        return blocked("error", f"无法核实本次 gate-full 证据：{error}")
 
 
 def _audit(root: Path, release_id: str) -> tuple[dict[str, Any], Path | None]:
@@ -204,6 +235,13 @@ def _changes(root: Path, active_release: str, commit: str) -> list[dict[str, Any
     return changes
 
 
+def _configured_release(root: Path) -> str:
+    try:
+        return ops.pointer_release(ops.container_of(root), "active_release.json")
+    except ops.ReleaseOpsError:
+        return ""  # Preflight reports the missing or unreadable configured pointer.
+
+
 def ship(
     root: Path,
     commit_spec: str,
@@ -218,7 +256,7 @@ def ship(
     root = Path(root)
     first = check.preflight(root, commit_spec)  # only to resolve the commit and the release id
     commit, release_id = first.commit, first.release_id
-    active = ops.pointer_release(ops.container_of(root), "active_release.json")
+    active = _configured_release(root)
     gate, verdict_path = (
         _gate(root, commit, release_id, github)
         if commit and release_id
@@ -267,7 +305,7 @@ def ship(
             "receipt": "",
             "backup": "",
             "change_id": "",
-            "message": "预检没过，什么都没写",
+            "message": f"预检未通过，当前配置为 {active or '未知'}。请处理未通过项后重新运行 auto-pm release ship {commit} --check-only",
         }
         return ship_report
     from auto_pm.application.core import release_wiring as wiring
@@ -293,9 +331,11 @@ def ship(
             "receipt": "",
             "backup": "",
             "change_id": "",
-            "message": str(error),
+            "message": f"{error}。请运行 auto-pm release status --json 查看当前配置与续办步骤。",
         }
         return ship_report
+    finally:
+        ship_report.active_release = _configured_release(root)
     ship_report.result = {
         "ok": True,
         "rolled_back": False,
@@ -343,13 +383,17 @@ class GhCli:
                 "--limit",
                 "5",
                 "--json",
-                "databaseId,status,conclusion,url,createdAt",
+                "databaseId,attempt,headSha,status,conclusion,url,createdAt",
             )
         )
-        runs = sorted(data, key=lambda r: str(r.get("createdAt", "")), reverse=True)
+        if not isinstance(data, list) or any(not isinstance(run, dict) for run in data):
+            raise ValueError("GitHub 未返回有效的门禁运行列表")
+        runs = sorted(data, key=lambda r: (str(r.get("createdAt", "")), int(r["databaseId"])), reverse=True)
         return [
             {
                 "id": r["databaseId"],
+                "attempt": r["attempt"],
+                "commit": r["headSha"],
                 "status": r.get("status"),
                 "conclusion": r.get("conclusion"),
                 "url": r.get("url", ""),
@@ -357,19 +401,44 @@ class GhCli:
             for r in runs
         ]
 
-    def download_verdict(self, run_id: int, commit: str, dest: Path) -> Path | None:
+    def _rerun_artifacts(self, run_id: int, commit: str, attempt: int) -> set[str]:
+        # gh run download selects an artifact by run and name, not by attempt. A rerun
+        # can leave an older same-name artifact behind. Check its server-side creation time.
+        endpoint = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"
+        run = json.loads(self._gh("api", f"{endpoint}/attempts/{attempt}"))
+        if run["id"] != run_id or run["head_sha"] != commit or run["run_attempt"] != attempt:
+            raise ValueError("无法核实重新运行的提交与尝试编号")
+        started = datetime.fromisoformat(run["run_started_at"])
+        pages = json.loads(self._gh("api", "--paginate", "--slurp", f"{endpoint}/artifacts?per_page=100"))
+        by_name: dict[str, list[dict[str, Any]]] = {}
+        for page in pages:
+            for artifact in page["artifacts"]:
+                if artifact["expired"] is False:
+                    by_name.setdefault(artifact["name"], []).append(artifact)
+        return {
+            name for name, matches in by_name.items() if len(matches) == 1
+            and datetime.fromisoformat(matches[0]["created_at"]) > started
+        }
+
+    def download_verdict(self, run_id: int, commit: str, dest: Path, *, attempt: int = 1) -> Path | None:
         dest.mkdir(parents=True, exist_ok=True)
+        allowed = self._rerun_artifacts(run_id, commit, attempt) if attempt > 1 else None
         for name in (f"gate-verdict-{commit[:12]}", "gate-verdict"):
-            scratch = dest / f"_download_{name}"
-            try:
-                self._gh("run", "download", str(run_id), "-n", name, "-D", str(scratch))
-            except OSError:
+            if allowed is not None and name not in allowed:
                 continue
-            summary = scratch / "gate_summary.json"
-            if summary.is_file():
+            with tempfile.TemporaryDirectory(dir=dest, prefix=".artifact-") as area:
+                try:
+                    self._gh("run", "download", str(run_id), "-n", name, "-D", area)
+                except OSError as error:
+                    if re.search(r"no (?:matching |valid )?artifacts? (?:(?:were )?found|match)", str(error), re.I):
+                        continue
+                    raise
+                summary = Path(area) / "gate_summary.json"
+                if summary.is_symlink() or not summary.is_file():
+                    raise ValueError(f"工件 {name} 缺少有效的 gate_summary.json")
+                if not summary.resolve().is_relative_to(Path(area).resolve()):
+                    raise ValueError("门禁工件超出本次下载目录")
                 target = dest / "gate_verdict.json"
                 shutil.copyfile(summary, target)
-                shutil.rmtree(scratch, ignore_errors=True)
                 return target
-            shutil.rmtree(scratch, ignore_errors=True)
         return None
