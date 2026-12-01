@@ -31,6 +31,7 @@ Rectangle {
     signal requestArchivePmSession()
     signal requestShowAbout()
     signal requestShowGlobalSettings()
+    signal requestChangeWorkspaceFolder(url folder)
 
     // ── 内部状态 ────────────────────────────────────────
     property var settingsData: ({})
@@ -156,11 +157,26 @@ Rectangle {
         font.pixelSize: Theme.fontSizeMd
     }
 
+    Text {
+        id: resultBanner
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: navBar.bottom
+        anchors.leftMargin: Theme.spacingMd
+        anchors.rightMargin: Theme.spacingMd
+        visible: resultMessage !== ""
+        height: visible ? implicitHeight : 0
+        text: resultMessage
+        font.pixelSize: Theme.fontSizeSm
+        color: Theme.textPrimary
+        wrapMode: Text.Wrap
+    }
+
     // ── 设置内容（4 个卡片）────────────────────────────
     ScrollView {
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: navBar.bottom
+        anchors.top: resultBanner.bottom
         anchors.bottom: parent.bottom
         anchors.margins: Theme.spacingMd
         visible: errorMessage === ""
@@ -467,16 +483,6 @@ Rectangle {
                 }
             }
 
-            // ── 结果消息 ─────────────────────────────────
-            Text {
-                Layout.fillWidth: true
-                visible: resultMessage !== ""
-                text: resultMessage
-                font.pixelSize: Theme.fontSizeSm
-                color: Theme.textSecondary
-                wrapMode: Text.WordWrap
-            }
-
             Item { Layout.fillHeight: true }
         }
     }
@@ -602,28 +608,8 @@ Rectangle {
     FolderDialog {
         id: workspaceDirDialog
         title: "选择全局工作空间根目录"
-        currentFolder: settingsData.workspace_root ? "file:///" + settingsData.workspace_root.replace(/\\/g, "/") : ""
-        onAccepted: {
-            var path = selectedFolder.toString()
-            if (path.indexOf("file:///") === 0) {
-                path = path.substring(8);
-            } else if (path.indexOf("file://") === 0) {
-                path = path.substring(7);
-            }
-            path = path.replace(/\//g, "\\")
-            path = decodeURIComponent(path)
-
-            var res = workbenchBridge.saveWorkspaceRoot(path)
-            if (res && res.config_saved) {
-                resultMessage = res.message
-                loadData()
-                if (res.runtime_reloaded) {
-                    workbenchBridge.refreshProjects()
-                }
-            } else {
-                resultMessage = "保存失败: " + (res ? res.message : "未知错误")
-            }
-        }
+        currentFolder: workbenchBridge ? workbenchBridge.workspaceFolderUrl(settingsData.workspace_root || "") : ""
+        onAccepted: root.requestChangeWorkspaceFolder(selectedFolder)
     }
 
     Component.onCompleted: loadData()

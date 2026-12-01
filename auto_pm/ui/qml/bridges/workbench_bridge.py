@@ -11,7 +11,7 @@ Workbench Bridge (QML)"""
 import dataclasses
 from typing import Any
 
-from PySide6.QtCore import Property, QObject, Signal, Slot
+from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
 from auto_pm.application.workbench_facade import WorkbenchFacade
 
@@ -233,6 +233,14 @@ class WorkbenchBridge(QObject):
                 **payload,
             }
         return {"success": False, "message": "未初始化或功能不可用"}
+
+    @Slot(QUrl, result="QVariant")
+    def saveWorkspaceFolder(self, folder: QUrl) -> dict[str, Any]:
+        return self.saveWorkspaceRoot(folder.toLocalFile())
+
+    @Slot(str, result=QUrl)
+    def workspaceFolderUrl(self, workspace_root: str) -> QUrl:
+        return QUrl.fromLocalFile(workspace_root)
 
     @Slot(str, result="QVariant")
     def initializeProjectPm(self, project_id: str) -> dict[str, Any]:

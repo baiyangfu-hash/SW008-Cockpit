@@ -1,15 +1,16 @@
 """Direct acceptance harness: installed wheel only; no source-tree product imports."""
 from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 PROBE = r"""
 import importlib, importlib.metadata as md, json, sys
@@ -103,6 +104,168 @@ assert foreign not in ids
 print(json.dumps({"selected_workspace": workspace, "actual_project_ids": ids}, ensure_ascii=False))
 """
 
+PERMISSIONS = r"""
+import csv, json, os, stat, subprocess, sys
+from pathlib import Path
+
+action, target, backup = sys.argv[1:]
+target, backup = Path(target), Path(backup)
+if os.name == "nt":
+    output = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
+    _, sid = next(csv.reader(output.strip().splitlines()))
+    trustee = "*" + sid
+    if action == "lock":
+        args = ["/deny", trustee + ":(OI)(CI)(WD,AD,WEA,WA,DE,DC)"]
+    else:
+        args = ["/remove:d", trustee]
+    subprocess.run(["icacls", str(target), *args], check=True)
+elif action == "lock":
+    modes = {str(path): stat.S_IMODE(path.stat().st_mode)
+             for path in (target, *target.rglob("*")) if not path.is_symlink()}
+    backup.write_text(json.dumps(modes), encoding="utf-8")
+    for path, mode in modes.items():
+        Path(path).chmod(mode & ~0o222)
+elif backup.exists():
+    for path, mode in json.loads(backup.read_text(encoding="utf-8")).items():
+        Path(path).chmod(mode)
+print(f"{action}: {target}")
+"""
+
+ADVANCED_GUI = r"""
+import importlib.metadata as md, json, sys, traceback
+from pathlib import Path
+
+import auto_pm
+from PySide6.QtCore import QObject, QTimer, QtMsgType, QUrl, qInstallMessageHandler
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import qmlContext
+from PySide6.QtQuick import QQuickItem
+
+case = json.loads(sys.argv[1])
+config = Path(case["config"])
+artifact = Path(case["screenshot"])
+messages, errors = [], []
+
+def qt_message(kind, context, text):
+    messages.append((kind, text))
+    print(f"QT[{int(kind)}] {text}", file=sys.stderr, flush=True)
+
+def verify_create_denied(folder):
+    probe = folder / ".installed-product-write-probe"
+    try:
+        with probe.open("xb"):
+            pass
+    except PermissionError:
+        return
+    probe.unlink()
+    raise AssertionError(f"Process can create a file in read-only {folder}")
+
+def verify_write_denied(path):
+    try:
+        with path.open("r+b"):
+            pass
+    except PermissionError:
+        return
+    raise AssertionError(f"Process can open read-only {path} for writing")
+
+def read_preference():
+    return config.read_text(encoding="utf-8") if config.exists() else ""
+
+qInstallMessageHandler(qt_message)
+app = QGuiApplication(["installed-professional-workbench"])
+
+def exercise():
+    window = None
+    try:
+        window, = [item for item in app.topLevelWindows() if item.isVisible()]
+        context = qmlContext(window)
+        settings = context.objectForName("settingsView")
+        bridge = context.contextProperty("workbenchBridge")
+        model = context.contextProperty("projectModel")
+        package_file = Path(auto_pm.__file__).resolve()
+        verify_create_denied(Path(sys.prefix))
+        verify_create_denied(package_file.parent.parent)
+        verify_create_denied(package_file.parent)
+        verify_write_denied(package_file)
+        observed_preference = read_preference()
+        expected_preference = case["preference_before"]
+        assert observed_preference == expected_preference, (observed_preference, expected_preference)
+        if case["error"] == "save":
+            verify_create_denied(config.parent)
+            verify_write_denied(config)
+
+        window.navigateToPage("settings")
+        assert settings.property("visible"), "Settings page is not visible"
+
+        def assert_active(expected, project_id):
+            settings_root = settings.property("settingsData")["workspace_root"]
+            bridge_root = bridge.getSettingsSummary()["workspace_root"]
+            ids = [model.data(model.index(row, 0), model.ProjectIdRole)
+                   for row in range(model.rowCount())]
+            print(json.dumps({"settings_root": settings_root, "bridge_root": bridge_root,
+                              "project_ids": ids}, ensure_ascii=False), flush=True)
+            assert Path(settings_root) == Path(bridge_root) == Path(expected)
+            assert ids == [project_id], f"Professional workbench project list: {ids}"
+
+        assert_active(case["initial_root"], case["initial_id"])
+        if case["target"]:
+            error = case["error"]
+            if error == "save":
+                # Pass the same local-file URL produced when the folder picker accepts a selection.
+                settings.requestChangeWorkspaceFolder.emit(QUrl.fromLocalFile(case["target"]))
+            else:
+                # Drive the same QML dialog handler as pressing 保存 in the workbench.
+                settings.requestShowGlobalSettings.emit()
+                dialog = window.findChild(QObject, "globalSettingsDialog")
+                assert dialog.property("visible"), "Global settings dialog did not open"
+                assert dialog.setProperty("workspaceRoot", case["target"])
+                button, = [child for child in dialog.findChildren(QQuickItem)
+                           if child.property("text") == "保存" and hasattr(child, "clicked")]
+                button.clicked.emit()
+                assert not dialog.property("visible"), "Global settings dialog did not close"
+            message = settings.property("resultMessage")
+            print(json.dumps({"target": case["target"], "result_message": message},
+                             ensure_ascii=False), flush=True)
+            assert message and case["active_root"] in message, message
+            assert case["preference_after"] in message, message
+            if error == "invalid":
+                assert "路径不存在" in message, message
+            elif error == "reload":
+                assert "重载失败" in message and ".auto-pm" in message, message
+            elif error == "save":
+                assert "已打开" in message and "保存失败" in message, message
+            else:
+                assert "已打开并记住" in message, message
+            assert_active(case["active_root"], case["active_id"])
+
+        observed_preference = read_preference()
+        expected_preference = case["preference_after"]
+        print(json.dumps({"preference_file": str(config), "saved_root": observed_preference},
+                         ensure_ascii=False), flush=True)
+        assert observed_preference == expected_preference, (observed_preference, expected_preference)
+    except Exception:
+        errors.append(traceback.format_exc())
+    finally:
+        try:
+            if window is not None:
+                image = window.grabWindow()
+                if not image.isNull():
+                    image.save(str(artifact))
+        finally:
+            app.quit()
+
+entry = next(e for e in md.distribution("auto-pm").entry_points
+             if e.group == "console_scripts" and e.name == "auto-pm")
+args = ["--workspace", case["explicit"]] if case["explicit"] else []
+QTimer.singleShot(200, exercise)
+result = entry.load().main(args=[*args, "gui", "--advanced", "--debug"], standalone_mode=False)
+bad_qml = [text for kind, text in messages if kind in (QtMsgType.QtCriticalMsg, QtMsgType.QtFatalMsg)
+           or any(token in text for token in ("ReferenceError:", "TypeError:", "failed to load component",
+                                              "is not installed", "is not a type"))]
+assert not errors and not bad_qml, "\n".join(errors + bad_qml)
+assert result in (None, 0), f"Professional workbench exit code: {result}"
+"""
+
 ABSENT = r"""
 import importlib.metadata as md, importlib.util
 assert importlib.util.find_spec("auto_pm") is None, "auto_pm importable after uninstall"
@@ -136,9 +299,18 @@ def clean_environment(trial: Path) -> dict[str, str]:
         path = trial / "user-config" / key
         path.mkdir(parents=True, exist_ok=True)
         env[key] = str(path)
+    if sys.platform == "darwin":
+        env["HOME"] = str(trial / "user-config")
     env.update(PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
                QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software")
     return env
+
+WORKBENCH_INDEX = {
+    ".auto-pm/",
+    ".auto-pm/index.db",
+    ".auto-pm/index.db-wal",
+    ".auto-pm/index.db-shm",
+}
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -188,13 +360,82 @@ def main() -> int:
                       "seconds": round(time.monotonic() - started, 2)})
         return code == 0
 
-    def unchanged(name: str) -> None:
-        changes = {str(root): {"before": before[str(root)], "after": snapshot(root)}
-                   for root in watched if snapshot(root) != before[str(root)]}
+    def manifests() -> dict[str, dict[str, str]]:
+        return {str(root): snapshot(root) for root in watched}
+
+    def unchanged(name: str, expected: dict[str, dict[str, str]] = before,
+                  *, allow_workbench_index: bool = False) -> None:
+        changes = {}
+        for root in watched:
+            original, actual = expected[str(root)], snapshot(root)
+            ignored = WORKBENCH_INDEX if allow_workbench_index and root in workspaces else set()
+            if any(original.get(key) != actual.get(key) for key in original.keys() | actual.keys()
+                   if key not in ignored):
+                changes[str(root)] = {"before": original, "after": actual}
         (reports / (name + "-workspace-changes.json")).write_text(
             json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf-8")
         steps.append({"stage": name + "-workspace-unchanged",
                       "result": "PRODUCT" if changes else "PASS", "changes": changes})
+
+    def set_read_only(action: str, name: str, target: Path) -> bool:
+        backup = trial / f"{name}-permissions.json"
+        return stage(f"07-workbench-{action}-{name}",
+                     [sys.executable, "-I", "-B", "-X", "utf8", "-c", PERMISSIONS,
+                      action, str(target), str(backup)], category="ENVIRONMENT")
+
+    def check_professional_workbench(identities: tuple[str, str]) -> None:
+        if os.name == "nt":
+            config_home = Path(env["APPDATA"])
+        elif sys.platform == "darwin":
+            config_home = Path(env["HOME"]) / "Library" / "Application Support"
+        else:
+            config_home = Path(env["XDG_CONFIG_HOME"])
+        config = config_home / "auto-pm" / ".auto-pm-workspace"
+        missing = trial / "不存在 的工作空间"
+        broken = trial / "重载失败 的工作空间"
+        broken.mkdir()
+        # DatabaseManager.init_schema() must fail before replacing the active workbench.
+        (broken / ".auto-pm").write_text("file blocks creation of the SQLite directory", encoding="utf-8")
+        watched.append(broken)
+        before[str(broken)] = snapshot(broken)
+        (reports / "professional-workspace-before.json").write_text(
+            json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+        def launch(name: str, initial: int, active: int, saved: int | None, after: int,
+                   *, explicit: bool = False, target: Path | None = None, error: str = "") -> bool:
+            stage_name = f"07-workbench-{name}"
+            case = {"config": str(config), "screenshot": str(reports / (stage_name + ".png")),
+                    "initial_root": str(workspaces[initial]), "initial_id": identities[initial],
+                    "active_root": str(workspaces[active]), "active_id": identities[active],
+                    "preference_before": str(workspaces[saved]) if saved is not None else "",
+                    "preference_after": str(workspaces[after]),
+                    "explicit": str(workspaces[initial]) if explicit else "",
+                    "target": str(target) if target is not None else "", "error": error}
+            return stage(stage_name, [str(python), "-I", "-B", "-X", "utf8", "-c", ADVANCED_GUI,
+                                       json.dumps(case, ensure_ascii=False)], 90)
+
+        try:
+            if not set_read_only("lock", "installation", venv_root):
+                return
+            if not launch("switch-from-a-to-b", 0, 1, None, 1, explicit=True, target=workspaces[1]):
+                return
+            launch("restart-restores-b", 1, 1, 1, 1)
+            launch("explicit-a-overrides-b", 0, 0, 1, 1, explicit=True)
+            launch("invalid-path-keeps-b", 1, 1, 1, 1, target=missing, error="invalid")
+            launch("reload-failure-keeps-b", 1, 1, 1, 1, target=broken, error="reload")
+            launch("restart-after-reload-failure", 1, 1, 1, 1)
+            try:
+                if set_read_only("lock", "preferences", config.parent):
+                    launch("write-failure-reports-a-active-b-saved", 1, 0, 1, 1,
+                           target=workspaces[0], error="save")
+            finally:
+                set_read_only("restore", "preferences", config.parent)
+            launch("restart-after-write-failure", 1, 1, 1, 1)
+        finally:
+            set_read_only("restore", "installation", venv_root)
+            (reports / "professional-workspace-after.json").write_text(
+                json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
+            unchanged("professional-use", allow_workbench_index=True)
 
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")
@@ -234,26 +475,26 @@ def main() -> int:
                        identities[index], identities[1 - index]])
                 unchanged(f"synthetic-project-{index + 1}")
             (reports / "synthetic-projects-after.json").write_text(
-                json.dumps({str(root): snapshot(root) for root in watched},
-                           ensure_ascii=False, indent=2), encoding="utf-8")
+                json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
+            check_professional_workbench(identities)
     finally:
-        # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
+        # Add a separate sentinel and preserve the complete pre-uninstall manifests.
         for root in workspaces:
             sentinel = root / "用户资料 保留.txt"
-            content = "uninstall must preserve this user file\n".encode("utf-8")
-            sentinel.write_bytes(content)
-            before[str(root)][sentinel.name] = hashlib.sha256(content).hexdigest()
+            sentinel.write_bytes(b"uninstall must preserve this user file\n")
+        before_uninstall = manifests()
         if python.is_file():
             stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
             stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
             steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
-        unchanged("after-uninstall")
+        unchanged("after-uninstall", before_uninstall)
+        first_failure = next((step["stage"] for step in steps if step["result"] != "PASS"), None)
         summary = {"wheel": str(wheel), "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                    "source": str(source), "trial": str(trial), "steps": steps,
+                   "first_failure": first_failure,
                    "constraints": str(constraint) if constraint else None,
-                   "limits": ["Synthetic projects prove scanner selection, not nonempty-ledger isolation.",
-                              "Offscreen QML startup/normal shutdown is not manual usability acceptance.",
-                              "No product mutations, migrations, or old-state operations; only synthetic test fixtures.",
+                   "limits": ["Acceptance uses synthetic projects and offscreen QML.",
+                              "Professional workbench manages its existing SQLite index in each workspace.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
