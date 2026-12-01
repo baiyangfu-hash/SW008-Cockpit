@@ -34,9 +34,26 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 
 已有外置账本绑定继续校验工作空间身份，按只读方式使用。受 Git 管理的控制根保留其账本和审批约束。需要查看独立控制根的数据时，可以用全局选项 `--control-root` 指定该目录。
 
-## 卸载试用包
+## 暂停管理与卸载
 
-关闭窗口后可用下述命令卸载本次安装的应用包。虚拟环境里的依赖属于该试用环境。
+关闭专业工作台会结束这个窗口的文件监听。要让同一工作空间在下次打开时也暂停，请关闭工具栏的自动同步，或执行下列命令。暂停后仍可浏览工程、用自己的编辑器修改文件。正在执行的同步可以完成。其他工作空间各自保留原来的选择。
+
+```powershell
+& "$app\Scripts\auto-pm.exe" --workspace $workspace management pause
+& "$app\Scripts\auto-pm.exe" --workspace $workspace management status
+& "$app\Scripts\auto-pm.exe" --workspace $workspace management resume
+```
+
+`management status` 还显示当前仓库的 Git 钩子，以及卸载后保留的偏好、索引和账本位置。Git 自行调用提交钩子，关闭工作台或暂停自动同步后，已启用的钩子仍会运行。若曾主动安装钩子，应在卸载软件前为相应仓库执行停用。下例中 `$projectId` 为安装项目钩子时使用的项目编号。受管仓库沿用原有身份授权。
+
+```powershell
+& "$app\Scripts\auto-pm.exe" --workspace $workspace git-hook status
+& "$app\Scripts\auto-pm.exe" --workspace $workspace git-hook uninstall
+& "$app\Scripts\auto-pm.exe" --workspace $workspace project hooks status $projectId
+& "$app\Scripts\auto-pm.exe" --workspace $workspace project hooks uninstall $projectId
+```
+
+停用只移除可确认属于相应集成的原版脚本。若状态显示用户修改的脚本或自定义 `core.hooksPath`，请由其维护者检查是否仍调用驾驶舱。关闭窗口后，使用安装时的 Python 卸载应用包。工程可继续用原来的编辑器和 Git 打开。虚拟环境里的依赖随该试用环境保留。
 
 ```powershell
 & "$app\Scripts\python.exe" -m pip uninstall -y auto-pm
@@ -44,6 +61,6 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 
 ## 验证范围
 
-GitHub Actions 在新的 Windows runner 构建 wheel，再从源码目录外的独立环境调用已安装的程序。测试覆盖两个普通工程目录的读取、QML 窗口启动和退出、卸载及工程文件完整性。每次运行保存结果与构建产物。专业工作台、现场设备和实际业务账本有各自的验证要求。
+GitHub Actions 在新的 Windows runner 上构建 wheel，再从源码目录外运行已安装的 CLI 和 QML 工作台。测试使用合成工程核对工作空间切换、同名工程的账本隔离、暂停与恢复、旧 Git 钩子的停用，以及卸载后继续提交。验收还对照 Windows 启动项、计划任务和用户配置。每次运行保存结果与构建产物。
 
 [Windows 验证记录](https://github.com/baiyangfu-hash/SW008-Cockpit/actions/workflows/standalone.yml) · [架构评估](docs/architecture-assessment.md)

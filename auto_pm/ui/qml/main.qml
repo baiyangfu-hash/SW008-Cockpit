@@ -356,14 +356,14 @@ ApplicationWindow {
             spacing: Theme.spacingSm
             PrimaryButton {
                 text: syncInProgress ? "⏳ 同步中" : "🔄 同步"; type: "ghost"
-                Layout.preferredHeight: 32; enabled: !syncInProgress; visible: watcherToolbarExpanded
+                Layout.preferredHeight: 32; enabled: watcherEnabled && !syncInProgress; visible: watcherToolbarExpanded
                 onClicked: { if (typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null) fileWatcherBridge.syncNow() }
             }
             Switch {
                 checked: mainWindow.watcherEnabled; Layout.preferredHeight: 32; visible: watcherToolbarExpanded
                 onToggled: { if (typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null) fileWatcherBridge.toggleWatcher(checked) }
             }
-            Text { text: "监听"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeXs; visible: watcherToolbarExpanded }
+            Text { text: watcherEnabled ? "自动同步" : "管理已暂停"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeXs; visible: watcherToolbarExpanded }
             Text {
                 text: watcherStatusText; color: syncInProgress ? Theme.primary : Theme.textSecondary
                 font.pixelSize: Theme.fontSizeXs; Layout.fillWidth: true; elide: Text.ElideRight; visible: watcherToolbarExpanded
@@ -379,7 +379,14 @@ ApplicationWindow {
     // ── FileWatcherBridge 信号连接（不变）
     Connections {
         target: typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null ? fileWatcherBridge : null
-        function onWatcherToggled(enabled) { mainWindow.watcherEnabled = enabled }
+        function onWatcherToggled(enabled) {
+            mainWindow.watcherEnabled = enabled
+            mainWindow.watcherStatusText = enabled ? "监听中" : (mainWindow.syncInProgress ? "正在结束当前同步" : "重启后仍暂停")
+        }
+        function onSyncSettled() {
+            mainWindow.syncInProgress = false
+            mainWindow.watcherStatusText = mainWindow.watcherEnabled ? "监听中" : "重启后仍暂停"
+        }
         function onSyncStarted() { mainWindow.syncInProgress = true; mainWindow.watcherStatusText = "同步中..." }
         function onSyncFinished(projects, changes, ms) {
             mainWindow.syncInProgress = false

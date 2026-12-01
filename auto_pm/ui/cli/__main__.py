@@ -74,6 +74,7 @@ from auto_pm.ui.cli.handoff import handoff_group  # noqa: E402
 from auto_pm.ui.cli.implementation_card import implementation_card_group  # noqa: E402
 from auto_pm.ui.cli.ledger import ledger_group  # noqa: E402
 from auto_pm.ui.cli.long_run import long_run_group  # noqa: E402
+from auto_pm.ui.cli.management import management_group  # noqa: E402
 from auto_pm.ui.cli.plc import plc_group  # noqa: E402
 from auto_pm.ui.cli.pm import context_group, pm_group  # noqa: E402
 from auto_pm.ui.cli.pr import pr_group  # noqa: E402
@@ -165,6 +166,7 @@ def cli(ctx: click.Context, workspace: str | None, control_root: str | None) -> 
 
 # 挂载子命令组
 cli.add_command(project_group)
+cli.add_command(management_group)
 cli.add_command(change_group)
 cli.add_command(delivery_group)
 cli.add_command(doc_group)
