@@ -284,7 +284,7 @@ Item {
                         onAcceptanceConfirmed: root.acceptanceConfirmed(modelData.mission_id)
                     }
                     Text {
-                        visible: modelData.completion_state === "PENDING_SYNC"
+                        visible: modelData.completion_state === "PENDING_SYNC" || modelData.completion_state === "UNVERIFIED"
                         text: modelData.completion_note || ""
                         color: Theme.warning
                         font.pixelSize: Theme.fontSizeSm
@@ -302,7 +302,7 @@ Item {
                     Text {
                         objectName: "completedLabel"
                         visible: modelData.completion_state === "COMPLETED"
-                        text: "已完成并同步台账"
+                        text: modelData.completion_note
                         color: Theme.success
                         font.pixelSize: Theme.fontSizeSm
                         Layout.fillWidth: true

@@ -48,6 +48,13 @@ class ChangeRequestDTO:
 
 
 @dataclass(frozen=True)
+class ChangeTransitionDTO:
+    change: ChangeRequestDTO
+    outcome: str
+    receipt: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class ChangeTimelineItemDTO:
     """变更审批时间线条目（对应 approval_history 表的一行流转记录）"""
 

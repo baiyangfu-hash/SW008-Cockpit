@@ -106,15 +106,21 @@ ApplicationWindow {
         onAcceptanceConfirmed: function(missionId) {
             var response = pmCockpitBridge.confirmAcceptance(missionId)
             root.statusMessage = response.message || "已记录最终验收。"
-            if (response.success && response.closing)
+            if (!response.success) {
+                root.raiseActionAlert("accept:" + missionId, "需求 " + missionId + " 验收失败：" + root.statusMessage)
+                return
+            }
+            root.clearActionAlert("accept:" + missionId)
+            var nextActions = response.confirmation.next_actions
+            if (response.closing) {
                 cockpitView.setCloseBusy(missionId, true)
-            else if (response.success)
+            } else if (nextActions.indexOf("close") >= 0) {
                 root.raiseActionAlert("close:" + missionId, "需求 " + missionId
                     + "：验收已记录，但收尾没能开始。请关闭驾驶舱窗口，再由主执行重试收口。")
-            else
-                root.raiseActionAlert("accept:" + missionId, "需求 " + missionId + " 验收没有记录："
-                    + (response.message || "原因不明。") + " 请不要重复点击，关闭窗口后交主执行处理。")
-            root.refreshSnapshot()
+            } else {
+                cockpitView.setCloseBusy(missionId, false)
+                root.clearActionAlert("close:" + missionId)
+            }
         }
         onSyncRetryRequested: function(missionId) {
             var response = pmCockpitBridge.retryClosure(missionId)

@@ -16,11 +16,14 @@ import "."
 
 GlassPanel {
     id: root
+    objectName: "changeDetailPanel"
 
     // ── 公开属性 ────────────────────────────────────────
     property var changeDetail: ({})
     property string changeNumber: ""
     property string projectId: ""
+    property string transitionMessage: ""
+    property bool transitionSucceeded: false
 
     // ── 信号 ────────────────────────────────────────────
     signal statusChanged()
@@ -36,7 +39,7 @@ GlassPanel {
             "implementing": ["pending_acceptance"],
             "pending_acceptance": ["accepting"],
             "accepting": ["completed"],
-            "completed": ["closed"]
+            "completed": ["completed", "closed"]
         }
         return map[currentStatus] || []
     }
@@ -57,7 +60,11 @@ GlassPanel {
     }
 
     function _doTransition(targetStatus) {
-        if (typeof changeBridge === "undefined" || changeBridge === null) return
+        if (typeof changeBridge === "undefined" || changeBridge === null) {
+            transitionSucceeded = false
+            transitionMessage = "变更服务不可用，请重新打开工作台。"
+            return {success: false, message: transitionMessage}
+        }
         var cmd = {
             "change_id": root.changeNumber,
             "target_status": targetStatus,
@@ -66,12 +73,13 @@ GlassPanel {
             "project_id": root.projectId
         }
         var result = changeBridge.transitionChange(cmd)
-        if (result && result.success === false) {
-            console.warn("[QML] ChangeDetailPanel: 流转失败 -", result.message || "")
-        } else {
-            console.log("[QML] ChangeDetailPanel: 流转成功 →", targetStatus)
+        transitionSucceeded = !!result && result.success === true
+        transitionMessage = result && result.message ? result.message : "无法确认操作结果，请刷新变更单详情。"
+        if (transitionSucceeded) {
             root.statusChanged()
+            root._loadTimeline()
         }
+        return result
     }
 
     // ── 时间线数据 ──────────────────────────────────────
@@ -83,8 +91,8 @@ GlassPanel {
         root.timeline = changeBridge.getChangeTimeline(root.changeNumber, root.projectId)
     }
 
-    onProjectIdChanged: _loadTimeline()
-    onChangeNumberChanged: _loadTimeline()
+    onProjectIdChanged: { transitionMessage = ""; _loadTimeline() }
+    onChangeNumberChanged: { transitionMessage = ""; _loadTimeline() }
     Component.onCompleted: _loadTimeline()
 
     // ── 空状态 ──────────────────────────────────────────
@@ -132,6 +140,7 @@ GlassPanel {
 
                 TextField {
                     id: operatorInput
+                    objectName: "transitionOperator"
                     placeholderText: "操作人姓名"
                     Accessible.name: placeholderText
                     Layout.preferredWidth: 130
@@ -142,13 +151,25 @@ GlassPanel {
                     model: root.changeDetail.status ? root._getNextStatuses(root.changeDetail.status) : []
 
                     PrimaryButton {
-                        text: "→" + root._statusLabel(modelData)
+                        text: modelData === "completed" && root.changeDetail.status === "completed"
+                              ? "核对完工记录" : "→" + root._statusLabel(modelData)
                         type: "primary"
                         Layout.preferredHeight: 32
                         enabled: operatorInput.text.trim().length > 0 && typeof changeBridge !== "undefined" && changeBridge !== null && changeBridge.hasService
                         onClicked: root._doTransition(modelData)
                     }
                 }
+            }
+
+            Text {
+                objectName: "transitionFeedback"
+                Layout.fillWidth: true
+                visible: root.transitionMessage.length > 0
+                text: root.transitionMessage
+                textFormat: Text.PlainText
+                color: root.transitionSucceeded ? Theme.success : Theme.error
+                wrapMode: Text.Wrap
+                Accessible.name: text
             }
 
             // ── 状态 + 领域 + 紧急程度 badges ────────────

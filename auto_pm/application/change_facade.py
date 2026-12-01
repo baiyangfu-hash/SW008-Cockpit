@@ -7,11 +7,21 @@
 --- 原始注释 ---
 Change Facade 接口层"""
 
+from dataclasses import asdict
 from typing import Any
 
+import click
+
+from auto_pm.app_context import AppContext
 from auto_pm.application.core.protocols import ChangeServiceProtocol, ProjectServiceProtocol
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
 from auto_pm.domain.models import ChangeRequest, ChangeSummary
+from auto_pm.ui.change_transition import (
+    audit_transition,
+    authorize_transition,
+    missing_change,
+    receipt_message,
+)
 from auto_pm.ui.contracts.commands.change_commands import (
     CreateChangeCommand,
     TransitionChangeCommand,
@@ -20,6 +30,7 @@ from auto_pm.ui.contracts.dto.change_dto import (
     ChangeRequestDTO,
     ChangeSummaryDTO,
     ChangeTimelineItemDTO,
+    ChangeTransitionDTO,
     ChangeValidationSummaryDTO,
     LedgerReconcileResultDTO,
 )
@@ -34,10 +45,12 @@ class ChangeFacade:
         change_service: ChangeServiceProtocol | None = None,
         project_service: ProjectServiceProtocol | None = None,
         ledger_reconciler: LedgerReconciler | None = None,
+        control_root: str = "",
     ):
         self._change_service = change_service
         self._project_service = project_service
         self._ledger_reconciler = ledger_reconciler
+        self._control_root = control_root
 
     @property
     def has_service(self) -> bool:
@@ -128,27 +141,36 @@ class ChangeFacade:
         except Exception as e:
             return CommandResult(success=False, message=str(e), payload=None)
 
-    def transition_change(self, command: TransitionChangeCommand) -> CommandResult[ChangeRequestDTO | None]:
+    def transition_change(self, command: TransitionChangeCommand) -> CommandResult[ChangeTransitionDTO]:
         try:
             if not self._change_service:
-                return CommandResult(success=False, message="No change_service", payload=None)
-            self._change_service.transition_status(
+                return CommandResult(success=False, message="变更服务不可用，请重新打开工作台。")
+            app = AppContext(self._change_service.workspace_root, self._control_root)
+            with click.Context(click.Command("change transition"), obj=app) as ctx:
+                operator = authorize_transition(
+                    ctx, command.change_id, command.target_status, command.project_id,
+                    command.operator, gui=True,
+                )
+            result = self._change_service.transition_status_with_result(
                 change_number=command.change_id,
                 new_status=command.target_status,
-                approver=command.operator,
+                approver=operator,
                 comment=command.note or "",
                 allow_partial_verification=command.allow_partial_verification,
                 project_id=command.project_id,
             )
-            # Re-fetch after transition
-            cr = self._change_service.get_change_request(
-                command.change_id, project_id=command.project_id
+            if result is None:
+                return CommandResult(success=False, message=missing_change(command.change_id))
+            audit_transition(result, operator)
+            return CommandResult(
+                success=True,
+                message=receipt_message(result),
+                payload=ChangeTransitionDTO(self._request_to_dto(result.change), result.outcome, asdict(result.receipt)),
             )
-            if cr is None:
-                return CommandResult(success=False, message="Transitioned but could not fetch", payload=None)
-            return CommandResult(success=True, message="Transitioned successfully", payload=self._request_to_dto(cr))
-        except Exception as e:
-            return CommandResult(success=False, message=str(e), payload=None)
+        except (ValueError, click.ClickException) as error:
+            return CommandResult(success=False, message=str(error))
+        except Exception as error:
+            return CommandResult(success=False, message=f"无法核实处理结果：{error}。请刷新详情并核对最近的流转记录。")
 
     def get_change_timeline(self, change_id: str, project_id: str | None = None) -> QueryResult[list[ChangeTimelineItemDTO]]:
         """获取变更单审批时间线（M3 新增）

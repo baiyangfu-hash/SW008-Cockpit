@@ -50,6 +50,7 @@ from auto_pm.application.core.mission_admission import (
     release_problem,
 )
 from auto_pm.application.core.mission_service import MissionService, MissionServiceError
+from auto_pm.application.core.pm_closure_service import PmClosureError, recorded_completion
 from auto_pm.application.core.pm_intake_service import PmIntakeError, PmIntakeService
 from auto_pm.application.core.work_registry_service import WorkRegistryError, WorkRegistryService
 from auto_pm.application.core.workspace_context_service import (
@@ -1741,6 +1742,12 @@ class PmFacadeService:
         the transition instead of the bare ``format-only:pm-accept``.
         """
         mission = self._mission(mission_id)
+        if mission.state is MissionState.CLOSED:
+            try:
+                summary = recorded_completion(self._store, mission_id)
+            except PmClosureError as error:
+                raise PmFacadeError(str(error)) from error
+            return self._card(mission, PmConfirmationKind.ACCEPTANCE, summary, ())
         if mission.state is MissionState.ACCEPTANCE_PENDING:
             self._require_current_acceptance_checkpoint(mission)
             try:
@@ -1762,7 +1769,7 @@ class PmFacadeService:
         return self._card(
             mission,
             PmConfirmationKind.ACCEPTANCE,
-            "请确认最终验收；确认后驾驶舱才会执行关闭和台账闭环。",
+            "验收已记录，请继续收口并同步变更台账。",
             ("close",),
         )
 

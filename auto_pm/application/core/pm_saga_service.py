@@ -499,34 +499,57 @@ class PmClosureSagaCoordinator:
         """步骤 4 (chg_transitioned): 自动流转关联变更单状态（支持 completed 或 closed）。"""
         transitions: dict[str, str] = {}
         target_chgs = self._resolve_all_chg_targets(merged)
+        from auto_pm.domain.change.change_service import require_completion_receipt
         from auto_pm.domain.change.markdown_editor import ChangeMarkdownEditor
         from auto_pm.domain.change.parser import ChgParser
-        from auto_pm.domain.change.status_journal import record_transition
+        from auto_pm.domain.change.status_journal import (
+            append_transition,
+            latest_receipt,
+            transition_transaction,
+        )
+        from auto_pm.infrastructure.utils.file_utils import read_file_snapshot, write_file
 
         editor = ChangeMarkdownEditor()
 
         for chg_id, target_status in target_chgs.items():
             chg_file = self._find_chg_file(chg_id)
             if chg_file is not None and chg_file.is_file():
-                self._backup_file(saga_data, chg_file)
-                content = chg_file.read_text(encoding="utf-8")
-                content = editor.update_status_field(content, target_status)
-                # 这里直接改 §3.4，不经 ChangeService.transition_status：自己记一行流转（先记录、后写文件，记录写不进即终止），
-                # 否则提交钩子找不到这次 completed/closed 的流转依据。
-                record_transition(
-                    self._workspace_root,
-                    change_number=chg_id,
-                    project_id=str(merged.get("project_id", "")),
-                    from_status=str(ChgParser().parse(str(chg_file)).status or ""),
-                    to_status=target_status,
-                    approver=str(merged.get("executor_id", "") or "pm-saga"),
-                    comment="pm saga 自动流转",
-                )
-                if target_status in ("completed", "closed"):
-                    content = editor.update_verification_conclusion(
-                        content, "全部通过,可关闭"
-                    )
-                chg_file.write_text(content, encoding="utf-8")
+                project_id = str(merged.get("project_id", ""))
+                with transition_transaction(self._workspace_root) as conn:
+                    original, mtime = read_file_snapshot(str(chg_file))
+                    if not original:
+                        raise SagaExecutionError(f"无法读取变更单 {chg_id}，请核对文件后续办")
+                    parser = ChgParser()
+                    change = parser.parse_content(original, str(chg_file), mtime)
+                    if not project_id or change.project_id != project_id or change.change_number != chg_id:
+                        raise SagaExecutionError(f"变更单 {chg_id} 与项目 {project_id} 的身份不匹配，请核对关联单据")
+                    receipt = latest_receipt(conn, chg_id, project_id)
+                    if change.status == target_status:
+                        if target_status == "completed":
+                            require_completion_receipt(change, receipt, project_id, chg_id)
+                        elif (not receipt or receipt.to_status != target_status or not receipt.from_status
+                              or receipt.from_status == target_status
+                              or parser.explicit_status(change.sections.get("3", "")) != target_status):
+                            raise SagaExecutionError(f"{chg_id} 的关闭状态缺少匹配的流转记录，请交 PM 核对")
+                    else:
+                        if change.status in ("closed", "archived", "abandoned") or (receipt and receipt.to_status == target_status):
+                            raise SagaExecutionError(f"{chg_id} 的当前状态 {change.status} 与目标 {target_status} 冲突，请交 PM 核对")
+                        # A crash between this write and the step checkpoint must keep the original for compensation.
+                        if str(chg_file.resolve()) not in saga_data.get("backup_files", {}):
+                            self._backup_file(saga_data, chg_file)
+                            self._save_saga_log(saga_data)
+                        content = editor.update_status_field(original, target_status)
+                        content = editor.update_verification_conclusion(content, "全部通过,可关闭")
+                        receipt = append_transition(
+                            conn, change_number=chg_id, project_id=project_id, from_status=change.status,
+                            to_status=target_status, approver=str(merged.get("executor_id") or "pm-saga"),
+                            comment="pm saga 自动流转",
+                        )
+                        if target_status == "completed":
+                            require_completion_receipt(
+                                parser.parse_content(content, str(chg_file), mtime), receipt, project_id, chg_id
+                            )
+                        write_file(str(chg_file), content, expected_mtime=mtime)
                 transitions[chg_id] = target_status
 
         self._mark_step_done(

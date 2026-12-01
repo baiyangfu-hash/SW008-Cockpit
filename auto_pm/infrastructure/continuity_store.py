@@ -3574,13 +3574,21 @@ class ContinuityStore:
             return self._get_mission(conn, mission_id)
 
     def has_completed_closure(self, mission_id: str) -> bool:
-        """True only when the Mission was closed by the C05-C08 closure (gap 8: a CLOSED state alone is no proof)."""
+        return self.completed_closure_receipt(mission_id) is not None
+
+    def completed_closure_receipt(self, mission_id: str) -> dict[str, Any] | None:
+        """Read the original C08 receipt and check it against the durable terminal lineage."""
         with self._read_connection() as conn:
-            row = conn.execute(
-                "SELECT state FROM closure_items WHERE mission_id=?",
+            rows = conn.execute(
+                """SELECT e.* FROM closure_items c JOIN events e ON e.aggregate_id=c.closure_id
+                WHERE c.mission_id=? AND e.aggregate_type='closure' AND e.event_type='CLOSURE_COMPLETED'""",
                 (mission_id,),
-            ).fetchone()
-        return row is not None and row["state"] == "COMPLETED"
+            ).fetchall()
+            if not rows:
+                return None
+            if len(rows) != 1:
+                raise ContinuityStoreError("同一需求有多份收口回执，请交 PM 核对账目")
+            return self._closure_completion_from_event(conn, rows[0], closure_id=rows[0]["aggregate_id"])
 
     def prepare_closure(
         self,

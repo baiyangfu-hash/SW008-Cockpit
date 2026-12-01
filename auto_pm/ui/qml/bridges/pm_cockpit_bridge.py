@@ -445,7 +445,8 @@ class PmCockpitBridge(QObject):
         if self._closing or not self._snapshot_delivery_enabled:
             return {"success": False, "message": "驾驶舱正在关闭。", "closing": False}
         result = self._confirmation_result("acceptance", mission_id)
-        queued = result["success"] and bool(self._queue_closure(mission_id.strip())["accepted"])
+        should_close = result["success"] and "close" in result["confirmation"]["next_actions"]
+        queued = should_close and bool(self._queue_closure(mission_id.strip())["accepted"])
         return {**result, "closing": queued}
 
     @Slot(str, result="QVariant")

@@ -29,7 +29,6 @@ from auto_pm.app_context import AppContext
 from auto_pm.change.change_service import ChangeService, missing_process_scope
 from auto_pm.change.constants import (
     ALL_STATUSES,
-    APPROVING_STATUSES,
     BUSINESS_NATURES,
     DOMAINS,
     IMPACT_SCOPES,
@@ -38,7 +37,12 @@ from auto_pm.change.constants import (
 )
 from auto_pm.change.track_classifier import ChangeTrack, ChangeTrackClassifier
 from auto_pm.models import ChangeRequest
-from auto_pm.ui.cli.approval_pin import refuse_agent_approval, require_approval_pin
+from auto_pm.ui.change_transition import (
+    audit_transition,
+    authorize_transition,
+    missing_change,
+    receipt_message,
+)
 from auto_pm.ui.cli.caller_path import CallerPath
 from auto_pm.ui.cli.runtime_identity_guard import (
     require_runtime_identity,
@@ -611,29 +615,11 @@ def cmd_transition(
 ) -> None:
     """状态流转（更新变更单章节并持久化状态）；批准（approved）和有条件批准（conditionally_approved）在已启用批准口令时须用户本人在终端输入口令。"""
     app_ctx: AppContext = ctx.obj
-    if new_status in APPROVING_STATUSES:
-        # Before anything else, and whether or not a PIN is committed: an agent session approves only with the user's
-        # own words as evidence (F16; the user chose "A" on 2026-10-31).  A conditional approval is an approval: the
-        # guard used to name only "approved", so an agent could reach the same gates through "conditionally_approved"
-        # (TD-SW008-217, audit 511; the user agreed to the fix on 2026-11-02).
-        refuse_agent_approval(f"批准变更单 {change_number}", approval_evidence_ref)
-        # The PIN is looked up in the very root ChangeService writes to (audit 72, high-2).
-        proof = require_approval_pin(
-            app_ctx.workspace_root, summary=f"批准变更单 {change_number}", purpose="change-approve", subject=f"{pid or ''}:{change_number}",
-            approver=approver,
-        )
-        if proof is not None:
-            approver = proof.approver
-    elif new_status == "completed":
-        # K6: 推到完成 is the user's too (FLOW-001; AGENTS.md 交卷到收口 step 8).  The board's “推到完成” button brings its click
-        # evidence and the deploy bookkeeping brings the user's switch consent; an agent session with neither is refused here.
-        refuse_agent_approval(f"把变更单 {change_number} 推到完成", approval_evidence_ref)
-    # After the approval PIN (audit 72): a PIN refusal comes first, as it always did; no write happens before this check.
-    require_runtime_identity_for_change(ctx, change_number, pid)
+    approver = authorize_transition(ctx, change_number, new_status, pid, approver, approval_evidence_ref)
     svc = ChangeService(app_ctx.workspace_root)
 
     try:
-        cr = svc.transition_status(
+        result = svc.transition_status_with_result(
             change_number=change_number,
             new_status=new_status,
             approver=approver,
@@ -642,33 +628,22 @@ def cmd_transition(
             allow_partial_verification=allow_partial_verification,
             project_id=pid,
         )
-        if cr is None:
-            console.print(f"[red]错误: 变更单不存在: {change_number}[/red]")
-            ctx.exit(1)
-        # 审计日志：记录变更单状态流转（关键流程操作追溯）
-        from auto_pm.logging.audit import audit_log
-        audit_log(
-            "change_transition",
-            change_number=change_number,
-            new_status=new_status,
-            approver=approver or "",
-            approval_evidence_ref=approval_evidence_ref,
-        )
-        console.print(f"[green]状态流转成功: {change_number}[/green]")
-        console.print(f"  新状态: {STATUS_LABELS.get(cr.status, cr.status)}")
-        if cr.file_path:
-            console.print(f"  文件: {cr.file_path}")
-        if cr.status == "completed":
+        if result is None:
+            raise ValueError(missing_change(change_number))
+        audit_transition(result, approver, approval_evidence_ref)
+        console.print(receipt_message(result), markup=False)
+        if result.change.file_path:
+            console.print(f"文件：{result.change.file_path}", markup=False)
+        if new_status == "completed":
             console.print(
-                "  [dim]提示: 已完成变更单可通过受控归档同步进 main（先干跑核对）："
-                "python 01_Project自动化项目管理/Python自动化项目总库/02_在研项目/SW-2026-008_auto-pm_自动化项目管理工具/scripts/pm_merge.py "
-                f"archive-changes {cr.project_id} --chg {cr.change_number} --dry-run[/dim]"
+                f"可用 auto-pm change show {change_number} --pid {result.change.project_id} 查看已完成的变更单。",
+                markup=False,
             )
     except ValueError as e:
         console.print(f"[red]流转失败: {e}[/red]")
         ctx.exit(1)
     except Exception as e:
-        console.print(f"[red]流转异常: {e}[/red]")
+        console.print(f"无法核实处理结果：{e}。请核对变更单和最近的流转记录。", markup=False)
         ctx.exit(1)
 
 

@@ -58,7 +58,8 @@ class ServiceContainer(TypedDict):
 class FacadeRegistry:
     """手工依赖注入装配器，负责持有各基础 Service 并组装出 Application Facades"""
 
-    def __init__(self) -> None:
+    def __init__(self, control_root: str = "") -> None:
+        self.control_root = control_root
         self.workbench_facade: WorkbenchFacade | None = None
         self.change_facade: ChangeFacade | None = None
         self.spec_facade: SpecFacade | None = None
@@ -99,6 +100,7 @@ class FacadeRegistry:
         self.change_facade = ChangeFacade(
             change_service=change_service,
             project_service=project_service,  # M5 CHG-118: 台账对账需要解析 project_id → project_path
+            control_root=self.control_root,
             ledger_reconciler=LedgerReconciler(),  # M5 CHG-118: 复用 CHG-108 后端对账器
         )
 

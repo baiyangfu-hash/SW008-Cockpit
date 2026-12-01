@@ -76,7 +76,7 @@ def gui_command(ctx: click.Context, debug: bool, advanced: bool) -> None:
 
     if advanced:
         console.print(f"[cyan]启动专业工作台: {workspace}[/cyan]")
-        _run_qml_gui(workspace, debug)
+        _run_qml_gui(workspace, debug, control_root=app_ctx.control_root if app_ctx.control_root != workspace else "")
         return
 
     control = app_ctx.control_root
@@ -99,7 +99,7 @@ def _run_boss_cockpit(workspace: str, debug: bool, control_root: str | None = No
         raise click.ClickException(f"老板驾驶舱异常退出: exit_code={exit_code}")
 
 
-def _run_qml_gui(workspace: str, debug: bool) -> None:
+def _run_qml_gui(workspace: str, debug: bool, control_root: str = "") -> None:
     """启动 QML GUI"""
     try:
         from auto_pm.ui.qml_main_window import run_qml_gui
@@ -108,6 +108,6 @@ def _run_qml_gui(workspace: str, debug: bool) -> None:
         console.print("[yellow]请确认 PySide6 ≥ 6.5 已安装[/yellow]")
         raise click.ClickException("QML 模块加载失败") from e
 
-    exit_code = run_qml_gui(workspace_root=workspace, debug=debug)
+    exit_code = run_qml_gui(workspace_root=workspace, debug=debug, control_root=control_root)
     if exit_code != 0:
         raise click.ClickException(f"QML GUI 异常退出: exit_code={exit_code}")

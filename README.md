@@ -53,6 +53,17 @@ $cockpit = "$app\Scripts\auto-pm.exe"
 
 已绑定的库暂时无法读取时，可用 `spec vault show` 核对路径，重新选择正确目录。执行 `spec vault clear` 会清除用户绑定；有旧版 `00_Obsidian_Base全局规范文件仓库` 子目录的工程将重新使用该处的规范。
 
+## 核对完工结果
+
+在专业工作台提交变更单的验收结论，或使用 `change transition`，可以看到完工记录的编号、时间和操作人。再次提交同一张已完工的单据时，界面和命令都能显示原来的记录。若文件写着已完成却找不到相应的完工记录，请先核对工作空间、项目编号和状态日志。
+
+```powershell
+& $cockpit --workspace $workspace change show $changeNumber --pid $projectId
+& $cockpit --workspace $workspace change transition $changeNumber --pid $projectId --to completed --verification-conclusion "全部通过"
+```
+
+第二条命令适用于正在验收、已取得实际验证结论的变更单。需求收口可用 `pm close --mission-id` 加需求编号核对；如果已验收但尚未收口，界面会给出还需完成的步骤。
+
 ## 暂停管理与卸载
 
 关闭专业工作台会结束这个窗口的文件监听。要让同一工作空间在下次打开时也暂停，请关闭工具栏的自动同步，或执行下列命令。暂停后仍可浏览工程、用自己的编辑器修改文件。正在执行的同步可以完成。其他工作空间各自保留原来的选择。

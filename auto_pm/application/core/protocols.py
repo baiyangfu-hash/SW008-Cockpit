@@ -17,7 +17,7 @@ Protocol 是结构性子类型（duck typing 的静态化），Service 无需显
 
 from __future__ import annotations
 
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from auto_pm.domain.models import (
     ChangeRequest,
@@ -25,6 +25,9 @@ from auto_pm.domain.models import (
     ProjectInfo,
     ProjectListItem,
 )
+
+if TYPE_CHECKING:
+    from auto_pm.domain.change.change_service import ChangeTransitionResult
 
 # ── Project 域 ────────────────────────────────────────────
 
@@ -160,6 +163,8 @@ class ChangeServiceProtocol(Protocol):
     ChangeService 实现此接口（无需显式继承）。
     """
 
+    workspace_root: str
+
     def create_change_request(
         self,
         project_id: str,
@@ -202,6 +207,19 @@ class ChangeServiceProtocol(Protocol):
         project_id: str | None = None,
     ) -> ChangeRequest | None:
         """状态流转"""
+        ...
+
+    def transition_status_with_result(
+        self,
+        change_number: str,
+        new_status: str,
+        approver: str = "",
+        comment: str = "",
+        verification_conclusion: str = "全部通过",
+        allow_partial_verification: bool = False,
+        project_id: str | None = None,
+    ) -> ChangeTransitionResult | None:
+        """状态流转结果及原始凭据"""
         ...
 
     def list_all_changes(

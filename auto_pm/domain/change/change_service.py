@@ -22,14 +22,15 @@ import datetime
 import logging
 import os
 import re
+import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from auto_pm.change.constants import (
     LEDGER_STATUS_MAP,
     ChangeRequest,
     ChangeSummary,
-    SpecViolationError,
     TransitionGuardError,
     validate_business_nature,
     validate_domain,
@@ -50,7 +51,14 @@ from auto_pm.change.path_resolver import (
 from auto_pm.core.paths import PG_MONITORING_DIR
 from auto_pm.db.connection import DatabaseManager
 from auto_pm.db.repository import ChangeRequestRepository, ProjectRepository
-from auto_pm.domain.change.status_journal import record_transition
+from auto_pm.domain.change.status_journal import (
+    TransitionReceipt,
+    append_transition,
+    latest_receipt,
+    read_transition_journal,
+    record_transition,
+    transition_transaction,
+)
 from auto_pm.models import ApprovalRecord
 from auto_pm.models.change import ImpactAnalysis
 from auto_pm.models.project import ProjectRecord
@@ -154,6 +162,45 @@ def missing_process_scope(files: list[str], file_path: str | Path, workspace_roo
     """The process directories of the order's project that ``files`` (§5.1) does not cover yet."""
 
     return [directory for directory in process_scope_dirs(file_path, workspace_root) if not _covered_by(files, directory)]
+
+
+class _ChangeFileUnavailableError(TransitionGuardError):
+    """A missing or stale source cannot confirm a requested transition."""
+
+
+class CompletionReceiptError(TransitionGuardError):
+    """The change file and its scoped journal do not establish the same completion."""
+
+
+@dataclass(frozen=True)
+class ChangeTransitionResult:
+    change: ChangeRequest
+    outcome: Literal["changed", "already_completed"]
+    receipt: TransitionReceipt
+
+
+def require_completion_receipt(
+    change: ChangeRequest, receipt: TransitionReceipt | None, project_id: str, change_number: str
+) -> TransitionReceipt:
+    """Only an explicit completed file plus the latest receipt for this project/order proves the replay."""
+    if (
+        not project_id
+        or change.project_id != project_id
+        or change.change_number != change_number
+        or change.status != "completed"
+        or ChgParser.explicit_status(change.sections.get("3", "")) != "completed"
+        or receipt is None
+        or receipt.project_id != project_id
+        or receipt.change_number != change_number
+        or receipt.to_status != "completed"
+        or not receipt.from_status
+        or receipt.from_status == "completed"
+    ):
+        raise CompletionReceiptError(
+            f"无法核实 {project_id or '未知项目'}/{change_number} 的完工记录。"
+            "请核对变更单 §3 的项目、单号、状态和控制根的最新流转记录。"
+        )
+    return receipt
 
 
 class ChangeService:
@@ -660,15 +707,34 @@ class ChangeService:
         allow_partial_verification: bool = False,
         project_id: str | None = None,
     ) -> ChangeRequest | None:
-        """状态流转（PM-042 V2.2.0 §5.2 状态机）
+        """兼容接口，返回状态流转后的变更单。"""
+        try:
+            result = self.transition_status_with_result(
+                change_number,
+                new_status,
+                approver,
+                comment,
+                verification_conclusion,
+                allow_partial_verification,
+                project_id,
+            )
+        except _ChangeFileUnavailableError as error:
+            if isinstance(error.__cause__, OSError):
+                raise error.__cause__
+            return None
+        return result.change if result else None
 
-        更新变更单文件中的审批/实施/验证章节。
-        状态机定义见 spec_constants.STATUS_FLOW，门禁规则见 _check_transition_guards。
-
-        验收流程（V2.2.0 新增）:
-            implementing → pending_acceptance → accepting → completed
-                                                         ↘ implementing（返工）
-        """
+    def transition_status_with_result(
+        self,
+        change_number: str,
+        new_status: str,
+        approver: str = "",
+        comment: str = "",
+        verification_conclusion: str = "全部通过",
+        allow_partial_verification: bool = False,
+        project_id: str | None = None,
+    ) -> ChangeTransitionResult | None:
+        """执行合法流转，或根据原始收据返回同一变更单已经完成的结果。"""
         file_path = self._locator.find_change_file(
             change_number, project_id=project_id, require_unique=True
         )
@@ -678,23 +744,37 @@ class ChangeService:
 
         log.info(
             "状态流转: %s → %s, 审批人=%s, 验证结论=%s",
-            change_number, new_status, approver, verification_conclusion,
+            change_number,
+            new_status,
+            approver,
+            verification_conclusion,
         )
 
         # 读取当前内容，获取当前状态
         content, original_mtime = read_file_snapshot(file_path)
         if not content:
-            log.error("状态流转: 读取变更单内容失败 %s", file_path)
-            return None
-
-        # 规范校验：状态流转必须合法
-        current_cr = self._parser.parse(file_path)
-        try:
+            raise _ChangeFileUnavailableError(f"无法读取变更单 {file_path}，请核对文件和读取权限")
+        original_content = content
+        current_cr = self._parser.parse_content(content, file_path, original_mtime)
+        if current_cr.status != "completed" or new_status != "completed":
             validate_status_transition(current_cr.status, new_status)
-        except SpecViolationError as e:
-            log.error("状态流转校验失败: %s", e)
-            raise
-
+        if new_status == "completed":
+            if (
+                not current_cr.project_id
+                or (project_id and current_cr.project_id != project_id)
+                or current_cr.change_number != change_number
+            ):
+                raise CompletionReceiptError(
+                    f"无法核实 {change_number} 的项目或单号，请核对 {file_path} 中 §3 的编号"
+                )
+            if not _is_verification_passed(verification_conclusion):
+                raise TransitionGuardError(
+                    f"变更单 {change_number} 验证结论为'{verification_conclusion}'，"
+                    "需包含'通过'且不包含'不通过'才能完成验收；"
+                    "如验证不通过请使用「退回返工」(accepting → implementing)"
+                )
+            if current_cr.status == "completed":
+                return self._read_completed_result(current_cr, original_content)
         if new_status in _APPROVED_STATUSES:
             # CHG-SCPT-2026-753: approving freezes §5.1 (D-154) and the merge whitelist reads it, but the formal route
             # must still write the implementation card and the handoff journal into the project's process directories.
@@ -713,17 +793,6 @@ class ChangeService:
         # 门禁规则完整清单: PM-042 V2.2.0 第四章
 
         if new_status == "completed":
-            # [PM-042 §5.2] accepting → completed: 验证通过路径
-            # 门禁1: verification_conclusion 必须包含"通过"且不包含"不通过"（V0.3.0-M0.5-Phase1 BUG-001 修复）
-            # 允许自然表达：全部通过 / 全部通过（附说明）/ 通过，存在观察项 等
-            # 拒绝：不通过 / 部分不通过 / 未通过 等
-            if not _is_verification_passed(verification_conclusion):
-                raise TransitionGuardError(
-                    f"变更单 {change_number} 验证结论为'{verification_conclusion}'，"
-                    "需包含'通过'且不包含'不通过'才能完成验收；"
-                    "如验证不通过请使用「退回返工」(accepting → implementing)"
-                )
-
             # [CHG-085 门禁2] §10.1 验证项清单必须全部通过，禁止只填 §10.3 验证结论就流转到 completed
             pending_items = self._check_all_verification_items_passed(content)
             if pending_items and not allow_partial_verification:
@@ -817,19 +886,9 @@ class ChangeService:
         # completed: §10 已在门禁前写入
         # pending_acceptance / accepting: 无额外章节需要写入
 
-        # 先记流转、后写文件；记录写不进就终止（文件没动，不会出现“状态已改、记录没有”的半状态）。
-        self._record_transition(
-            current_cr.project_id, change_number, current_cr.status, new_status, approver, comment
-        )
-        try:
-            write_file(file_path, content, expected_mtime=original_mtime)
-        except StaleFileError as exc:
-            log.error("状态流转: 文件已被外部修改，取消写入 %s: %s", file_path, exc)
-            # 文件没改成：追加一行把状态记回原状态，让记录的最后一条仍与文件一致
-            self._record_transition(
-                current_cr.project_id, change_number, new_status, current_cr.status, approver, "文件写入失败，流转撤回"
-            )
-            return None
+        operation = self._persist_transition(current_cr, new_status, original_content, content, approver, comment)
+        if operation.outcome == "already_completed":
+            return operation
 
         # M2-3 T52: 同步写入审批历史到 DB（每次流转追加一条记录）
         if self._repo is not None:
@@ -863,10 +922,94 @@ class ChangeService:
                 )
                 log.debug("台帐状态已同步: %s → %s", change_number, status_label)
 
-        # 重新解析返回
-        result = self._parser.parse(file_path)
-        log.info("状态流转完成: %s, 新状态=%s", change_number, result.status)
-        return result
+        log.info("状态流转完成: %s, 新状态=%s", change_number, operation.change.status)
+        return operation
+
+    def _read_completed_result(
+        self, before: ChangeRequest, original: str
+    ) -> ChangeTransitionResult:
+        try:
+            with read_transition_journal(self._journal_root) as connection:
+                receipt = latest_receipt(connection, before.change_number, before.project_id)
+                content, mtime = read_file_snapshot(before.file_path)
+                if content != original or mtime != before.file_mtime:
+                    raise _ChangeFileUnavailableError(
+                        f"核对收据时变更单 {before.file_path} 已改变，请刷新后重试"
+                    )
+                receipt = require_completion_receipt(
+                    before, receipt, before.project_id, before.change_number
+                )
+                return ChangeTransitionResult(before, "already_completed", receipt)
+        except (sqlite3.Error, OSError) as exc:
+            raise CompletionReceiptError(
+                f"无法核实 {before.project_id}/{before.change_number} 的完工记录，"
+                f"请核对控制根 {self._journal_root} 的流转日志：{exc}"
+            ) from exc
+
+    def _persist_transition(
+        self,
+        before: ChangeRequest,
+        new_status: str,
+        original: str,
+        planned: str,
+        approver: str,
+        comment: str,
+    ) -> ChangeTransitionResult:
+        try:
+            with transition_transaction(self._journal_root) as connection:
+                # Another CLI/GUI may have authorized and completed the same transition while we checked the document.
+                content, mtime = read_file_snapshot(before.file_path)
+                if not content:
+                    raise _ChangeFileUnavailableError(
+                        f"无法读取变更单 {before.file_path}，请刷新后核对文件"
+                    )
+                actual = self._parser.parse_content(content, before.file_path, mtime)
+                if new_status == "completed":
+                    receipt = latest_receipt(connection, before.change_number, before.project_id)
+                    if actual.status == "completed":
+                        receipt = require_completion_receipt(
+                            actual, receipt, before.project_id, before.change_number
+                        )
+                        return ChangeTransitionResult(actual, "already_completed", receipt)
+                    if receipt and receipt.to_status == "completed":
+                        raise CompletionReceiptError(
+                            f"{before.project_id}/{before.change_number} 已有完工记录，但文件状态为 {actual.status}。"
+                            "请核对控制根的最新流转记录和变更单 §3 后再操作。"
+                        )
+                if content != original or mtime != before.file_mtime:
+                    raise _ChangeFileUnavailableError(
+                        f"变更单 {before.file_path} 已被修改，请刷新后重试"
+                    )
+                result = self._parser.parse_content(planned, before.file_path, mtime)
+                receipt = append_transition(
+                    connection,
+                    change_number=before.change_number,
+                    project_id=before.project_id,
+                    from_status=before.status,
+                    to_status=new_status,
+                    approver=approver,
+                    comment=comment,
+                )
+                if new_status == "completed":
+                    require_completion_receipt(
+                        result, receipt, before.project_id, before.change_number
+                    )
+                try:
+                    write_file(before.file_path, planned, expected_mtime=mtime)
+                except (OSError, StaleFileError) as exc:
+                    raise _ChangeFileUnavailableError(
+                        f"未写入变更单 {before.file_path}：{exc}，请核对文件后重试"
+                    ) from exc
+                written, result.file_mtime = read_file_snapshot(before.file_path)
+                if written != planned:
+                    raise _ChangeFileUnavailableError(
+                        f"无法核实写入后的变更单 {before.file_path}，请刷新并核对文件"
+                    )
+                return ChangeTransitionResult(result, "changed", receipt)
+        except (sqlite3.Error, OSError) as exc:
+            raise TransitionGuardError(
+                f"变更单 {before.change_number} 的流转日志操作失败，无法确认结果。请对照 §3 变更状态与控制根 {self._journal_root} 的最新流转记录，确认一致后再继续：{exc}"
+            ) from exc
 
     def list_approval_history(self, change_number: str, project_id: str | None = None) -> list[ApprovalRecord]:
         """查询变更单审批流转历史（供 GUI 审批时间线使用，M3-3 T73）
