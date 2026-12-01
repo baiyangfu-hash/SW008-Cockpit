@@ -52,6 +52,8 @@ def main(evidence: Path, console: Path) -> None:
         workspace = Path(temp) / "项目 和 GitHub"
         workspace.mkdir()
         real_run(["git", "-C", workspace, "init", "-q"], check=True)
+        real_run(["git", "-C", workspace, "remote", "add", "origin",
+                  "https://github.com/example/synthetic.git"], check=True)
         folder = workspace / "项目"
         folder.mkdir()
         metadata = folder / ".copier-answers.yml"
@@ -97,20 +99,14 @@ def main(evidence: Path, console: Path) -> None:
                     data = bridge.loadSnapshot()["snapshot"]["projects"]
                     assert [card["project_id"] for card in data] == [PROJECT], data
 
-                state("disabled")
-                assert not calls and not github_integration.preference_path(workspace).exists()
-                local_project()
-                click("githubIntegrationSwitch")
-                state("unconfigured")
-                assert not calls
-                real_run(["git", "-C", workspace, "remote", "add", "origin",
-                          "https://github.com/example/synthetic.git"], check=True)
-                click("githubRefreshButton")
+                # Startup tries the configured repository without a click or a setting file.
                 state("connected")
+                assert len(calls) == 1 and not github_integration.preference_path(workspace).exists()
                 assert github_integration.github_enabled(workspace)
                 assert not github_integration.github_enabled(workspace.parent)
+                local_project()
                 outcome = "timeout"
-                click("githubRefreshButton")
+                click("githubGoOnlineButton")
                 wait_until(started.is_set)
                 state("checking")
                 local_project()
@@ -120,18 +116,18 @@ def main(evidence: Path, console: Path) -> None:
                 state("unavailable")
                 local_project()
                 outcome = "permission"
-                click("githubRefreshButton")
+                github._retry.timeout.emit()
                 state("permission")
                 outcome = "connected"
-                click("githubRefreshButton")
+                click("githubGoOnlineButton")
                 state("connected")
                 # Switching off during a request must not resurrect the old result.
                 outcome = "timeout"
                 started.clear()
                 release.clear()
-                click("githubRefreshButton")
+                click("githubGoOnlineButton")
                 wait_until(started.is_set)
-                click("githubIntegrationSwitch")
+                click("githubGoOfflineButton")
                 state("disabled")
                 count = len(calls)
                 release.set()
@@ -139,6 +135,17 @@ def main(evidence: Path, console: Path) -> None:
                 state("disabled")
                 assert len(calls) == count and not github_integration.github_enabled(workspace)
                 local_project()
+                from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
+                reopened = GithubIntegrationBridge(str(workspace), bridge)
+                assert reopened.property("state") == "disabled"
+                reopened.refresh()
+                assert len(calls) == count and not github._retry.isActive()
+                outcome = "connected"
+                click("githubGoOnlineButton")
+                state("connected")
+                assert github_integration.github_preference(workspace) is True
+                click("githubGoOfflineButton")
+                state("disabled")
                 img = window.grabWindow()
                 if not img.isNull():
                     img.save(str(evidence / "offline-cockpit.png"))
@@ -159,7 +166,7 @@ def main(evidence: Path, console: Path) -> None:
         report = json.loads(refused.stdout)
         assert refused.returncode == 2 and report["gate"]["state"] == "disabled", refused
         assert not report["can_switch"] and not report["deployed"] and report["next_step"], report
-        assert len(calls) == 5, calls
+        assert len(calls) == 6, calls
         (evidence / "github-mode.json").write_text(json.dumps({"states": states, "requests": len(calls),
             "local_project_and_draft_work_during_timeout": True, "disabled_release_gate_refused": True}),
             encoding="utf-8")

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from datetime import datetime
 from threading import Thread
 
 from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from auto_pm.application.core.github_integration import (
     DISABLED,
-    github_enabled,
+    github_preference,
     probe_github,
     save_github_enabled,
 )
@@ -21,12 +22,16 @@ class GithubIntegrationBridge(QObject):
     def __init__(self, root: str, parent: QObject) -> None:
         super().__init__(parent)
         self._root = root
-        self._enabled = github_enabled(root)
+        self._enabled = github_preference(root) is not False
         self._message = "尚未检查 GitHub 连接。" if self._enabled else DISABLED
         self._state = "unchecked" if self._enabled else "disabled"
         self._job: Future[tuple[str, str]] | None = None
         self._stale = False
         self._closed = False
+        self._last_checked = ""
+        self._retry = QTimer(self)
+        self._retry.setInterval(90_000)
+        self._retry.timeout.connect(self._refresh_automatically)
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._poll)
@@ -41,7 +46,8 @@ class GithubIntegrationBridge(QObject):
 
     @Property(str, notify=changed)
     def message(self) -> str:
-        return self._message
+        suffix = f"（最近检查 {self._last_checked}）" if self._last_checked else ""
+        return self._message + suffix
 
     def _show(self, state: str, message: str) -> None:
         self._state, self._message = state, message
@@ -58,6 +64,8 @@ class GithubIntegrationBridge(QObject):
             return
         self._enabled = enabled
         if not enabled:
+            self._retry.stop()
+            self._last_checked = ""
             self._stale = self._job is not None
             self._show("disabled", DISABLED)
         else:
@@ -67,7 +75,17 @@ class GithubIntegrationBridge(QObject):
     def refresh(self) -> None:
         if self._closed or not self._enabled:
             return
-        self._show("checking", "正在后台检查 GitHub 连接…")
+        self._retry.start()
+        self._start_probe(show_checking=True)
+
+    def _refresh_automatically(self) -> None:
+        self._start_probe(show_checking=False)
+
+    def _start_probe(self, *, show_checking: bool) -> None:
+        if self._closed or not self._enabled:
+            return
+        if show_checking:
+            self._show("checking", "正在后台检查 GitHub 连接…")
         if self._job is not None:
             return
         job: Future[tuple[str, str]] = Future()
@@ -100,8 +118,10 @@ class GithubIntegrationBridge(QObject):
         if stale:
             self.refresh()
         else:
+            self._last_checked = datetime.now().strftime("%H:%M:%S")
             self._show(*result)
 
     def close(self) -> None:
         self._closed = True
+        self._retry.stop()
         self._timer.stop()

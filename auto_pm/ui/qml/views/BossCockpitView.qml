@@ -149,22 +149,22 @@ Item {
                 ColumnLayout {
                     anchors.fill: parent
                     RowLayout {
-                        Switch {
-                            objectName: "githubIntegrationSwitch"
-                            text: checked ? "已启用" : "已关闭"
-                            checked: root.github ? root.github.active : false
-                            onToggled: {
-                                root.github.setActive(checked)
-                                // Restore the binding even when saving the preference was refused.
-                                checked = Qt.binding(function() { return root.github.active })
-                            }
-                            Accessible.name: "启用或关闭 GitHub 集成"
+                        Button {
+                            objectName: "githubGoOfflineButton"
+                            text: "进入离线模式"
+                            enabled: !!root.github && root.github.active
+                            onClicked: root.github.setActive(false)
                         }
                         Button {
-                            objectName: "githubRefreshButton"
-                            text: "重新检查"
-                            enabled: !!root.github && root.github.active && root.github.state !== "checking"
-                            onClicked: root.github.refresh()
+                            objectName: "githubGoOnlineButton"
+                            text: "尝试上线"
+                            enabled: !!root.github && root.github.state !== "checking"
+                            onClicked: {
+                                if (root.github.active)
+                                    root.github.refresh()
+                                else
+                                    root.github.setActive(true)
+                            }
                         }
                     }
                     Label {
