@@ -355,11 +355,12 @@ def main() -> int:
     python = venv_root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     console = venv_root / ("Scripts/auto-pm.exe" if os.name == "nt" else "bin/auto-pm")
 
-    def stage(name: str, argv: list[str], timeout: int = 120, category: str = "PRODUCT") -> bool:
+    def stage(name: str, argv: list[str], timeout: int = 120, category: str = "PRODUCT",
+              *, host_environment: bool = False) -> bool:
         print(f"::group::{name}", flush=True)
         started = time.monotonic()
         try:
-            proc = subprocess.run(argv, cwd=caller, env=env, capture_output=True, text=True,
+            proc = subprocess.run(argv, cwd=caller, env=None if host_environment else env, capture_output=True, text=True,
                                   encoding="utf-8", errors="replace", timeout=timeout)
             output, code = proc.stdout + "\n" + proc.stderr, proc.returncode
         except subprocess.TimeoutExpired as exc:
@@ -509,12 +510,30 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
             manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
         unchanged("ledger-reads")
 
+    lifecycle_probe = str(Path(__file__).with_name("installed_management_probe.py").resolve())
+    management_workspace = trial / "暂停与卸载"
+    management_manifest = reports / "management-projects-before.json"
+    retained_manifest = reports / "management-retained-data.json"
+    host_probe = [sys.executable, "-I", "-B", "-X", "utf8", lifecycle_probe]
+    test_probe = [str(python), "-I", "-B", "-X", "utf8", lifecycle_probe]
+
+    def windows_registrations(name: str) -> None:
+        if os.name == "nt":
+            destination = reports / f"windows-{name}.json"
+            baseline = [str(reports / "windows-before-install.json")] if name != "before-install" else []
+            stage("windows-" + name, [*host_probe, "windows-state", str(destination), *baseline],
+                  host_environment=True)
+
+    windows_registrations("before-install")
+    prepared = stage("00-prepare-management-projects", [*host_probe, "prepare",
+                     str(management_workspace), str(management_manifest)])
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")
     installed = ready and stage("01-install-wheel", [str(python), "-I", "-X", "utf8", "-m", "pip", "install",
                                          "--disable-pip-version-check", *constraint_args, str(wheel)], 900)
     try:
         if installed:
+            windows_registrations("after-install")
             stage("02-pip-check", [str(python), "-I", "-X", "utf8", "-m", "pip", "check"])
             stage("03-installed-provenance", [str(python), "-I", "-X", "utf8", "-c", PROBE, str(source)])
             stage("04-real-console-help", [str(console), "--help"])
@@ -550,6 +569,10 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
                 json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
             check_professional_workbench(identities)
             check_ledgers()
+            if prepared:
+                stage("07-pause-resume-and-hooks", [*test_probe, "exercise", str(management_workspace),
+                      str(management_manifest), str(console), str(retained_manifest)], 180)
+                windows_registrations("after-use")
     finally:
         # Add a separate sentinel and preserve the complete pre-uninstall manifests.
         for root in workspaces:
@@ -558,9 +581,14 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
         before_uninstall = manifests()
         if python.is_file():
             stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
+            stage("08-repeat-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
             stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
             steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
         unchanged("after-uninstall", before_uninstall)
+        windows_registrations("after-uninstall")
+        if retained_manifest.is_file():
+            stage("10-use-projects-after-removal", [*test_probe, "post-uninstall", str(management_workspace),
+                  str(management_manifest), str(retained_manifest)])
         first_failure = next((step["stage"] for step in steps if step["result"] != "PASS"), None)
         summary = {"wheel": str(wheel), "wheel_sha256": hashlib.sha256(wheel.read_bytes()).hexdigest(),
                    "source": str(source), "trial": str(trial), "steps": steps,

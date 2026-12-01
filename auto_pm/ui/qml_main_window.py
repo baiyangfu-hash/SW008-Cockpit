@@ -41,6 +41,7 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 from auto_pm.change.change_service import ChangeService
 from auto_pm.core.project_service import ProjectService
+from auto_pm.infrastructure.workspace_management import management_paused
 from auto_pm.ui.factories import (
     make_asset_summary_service,
     make_dashboard_service,
@@ -90,7 +91,9 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     from auto_pm.db.connection import DatabaseManager
     try:
         db = DatabaseManager(workspace_root)
-    except ValueError as exc:
+        if management_paused(Path(workspace_root)):
+            db = None
+    except (OSError, ValueError) as exc:
         # 传了数据库文件/.auto-pm 目录当工作空间（TD-SW008-183）：给一句人话，不抛堆栈
         sys.stderr.write(f"[ERROR] {exc}\n")
         return 2
@@ -101,7 +104,8 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
     # 2.1 自动执行增量索引同步（自愈机制，解决文件变更后 GUI 缓存状态不符问题）
     try:
-        project_service.sync_to_cache()
+        if db is not None:
+            project_service.sync_to_cache()
     except Exception as exc:
         sys.stderr.write(f"[WARNING] 启动时自动同步数据库索引失败: {exc}\n")
 
@@ -195,15 +199,19 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             # 1. 先在旁路构建新运行态，成功后再切换，避免旧运行态半失效
             from auto_pm.db.connection import DatabaseManager
             new_db = DatabaseManager(new_path)
-            new_db.init_schema()
+            if management_paused(Path(new_path)):
+                new_db = None
+            else:
+                new_db.init_schema()
 
             # 2. 重新创建所有 Services
             new_project_service = ProjectService(workspace_root=new_path, db=new_db)
             new_change_service = ChangeService(workspace_root=new_path, db=new_db)
             # 项目列表使用索引。同步失败时继续使用原工作空间。
-            sync_result = new_project_service.sync_to_cache()
-            if sync_result.get("status") == "failed":
-                raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
+            if new_db is not None:
+                sync_result = new_project_service.sync_to_cache()
+                if sync_result.get("status") == "failed":
+                    raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
 
             new_spec_check_service = make_spec_check_service(new_path)
             new_report_service = make_report_service(
@@ -245,7 +253,6 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
             # 保留旧运行态，直到监听器和所有 Bridge 都完成切换。
             try:
-                file_watcher_bridge.prepareForReload()
                 file_watcher_bridge.rebuild(new_path)
                 bind_workspace_facades(new_registry, new_path)
             except Exception:
@@ -271,16 +278,26 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
         old_db = db
         db, registry, workspace_root = new_db, new_registry, new_path
         try:
-            old_db.close()
+            if old_db is not None:
+                old_db.close()
         except Exception:
             log.warning("关闭旧工作空间的数据库连接时出错", exc_info=True)
-        log.info("工作空间已成功重载并同步：%s", new_path)
+        log.info("工作空间已成功重载：%s", new_path)
         return {
             "success": True,
             "message": f"运行态已重载: {new_path}",
             "workspace_root": new_path,
         }
 
+    def apply_management_change() -> None:
+        # Paused facades read source files. On resume they use the refreshed index.
+        result = reload_workspace(workspace_root)
+        if not result["success"]:
+            file_watcher_bridge.syncError.emit(str(result["message"]))
+        else:
+            project_model.setProjects(workbench_bridge.listProjects())
+
+    file_watcher_bridge.managementChanged.connect(apply_management_change)
     registry.reload_callback = reload_workspace
     if registry.workbench_facade:
         registry.workbench_facade._reload_callback = reload_workspace
@@ -320,12 +337,11 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
         sys.stderr.write(f"[DEBUG] QML root object: {type(root_obj).__name__}\n")
         sys.stderr.write(f"[DEBUG] workspace_root: {workspace_root}\n")
 
-    # 7.5 启动文件监听（用户要求：每次启动 GUI 时开始监听业务文件变化）
-    # 2.1 已完成首次阻塞式 sync_to_cache 保证缓存新鲜，此处仅启用监听处理运行时变更。
-    file_watcher_bridge.toggleWatcher(True)
+    # 启动时沿用本工作空间的选择，只有用户操作可以改变持久设置。
+    file_watcher_bridge.rebuild(workspace_root)
     if debug:
         sys.stderr.write(
-            f"[DEBUG] 文件监听已启用，监听目录数: "
+            f"[DEBUG] 文件监听开关: {file_watcher_bridge.isWatcherEnabled()}，监听目录数: "
             f"{file_watcher_bridge.watchedDirectoryCount()}\n"
         )
 

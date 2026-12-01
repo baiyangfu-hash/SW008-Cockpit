@@ -1563,8 +1563,9 @@ def cmd_hooks_status(ctx: click.Context, project_id: str) -> None:
         console.print(f"[red]错误: 项目不存在: {project_id}[/red]")
         ctx.exit(1)
 
-    installed = svc.is_git_hooks_installed(proj.path)
-    if installed:
-        console.print("[green]🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)[/green]")
-    else:
-        console.print("[yellow]🟡 未激活 (未装配 Git 提交门禁)[/yellow]")
+    from auto_pm.infrastructure.git_hook_lifecycle import inspect_hooks
+
+    status = inspect_hooks(proj.path)
+    if not status["success"]:
+        raise click.ClickException(status["message"])
+    click.echo(status["message"])
