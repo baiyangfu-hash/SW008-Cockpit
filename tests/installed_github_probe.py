@@ -156,7 +156,9 @@ def main(evidence: Path, console: Path) -> None:
             raise errors[0]
         refused = real_run([console, "-w", workspace, "release", "ship", "abc1234", "--json"],
                            capture_output=True, text=True, encoding="utf-8")
-        assert refused.returncode == 2 and json.loads(refused.stdout)["gate"]["state"] == "disabled", refused
+        report = json.loads(refused.stdout)
+        assert refused.returncode == 2 and report["gate"]["state"] == "disabled", refused
+        assert not report["can_switch"] and not report["deployed"] and report["next_step"], report
         assert len(calls) == 5, calls
         (evidence / "github-mode.json").write_text(json.dumps({"states": states, "requests": len(calls),
             "local_project_and_draft_work_during_timeout": True, "disabled_release_gate_refused": True}),
