@@ -92,3 +92,94 @@ def test_task_definitions_distinguish_registration_notes_from_execution():
     renamed = changes(snapshot(xml, path=r"\other task"))["execution"]
     assert sorted(renamed.values()) == [["added"], ["removed"]]
     assert changes(snapshot(xml.replace("\n    ", "\n        ")))["xml_representation"] == [key]
+
+
+@pytest.mark.parametrize("case", ["spp", "push", "print implicit", "print explicit"])
+def test_native_maintenance_needs_exact_identity_leaf_and_audit(monkeypatch, case):
+    import installed_management_probe as probe
+
+    path = {"spp": probe.SPP, "push": probe.PUSH}.get(case, probe.PRINT)
+    old_time, new_time = "2030-01-01T12:10:03", "2030-01-01T12:10:10"
+    if case == "spp":
+        old_time += "+00:00"
+        new_time += "+00:00"
+    trigger = "CalendarTrigger" if case == "spp" else "TimeTrigger"
+    old_setting = "<Enabled>true</Enabled>" if case == "print explicit" else ""
+    xml = (
+        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+        '<Principals><Principal id="fixture"/></Principals>'
+        "<Actions><Exec><Command>synthetic command</Command></Exec></Actions>"
+        f"<Settings>{old_setting}<Hidden>true</Hidden></Settings>"
+        f"<Triggers><{trigger}><StartBoundary>{old_time}</StartBoundary>"
+        f"<Delay>PT1M</Delay></{trigger}></Triggers></Task>"
+    )
+    proof = {
+        "verified": True,
+        "taskFileSecurity": "private fixture ACL",
+        "imageHash": "fixture image",
+    }
+    original = {"path": path, "xml": xml, "proof": proof, "enabled": True}
+    key = probe.text_digest(path)
+    before = probe.scheduled_tasks_snapshot([original])
+    pins = before["tasks"][key]["execution"]
+    # Synthetic XML cannot qualify under the shipped native action/principal fingerprints.
+    assert before["tasks"][key]["native"]["verified"] is False
+    monkeypatch.setitem(probe.NATIVE_TASKS, path, (pins["Actions"], pins["Principals"]))
+    before = probe.scheduled_tasks_snapshot([original])
+    assert "private fixture ACL" not in str(before)
+    if path == probe.PRINT:
+        altered = xml.replace(old_setting + "<Hidden>", "<Enabled>false</Enabled><Hidden>")
+    else:
+        altered = xml.replace(old_time, new_time)
+    update = {**original, "xml": altered, "enabled": path != probe.PRINT}
+    event = {
+        "id": 4701 if path == probe.PRINT else 4702,
+        "client_pid_sha256": probe.text_digest("synthetic pid"),
+        "subject_sha256": probe.text_digest("S-1-5-20" if path == probe.SPP else "S-1-5-18"),
+        "event_local_second_sha256": probe.text_digest(new_time),
+        "window_seconds": 15,
+    }
+
+    def accepted(row, events):
+        after = probe.scheduled_tasks_snapshot([row])
+        audit = {key: events}
+        after["audit_events"] = audit
+        differences = probe.scheduled_task_differences(before["tasks"], after["tasks"], audit)
+        changed = probe.changed_windows_registrations(
+            {"TaskScheduler": before}, {"TaskScheduler": after}
+        )
+        assert bool(changed) == bool(differences["execution"])
+        return key in differences["host_maintenance_control_match"]
+
+    assert accepted(update, [event])
+    assert not accepted(update, [])
+    assert not accepted(update, [event, event])
+    assert not accepted(update, [{**event, "client_pid_sha256": None}])
+    assert not accepted(update, [{**event, "id": 4698}])
+    for src, dst in [
+        ("synthetic command", "other command"),
+        ("fixture", "other principal"),
+        ("PT1M", "PT3M"),
+        ("Hidden>true", "Hidden>false"),
+        ("<StartBoundary>", '<StartBoundary extra="x">'),
+    ]:
+        assert not accepted({**update, "xml": altered.replace(src, dst)}, [event])
+    assert not accepted(
+        {**update, "proof": {**proof, "taskFileSecurity": "different ACL"}}, [event]
+    )
+    assert not accepted({**update, "proof": {**proof, "verified": False}}, [event])
+    assert not accepted({**update, "path": path.lower()}, [event])
+    if path != probe.PRINT:
+        assert not accepted(update, [{**event, "subject_sha256": probe.text_digest("wrong SID")}])
+        assert not accepted(
+            {**update, "xml": altered.replace(new_time, new_time.replace("12:10:10", "12:10:01"))},
+            [event],
+        )
+    if path == probe.SPP:
+        assert not accepted(update, [{**event, "window_seconds": 1}])
+    if path == probe.PUSH:
+        assert not accepted(
+            update, [{**event, "event_local_second_sha256": probe.text_digest(old_time)}]
+        )
+    if path == probe.PRINT:
+        assert not accepted({**update, "enabled": True}, [event])
