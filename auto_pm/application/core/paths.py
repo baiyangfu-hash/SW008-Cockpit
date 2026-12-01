@@ -24,9 +24,11 @@
 from __future__ import annotations
 
 import os
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from uuid import uuid4
 
 # ── 工作空间级目录 ─────────────────────────────────────────
 
@@ -132,13 +134,67 @@ def join_path(*parts: str) -> str:
     return os.path.join(*parts)
 
 
-def get_config_file_path() -> str:
-    """获取全局配置文件 (.auto-pm-workspace) 的路径
+_WORKSPACE_CONFIG_NAME = ".auto-pm-workspace"
 
-    统一位于工具根目录下。
-    """
-    tool_dir = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
-    return os.path.join(tool_dir, ".auto-pm-workspace")
+
+def get_config_file_path() -> str:
+    """获取当前用户的工作空间偏好文件路径。"""
+    if sys.platform == "win32":
+        config_home = Path(os.environ.get("APPDATA", ""))
+        if not config_home.is_absolute():
+            config_home = Path.home() / "AppData" / "Roaming"
+    elif sys.platform == "darwin":
+        config_home = Path.home() / "Library" / "Application Support"
+    else:
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+        if not config_home.is_absolute():
+            config_home = Path.home() / ".config"
+    return str(config_home / "auto-pm" / _WORKSPACE_CONFIG_NAME)
+
+
+def _legacy_workspace_config_path() -> Path:
+    return Path(__file__).parents[2] / _WORKSPACE_CONFIG_NAME
+
+
+def read_workspace_preference() -> Path | None:
+    """读取有效的工作空间偏好，兼容安装目录中的旧记录。"""
+    user_config = Path(get_config_file_path())
+    for config_file in (user_config, _legacy_workspace_config_path()):
+        try:
+            configured = config_file.read_bytes().decode("utf-8")
+            # 新记录写入完整绝对路径，保留路径自身的空白字符；旧记录可包含首尾空白。
+            if config_file != user_config:
+                configured = configured.strip()
+            if configured:
+                workspace = _absolute_from(config_file.parent, configured)
+                if workspace.is_dir():
+                    return workspace
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def write_workspace_preference(workspace: str) -> None:
+    """用同一目录中的临时文件原子替换用户偏好。"""
+    config_file = Path(get_config_file_path())
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    temporary_path = config_file.with_name(f"{uuid4().hex}.tmp")
+    staged = False
+    try:
+        # Windows 的 tempfile 会在 ACL 拒绝时重复尝试。独占创建让权限错误立即返回。
+        with open(
+            temporary_path, "x", encoding="utf-8", newline="",
+            opener=lambda path, flags: os.open(path, flags, 0o600),
+        ) as temporary:
+            staged = True
+            temporary.write(workspace)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, config_file)
+        staged = False
+    finally:
+        if staged:
+            temporary_path.unlink(missing_ok=True)
 
 
 _WORKSPACE_ANCHORS = (
@@ -157,13 +213,9 @@ def _absolute_from(base: Path, value: str | Path) -> Path:
 
 
 def _discover_workspace(caller: Path) -> Path:
-    config_file = Path(get_config_file_path())
-    try:
-        configured = config_file.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeError):
-        configured = ""
-    if configured:
-        return _absolute_from(config_file.parent, configured)
+    configured = read_workspace_preference()
+    if configured is not None:
+        return configured
     home = Path.home()
     for parent in (caller, *caller.parents):
         if parent != caller and (parent == home or parent == parent.parent):
