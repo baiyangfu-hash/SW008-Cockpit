@@ -1,6 +1,7 @@
 """Synthetic accepted lineage for checking receipt replay with the actual C05/C08 store."""
 
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def seed_completed_mission(root: Path) -> str:
                              objective="复核同一份收口回执", acceptance_criteria=["有收口回执"], authority=authority,
                              created_by="fixture", idempotency_key="synthetic-mission")
     # Model a stored verification checkpoint. All subsequent acceptance/closure events use production writers.
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         db.execute("""INSERT INTO work_items
             (work_id, subject_project_id, kind, title, state, owner, read_only, authorization_ref,
              scope_json,scope_hash,source_fingerprint,version,created_at,updated_at)

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import traceback
+from contextlib import closing
 from pathlib import Path
 
 PID = "SW-2099-951"
@@ -123,7 +124,7 @@ def state(root: Path, number: str) -> dict:
     journal = root / ".auto-pm" / "status_journal.db"
     records = []
     if journal.is_file():
-        with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as conn:
+        with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True)) as conn:
             conn.row_factory = sqlite3.Row
             records = [
                 dict(row)
@@ -398,7 +399,7 @@ def check_missions(work: Path, console: Path, evidence: Path) -> dict:
     store = ContinuityStore(root)
 
     def ledger_digest() -> str:
-        with sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True) as db:
+        with closing(sqlite3.connect(store.db_path.as_uri() + "?mode=ro", uri=True)) as db:
             return hashlib.sha256("\n".join(db.iterdump()).encode()).hexdigest()
 
     expected = ledger_digest()
@@ -447,7 +448,7 @@ def check_missions(work: Path, console: Path, evidence: Path) -> dict:
     not_accepted = run_cli(console, root, "pm", "close", "--mission-id", pending.mission_id, code=1)
     assert "尚未验收" in not_accepted and ledger_digest() == before, not_accepted
     # Model a legacy closed state with no durable closure receipt, only in this disposable fixture.
-    with sqlite3.connect(store.db_path) as db:
+    with closing(sqlite3.connect(store.db_path)) as db, db:
         deleted = db.execute("DELETE FROM events WHERE event_type='CLOSURE_COMPLETED'").rowcount
         assert deleted == 1
     before = ledger_digest()
