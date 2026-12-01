@@ -4,200 +4,33 @@ on:
     branches: [codex/windows-task-observation]
 permissions:
   contents: read
-
 jobs:
   observe:
-    if: github.ref == 'refs/heads/codex/windows-task-observation'
     runs-on: windows-latest
-    timeout-minutes: 6
+    timeout-minutes: 5
     steps:
-      - name: Observe three native tasks without installing a product
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/installed_management_probe.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Verify the candidate comparator without installing any product
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $started = [DateTime]::UtcNow
-          $watch = [Diagnostics.Stopwatch]::StartNew()
-          $paths = @(
-            '\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask',
-            '\Microsoft\Windows\Printing\PrintJobCleanupTask',
-            '\Microsoft\Windows\PushToInstall\Registration'
-          )
-          function Emit($data) { Write-Output (ConvertTo-Json -InputObject $data -Depth 8 -Compress) }
-          function Hash([string]$value) {
-            [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($value))).ToLowerInvariant()
-          }
-          function SafeIdentity([string]$value) {
-            if (!$value) { return $null }
-            try {
-              if ($value -like 'S-1-*') { $sid = [Security.Principal.SecurityIdentifier]::new($value) }
-              else { $sid = [Security.Principal.NTAccount]::new($value).Translate([Security.Principal.SecurityIdentifier]) }
-              if ($sid.Value -notlike 'S-1-5-21-*') {
-                try { $known = $sid.Translate([Security.Principal.NTAccount]).Value } catch { $known = $null }
-                return [ordered]@{sid=$sid.Value; name=$known}
-              }
-            } catch {}
-            return @{identity_sha256=(Hash $value)}
-          }
-          $signatures = @{}
-          function ImageProof([string]$raw) {
-            $file = [Environment]::ExpandEnvironmentVariables($raw).Trim().Trim('"')
-            if ($file -match '^\w[\w.-]*\.exe$') { $file = Join-Path ([Environment]::SystemDirectory) $file }
-            if ($file -notmatch '^[A-Za-z]:[\\/]') { return @{location='unresolved'; path_sha256=(Hash $raw)} }
-            $full = [IO.Path]::GetFullPath($file)
-            $windows = [IO.Path]::GetFullPath($env:SystemRoot).TrimEnd('\') + '\'
-            $inside = $full.StartsWith($windows, [StringComparison]::OrdinalIgnoreCase)
-            $proof = [ordered]@{windows_location=$inside}
-            if ($inside) { $proof.relative_path = $full.Substring($windows.Length) }
-            else { $proof.path_sha256 = Hash $full }
-            try {
-              $item = Get-Item -LiteralPath $full
-              $key = "$full|$($item.Length)|$($item.LastWriteTimeUtc.Ticks)"
-              if (!$signatures.ContainsKey($key)) {
-                $sig = Get-AuthenticodeSignature -LiteralPath $full
-                $publisher = if ($sig.SignerCertificate) {
-                  $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
-                }
-                $signatures[$key] = [ordered]@{status=[string]$sig.Status; publisher=$publisher}
-              }
-              $proof.signature = $signatures[$key]
-            } catch { $proof.signature_error = $_.Exception.GetType().Name }
-            return $proof
-          }
-          function Fields($doc, [string]$section) {
-            $result = [ordered]@{}
-            $group = $doc.DocumentElement.SelectSingleNode("./*[local-name()='$section']")
-            if (!$group) { return $result }
-            foreach ($leaf in $group.SelectNodes('.//*[not(*)]')) {
-              $names = @()
-              for ($n = $leaf; $n -and $n -ne $group; $n = $n.ParentNode) {
-                $index = $n.SelectNodes("preceding-sibling::*[local-name()='$($n.LocalName)']").Count
-                $names = @("$($n.LocalName)[$index]") + $names
-              }
-              $value = $leaf.InnerText
-              if ($leaf.LocalName -in 'UserId','GroupId') { $value = SafeIdentity $value }
-              elseif ($leaf.LocalName -in 'Subscription','Name','Value','Id','Data' -and $value) {
-                $value = 'sha256:' + (Hash $value)
-              } elseif ($value -and $value -notmatch '^[A-Za-z0-9.+:TZ-]{1,96}$') {
-                $value = 'sha256:' + (Hash $value)
-              }
-              $result[($names -join '/')] = $value
-            }
-            return $result
-          }
-          function ReadTask([string]$path) {
-            $details = [ordered]@{}
-            try {
-              $pos = $path.LastIndexOf('\')
-              $service = New-Object -ComObject Schedule.Service
-              $service.Connect()
-              $task = $service.GetFolder($path.Substring(0,$pos)).GetTask($path.Substring($pos+1))
-              $raw = [string]$task.Xml
-              [xml]$doc = $raw
-              $details.definition_sha256 = Hash $raw
-              $details.enabled = [bool]$task.Enabled
-              $details.principals = @(
-                foreach ($p in $doc.SelectNodes("//*[local-name()='Principals']/*")) {
-                  [ordered]@{user=(SafeIdentity ([string]$p.UserId)); group=(SafeIdentity ([string]$p.GroupId)); run_level=[string]$p.RunLevel; logon_type=[string]$p.LogonType}
-                }
-              )
-              $details.actions = @(
-                foreach ($a in $doc.SelectNodes("//*[local-name()='Actions']/*")) {
-                  $action = [ordered]@{type=$a.LocalName}
-                  try {
-                    if ($a.LocalName -eq 'ComHandler') {
-                      $id = [Guid]::Parse([string]$a.ClassId).ToString('B')
-                      $action.clsid = $id
-                      $reg = Get-Item -LiteralPath "Registry::HKEY_CLASSES_ROOT\CLSID\$id\InprocServer32"
-                      $action.image = ImageProof ([string]$reg.GetValue(''))
-                    } elseif ($a.LocalName -eq 'Exec') { $action.image = ImageProof ([string]$a.Command) }
-                  } catch { $action.lookup_error = $_.Exception.GetType().Name }
-                  $action
-                }
-              )
-              $details.triggers = Fields $doc 'Triggers'
-              $details.settings = Fields $doc 'Settings'
-            } catch {
-              $details.definition_error = $_.Exception.GetType().Name
-              $details.definition_hresult = $_.Exception.HResult
-            }
-            try {
-              $file = Join-Path ([Environment]::SystemDirectory) ('Tasks\' + $path.TrimStart('\'))
-              $acl = Get-Acl -LiteralPath $file
-              $rules = @(
-                foreach ($r in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
-                  [ordered]@{trustee=(SafeIdentity $r.IdentityReference.Value); access=[string]$r.AccessControlType; rights=[string]$r.FileSystemRights; inherited=$r.IsInherited}
-                }
-              )
-              $details.acl = [ordered]@{owner=(SafeIdentity $acl.Owner); protected=$acl.AreAccessRulesProtected; dacl=$rules}
-            } catch { $details.acl_error = $_.Exception.GetType().Name }
-            return $details
-          }
-          $before = @{}
-          foreach ($at in 0,30,60,120) {
-            $remaining = $at * 1000 - $watch.ElapsedMilliseconds
-            if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int]$remaining) }
-            foreach ($path in $paths) {
-              try {
-                $state = ReadTask $path
-                $sample = [ordered]@{target_s=$at; elapsed_s=[Math]::Round($watch.Elapsed.TotalSeconds,1); utc=[DateTime]::UtcNow.ToString('o'); task=$path; path_sha256=(Hash $path)}
-                if (!$before.ContainsKey($path)) { $sample.initial = $state }
-                else {
-                  $prior = $before[$path]
-                  $changes = @(
-                    foreach ($k in (@($state.Keys) + @($prior.Keys) | Sort-Object -Unique)) {
-                      if ($k -in 'triggers','settings') {
-                        $old = $prior[$k]; if (!$old) { $old = @{} }
-                        $new = $state[$k]; if (!$new) { $new = @{} }
-                        foreach ($f in (@($old.Keys) + @($new.Keys) | Sort-Object -Unique)) {
-                          if ((ConvertTo-Json -Compress $old[$f]) -cne (ConvertTo-Json -Compress $new[$f])) {
-                            [ordered]@{field="$k/$f"; before=$old[$f]; after=$new[$f]}
-                          }
-                        }
-                      } elseif ((ConvertTo-Json -Compress -Depth 8 $prior[$k]) -cne (ConvertTo-Json -Compress -Depth 8 $state[$k])) {
-                        [ordered]@{field=$k; before=$prior[$k]; after=$state[$k]}
-                      }
-                    }
-                  )
-                  $sample.changes = $changes
-                }
-                $before[$path] = $state
-                Emit $sample
-              } catch { Emit @{task=$path; sample_error=$_.Exception.GetType().Name; target_s=$at} }
+          $before = Join-Path $env:RUNNER_TEMP 'control-before.json'
+          python -I -B -X utf8 tests/installed_management_probe.py windows-state $before
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $entries = (Get-Content -LiteralPath $before -Raw | ConvertFrom-Json -AsHashtable)['TaskScheduler']['tasks']
+          $verified = 0
+          foreach ($key in $entries.Keys) {
+            $proof = $entries[$key]['native']
+            if ($null -ne $proof) {
+              Write-Output ($key + ' ' + (ConvertTo-Json $proof -Compress))
+              if ($proof['verified']) { $verified++ }
             }
           }
-          foreach ($source in @(
-            @{log='Security'; ids=(4698..4702)},
-            @{log='Microsoft-Windows-TaskScheduler/Operational'; ids=@(106,140,141,142)},
-            @{log='Microsoft-Windows-WMI-Activity/Operational'; ids=(5857..5861)}
-          )) {
-            try {
-              $events = @(Get-WinEvent -FilterHashtable @{LogName=$source.log;Id=$source.ids;StartTime=$started.ToLocalTime()} -MaxEvents 500)
-              $matched = 0
-              foreach ($event in $events) {
-                [xml]$xml = $event.ToXml()
-                $data = @{}
-                foreach ($item in $xml.SelectNodes("//*[local-name()='EventData']/*[local-name()='Data']")) {
-                  $data[$item.GetAttribute('Name')] = $item.InnerText
-                }
-                foreach ($item in $xml.SelectNodes("//*[local-name()='UserData']//*[not(*)]")) { $data[$item.LocalName] = $item.InnerText }
-                foreach ($path in $paths) {
-                  $match = $data.TaskName -eq $path
-                  if (!$match -and $source.log -like '*WMI-Activity*') {
-                    $operation = ([string]$data.Operation).Replace('\\','\')
-                    $match = $operation.IndexOf($path,[StringComparison]::OrdinalIgnoreCase) -ge 0
-                  }
-                  if (!$match) { continue }
-                  $matched++
-                  $evidence = [ordered]@{log=$source.log; event_id=$event.Id; utc=$event.TimeCreated.ToUniversalTime().ToString('o'); task=$path}
-                  foreach ($f in 'SubjectUserSid','UserContext','User','ClientProcessId','ParentProcessId') {
-                    if (!$data.ContainsKey($f)) { continue }
-                    if ($f -in 'ClientProcessId','ParentProcessId') {
-                      if ($data[$f] -match '^(0x[\da-fA-F]+|\d+)$') { $evidence[$f] = $data[$f] }
-                    } else { $evidence[$f] = SafeIdentity $data[$f] }
-                  }
-                  Emit $evidence
-                }
-              }
-              Emit @{log=$source.log; events_read=$events.Count; matched=$matched; limited=($events.Count -eq 500)}
-            } catch { Emit @{log=$source.log; query_result=($_.FullyQualifiedErrorId.Split(',')[0])} }
-          }
+          if ($verified -ne 3) { throw "Verified native task identities: $verified/3" }
+          Start-Sleep -Seconds 75
+          python -I -B -X utf8 tests/installed_management_probe.py windows-state (Join-Path $env:RUNNER_TEMP 'control-after.json') --baseline $before
+          exit $LASTEXITCODE
