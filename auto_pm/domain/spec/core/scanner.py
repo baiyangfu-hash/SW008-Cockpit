@@ -13,6 +13,8 @@ from typing import Any
 import yaml
 
 from .config import WorkspaceConfig
+from .registry import SpecRegistry
+from .vault import SpecVaultError
 
 _KNOWN_PREFIXES = (
     "SW", "PM", "PLC", "PY", "CODE", "LSP", "INT", "DEV",
@@ -39,10 +41,12 @@ class SpecScanner:
         workspace: Path,
         config: WorkspaceConfig | None = None,
         project_root: Path | None = None,
+        registry: SpecRegistry | None = None,
     ) -> None:
         self.workspace = workspace
         self.config = config or WorkspaceConfig(workspace=workspace)
         self.project_root = project_root.resolve() if project_root else None
+        self.registry = registry
 
     def _spec_dirs(self) -> list[Path]:
         return self.config.full_spec_dirs
@@ -53,6 +57,9 @@ class SpecScanner:
         files = sorted(directory.rglob("*.md"))
         # 排除归档文件（PM_SESSION_*archive* 等），避免过时路径引用产生噪音 WARN
         files = [f for f in files if "archive" not in f.name.lower()]
+        vault = self.config.vault
+        if vault is not None and vault.bound:
+            return [path for path in files if path.resolve().is_relative_to(vault.root)]
         return files
 
     def iter_pm_session_files(self) -> list[Path]:
@@ -92,7 +99,8 @@ class SpecScanner:
 
         return False
 
-    def _extract_spec_number(self, file_path: Path) -> str | None:
+    @staticmethod
+    def extract_spec_number(file_path: Path) -> str | None:
         name = file_path.stem
 
         head_match = _SPEC_ID_HEAD_RE.match(name)
@@ -117,15 +125,33 @@ class SpecScanner:
 
     def scan_all(self) -> dict[str, list[Path]]:
         result: dict[str, list[Path]] = {}
+        vault = self.config.vault
+        registered_paths: set[Path] = set()
+        if vault is not None and vault.bound:
+            if self.registry is None:
+                self.registry = SpecRegistry(self.workspace, config=self.config)
+                if not self.registry.load():
+                    raise SpecVaultError(self.registry.load_error)
+            for spec in self.registry.list_specs():
+                try:
+                    path = vault.resolve_document(spec.canonical_path)
+                except SpecVaultError:
+                    continue  # SHC-002 单独报告此登记项。
+                if path.is_file():
+                    registered_paths.add(path)
+                    result.setdefault(spec.spec_id, []).append(path)
         for spec_dir in self._spec_dirs():
             for md_file in self._collect_md_files(spec_dir):
-                spec_num = self._extract_spec_number(md_file)
+                if registered_paths and md_file.resolve() in registered_paths:
+                    continue
+                spec_num = self.extract_spec_number(md_file)
                 if spec_num:
                     result.setdefault(spec_num, []).append(md_file)
         return result
 
     def scan_by_domain(self, domain: str) -> list[Path]:
-        domain_dir = self.workspace / domain
+        vault = self.config.vault
+        domain_dir = vault.resolve_document(domain) if vault is not None and vault.bound else self.workspace / domain
         return self._collect_md_files(domain_dir)
 
     def extract_version(self, file_path: Path) -> str | None:

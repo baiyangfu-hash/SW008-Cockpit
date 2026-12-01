@@ -517,22 +517,58 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
     host_probe = [sys.executable, "-I", "-B", "-X", "utf8", lifecycle_probe]
     test_probe = [str(python), "-I", "-B", "-X", "utf8", lifecycle_probe]
 
+    task_marker = reports / ("synthetic-task-" + trial.name + ".json")
+    hosted_windows = (os.name == "nt" and os.environ.get("GITHUB_ACTIONS") == "true"
+                      and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted")
+    sentinel_probe = [sys.executable, "-I", "-B", "-X", "utf8",
+                      str(Path(__file__).with_name("installed_task_sentinel.py").resolve())]
+
     def windows_registrations(name: str) -> None:
         if os.name == "nt":
             destination = reports / f"windows-{name}.json"
-            baseline = [str(reports / "windows-before-install.json")] if name != "before-install" else []
-            stage("windows-" + name, [*host_probe, "windows-state", str(destination), *baseline],
+            baseline = ["--baseline", str(reports / "windows-before-install.json")] if name != "before-install" else []
+            sentinel = ["--sentinel", str(task_marker)] if hosted_windows else []
+            stage("windows-" + name, [*host_probe, "windows-state", str(destination), *baseline, *sentinel],
                   host_environment=True)
 
-    windows_registrations("before-install")
+    vault_fixture = trial / "独立规范库验收"
+    vault_probe = str(Path(__file__).with_name("installed_vault_probe.py").resolve())
+    host_vault = [sys.executable, "-I", "-B", "-X", "utf8", vault_probe]
+    installed_vault = [str(python), "-I", "-B", "-X", "utf8", vault_probe]
+    vault_prepared = stage("00-prepare-vault-fixtures", [*host_vault, "prepare", str(vault_fixture)])
+    vault_before = snapshot(vault_fixture)
+    (reports / "vault-before-install.json").write_text(
+        json.dumps(vault_before, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    def compare_vault(phase: str) -> None:
+        current = snapshot(vault_fixture)
+        changed = sorted(key for key in current.keys() | vault_before.keys()
+                         if current.get(key) != vault_before.get(key))
+        (reports / f"vault-{phase}.json").write_text(
+            json.dumps(current, indent=2, ensure_ascii=False), encoding="utf-8")
+        steps.append({"stage": "vault-" + phase, "result": "PRODUCT" if changed else "PASS",
+                      "changed_entries": changed})
+
+    protected_vaults = {"shared-vault": vault_fixture / "第三处 中文资料",
+                        "legacy-vault": vault_fixture / "旧布局" / "00_Obsidian_Base全局规范文件仓库"}
+    if vault_prepared:
+        locked = [set_read_only("lock", name, folder, "vault") for name, folder in protected_vaults.items()]
+        vault_prepared = all(locked) and stage("00-vault-enforced-read-only",
+                         [*host_vault, "verify-read-only", str(vault_fixture)], category="ENVIRONMENT")
+
     prepared = stage("00-prepare-management-projects", [*host_probe, "prepare",
                      str(management_workspace), str(management_manifest)])
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")
-    installed = ready and stage("01-install-wheel", [str(python), "-I", "-X", "utf8", "-m", "pip", "install",
-                                         "--disable-pip-version-check", *constraint_args, str(wheel)], 900)
     try:
+        if hosted_windows:
+            stage("00-create-disabled-task", [*sentinel_probe, "create", str(task_marker)],
+                  category="ENVIRONMENT", host_environment=True)
+        windows_registrations("before-install")
+        installed = ready and stage("01-install-wheel", [str(python), "-I", "-X", "utf8", "-m", "pip", "install",
+                                             "--disable-pip-version-check", *constraint_args, str(wheel)], 900)
         if installed:
+            compare_vault("after-install")
             windows_registrations("after-install")
             stage("02-pip-check", [str(python), "-I", "-X", "utf8", "-m", "pip", "check"])
             stage("03-installed-provenance", [str(python), "-I", "-X", "utf8", "-c", PROBE, str(source)])
@@ -573,19 +609,32 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
                 stage("07-pause-resume-and-hooks", [*test_probe, "exercise", str(management_workspace),
                       str(management_manifest), str(console), str(retained_manifest)], 180)
                 windows_registrations("after-use")
+            if vault_prepared:
+                stage("07-shared-vault", [*installed_vault, "exercise", str(vault_fixture),
+                      str(console), str(reports)], 240)
+                compare_vault("after-use")
     finally:
-        # Add a separate sentinel and preserve the complete pre-uninstall manifests.
-        for root in workspaces:
-            sentinel = root / "用户资料 保留.txt"
-            sentinel.write_bytes(b"uninstall must preserve this user file\n")
-        before_uninstall = manifests()
-        if python.is_file():
-            stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
-            stage("08-repeat-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
-            stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
-            steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
-        unchanged("after-uninstall", before_uninstall)
-        windows_registrations("after-uninstall")
+        try:
+            # Add a separate sentinel and preserve the complete pre-uninstall manifests.
+            for root in workspaces:
+                sentinel = root / "用户资料 保留.txt"
+                sentinel.write_bytes(b"uninstall must preserve this user file\n")
+            before_uninstall = manifests()
+            if python.is_file():
+                stage("08-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
+                stage("08-repeat-uninstall", [str(python), "-I", "-X", "utf8", "-m", "pip", "uninstall", "-y", "auto-pm"])
+                stage("09-uninstall-provenance", [str(python), "-I", "-X", "utf8", "-c", ABSENT])
+                steps.append({"stage": "10-console-removed", "result": "PRODUCT" if console.exists() else "PASS"})
+            unchanged("after-uninstall", before_uninstall)
+            windows_registrations("after-uninstall")
+        finally:
+            if hosted_windows and task_marker.is_file():
+                stage("10-remove-disabled-task", [*sentinel_probe, "remove", str(task_marker)],
+                      category="ENVIRONMENT", host_environment=True)
+        compare_vault("after-uninstall")
+        for name, folder in protected_vaults.items():
+            if folder.is_dir():
+                set_read_only("restore", name, folder, "vault")
         if retained_manifest.is_file():
             stage("10-use-projects-after-removal", [*test_probe, "post-uninstall", str(management_workspace),
                   str(management_manifest), str(retained_manifest)])

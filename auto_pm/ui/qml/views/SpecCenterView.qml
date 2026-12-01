@@ -16,11 +16,13 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import "../theme"
 import "../components"
 
 Rectangle {
     id: root
+    objectName: "specCenterView"
     color: Theme.background
 
     // ── 信号 ────────────────────────────────────────────
@@ -31,7 +33,9 @@ Rectangle {
 
     // ── 内部数据 ────────────────────────────────────────
     property var overviewData: ({})
+    property var vault: ({status: "unconfigured", bound: false, message: ""})
     property string errorMessage: ""
+    property string checkSummary: ""
     property int currentTab: 0  // 0=概览 1=索引 2=检查
 
     ListModel { id: entriesModel }
@@ -40,10 +44,38 @@ Rectangle {
     property string searchKeyword: ""
     property string domainFilter: "all"
 
+    function selectVault(folder) {
+        var result = specBridge.selectSpecVault(folder)
+        if (!result.success) root.errorMessage = result.message
+        return result
+    }
+
+    FolderDialog {
+        id: vaultPicker
+        title: "选择含 spec_registry.json 的 Obsidian 规范库"
+        onAccepted: root.selectVault(selectedFolder)
+    }
+
+    Connections {
+        target: typeof specBridge === "undefined" ? null : specBridge
+        function onVaultChanged() {
+            root.checkSummary = ""
+            checkResultsModel.clear()
+            root.loadOverview()
+            root.loadEntries()
+        }
+    }
+
     // ── 加载概览数据 ────────────────────────────────────
     function loadOverview() {
         if (typeof specBridge === "undefined" || specBridge === null || !specBridge.hasService) {
             errorMessage = "SpecCenterAdapter 未启用（参考 spec_registry.json）"
+            return
+        }
+        vault = specBridge.getVaultStatus()
+        overviewData = ({})
+        if (vault.status !== "ready") {
+            errorMessage = vault.message
             return
         }
         errorMessage = ""
@@ -91,16 +123,18 @@ Rectangle {
         }
         var result = specBridge.runSpecCheck()
         checkResultsModel.clear()
-        if (result && result.error) {
+        checkSummary = ""
+        if (!result || result.error || result.error_count < 0) {
             checkResultsModel.append({
                 "check_id": "",
                 "severity": "ERROR",
-                "message": result.error || result.message || "检查失败",
+                "message": result ? (result.error || result.message || "检查失败") : "检查失败",
                 "details": "",
                 "fix_suggestion": ""
             })
             return
         }
+        checkSummary = result.exit_code === 0 ? "检查通过" : "错误 " + result.error_count + "，警告 " + result.warning_count
         var results = result.results || []
         for (var i = 0; i < results.length; i++) {
             checkResultsModel.append(results[i])
@@ -143,44 +177,47 @@ Rectangle {
                 Item { Layout.fillWidth: true }
 
                 PrimaryButton {
+                    text: "选择规范库"
+                    onClicked: vaultPicker.open()
+                }
+                PrimaryButton {
                     text: "刷新"
-                    onClicked: {
-                        loadOverview()
-                        loadEntries()
-                    }
+                    onClicked: specBridge.refreshVault()
                 }
 
                 PrimaryButton {
-                    text: "🔄 同步 Obsidian"
+                    text: "同步 Obsidian"
+                    visible: !root.vault.bound
                     type: "primary"
-                    enabled: typeof specBridge !== "undefined" && specBridge !== null && specBridge.hasService
+                    enabled: root.vault.status === "ready"
                     onClicked: {
                         if (typeof specBridge !== "undefined" && specBridge !== null) {
                             var res = specBridge.syncObsidian()
-                            loadOverview()
-                            loadEntries()
+                            if (res.success) specBridge.refreshVault()
+                            else root.errorMessage = res.message
                         }
                     }
                 }
 
                 PrimaryButton {
-                    text: "📝 生成索引"
+                    text: "生成索引"
+                    visible: !root.vault.bound
                     type: "ghost"
-                    enabled: typeof specBridge !== "undefined" && specBridge !== null && specBridge.hasService
+                    enabled: root.vault.status === "ready"
                     onClicked: root.requestGenerateSpecIndex()
                 }
 
                 PrimaryButton {
                     text: "📊 生成报告"
                     type: "ghost"
-                    enabled: typeof specBridge !== "undefined" && specBridge !== null && specBridge.hasService
+                    enabled: root.vault.status === "ready"
                     onClicked: root.requestGenerateSpecReport()
                 }
 
                 PrimaryButton {
                     text: "🔍 检查 Frontmatter"
                     type: "ghost"
-                    enabled: typeof specBridge !== "undefined" && specBridge !== null && specBridge.hasService
+                    enabled: root.vault.status === "ready"
                     onClicked: root.requestCheckSpecFrontmatter()
                 }
 
@@ -192,7 +229,9 @@ Rectangle {
             }
 
             Text {
-                text: "基于 spec_registry.json 的规范管理与健康检查中心（3 Tab 简化版）"
+                text: root.vault.status === "ready" ? root.vault.message : ""
+                Layout.fillWidth: true
+                elide: Text.ElideMiddle
                 font.pixelSize: Theme.fontSizeSm
                 color: Theme.textSecondary
             }
@@ -347,17 +386,7 @@ Rectangle {
                             }
 
                             Text {
-                                text: "⚠错误: " + (overviewData.health_summary ? overviewData.health_summary.error_count : 0)
-                                font.pixelSize: Theme.fontSizeSm
-                                color: overviewData.health_summary && overviewData.health_summary.error_count > 0 ? Theme.error : Theme.textPrimary
-                            }
-                            Text {
-                                text: "⚠️ 警告: " + (overviewData.health_summary ? overviewData.health_summary.warning_count : 0)
-                                font.pixelSize: Theme.fontSizeSm
-                                color: overviewData.health_summary && overviewData.health_summary.warning_count > 0 ? Theme.warning : Theme.textPrimary
-                            }
-                            Text {
-                                text: "ℹ信息: " + (overviewData.health_summary ? overviewData.health_summary.info_count : 0)
+                                text: root.checkSummary || "尚未运行检查"
                                 font.pixelSize: Theme.fontSizeSm
                                 color: Theme.textPrimary
                             }
@@ -520,6 +549,16 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
                                 Text {
+                                    text: model.version || "版本未知"
+                                    font.pixelSize: Theme.fontSizeSm
+                                    color: Theme.textPrimary
+                                }
+                                Text {
+                                    text: model.file_exists ? "文件存在" : "文件缺失或不可访问"
+                                    font.pixelSize: Theme.fontSizeXs
+                                    color: model.file_exists ? Theme.textSecondary : Theme.warning
+                                }
+                                Text {
                                     text: model.domain || ""
                                     font.pixelSize: Theme.fontSizeXs
                                     color: Theme.textSecondary
@@ -571,7 +610,7 @@ Rectangle {
                     Item { Layout.fillWidth: true }
 
                     Text {
-                        text: "共 " + checkResultsModel.count + " 条结果"
+                        text: root.checkSummary || ("共 " + checkResultsModel.count + " 条结果")
                         font.pixelSize: Theme.fontSizeSm
                         color: Theme.textSecondary
                     }
@@ -666,7 +705,7 @@ Rectangle {
                 Text {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    visible: checkResultsModel.count === 0
+                    visible: checkResultsModel.count === 0 && root.checkSummary === ""
                     text: "点击 \"运行检查\" 按钮开始"
                     color: Theme.textMuted
                     font.pixelSize: Theme.fontSizeLg

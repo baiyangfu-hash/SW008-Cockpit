@@ -16,6 +16,7 @@ Item {
     property bool _isOpen: false
     property var checkResult: null
     property bool isExecuting: false
+    property bool readOnlyVault: false
 
     // 信号
     signal checked()
@@ -27,6 +28,7 @@ Item {
 
     function open() {
         root._isOpen = true
+        root.readOnlyVault = specBridge.getVaultStatus().bound
         root.checkResult = null
         root.isExecuting = false
     }
@@ -93,7 +95,7 @@ Item {
                 Layout.preferredHeight: 36
                 color: "#33F59E0B"
                 radius: 6
-                visible: true
+                visible: !root.readOnlyVault
 
                 Text {
                     anchors.centerIn: parent
@@ -124,6 +126,7 @@ Item {
 
                 PrimaryButton {
                     text: "🔧 检查并修复"
+                    visible: !root.readOnlyVault
                     type: "ghost"
                     enabled: !root.isExecuting
                     onClicked: {

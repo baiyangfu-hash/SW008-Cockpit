@@ -50,9 +50,6 @@ from auto_pm.ui.factories import (
     make_report_service,
     make_spec_center_service,
     make_spec_check_service,
-    make_spec_frontmatter_service,
-    make_spec_index_service,
-    make_spec_report_service,
     make_template_service,
 )
 from auto_pm.ui.qml.bridges.ai_context_bridge import AiContextBridge
@@ -109,7 +106,6 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     except Exception as exc:
         sys.stderr.write(f"[WARNING] 启动时自动同步数据库索引失败: {exc}\n")
 
-    spec_check_service = make_spec_check_service(workspace_root)
     # V0.8.0 Phase 1 新增 6 个 Service（CHG-090）
     report_service = make_report_service(
         project_service=project_service,
@@ -128,12 +124,11 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     doc_refresh_service = make_doc_refresh_service(workspace_root)
     # V0.8.0 Phase 2 新增 SpecCenterAdapter（CHG-091）
     spec_center_service = make_spec_center_service(workspace_root)
-    # M5 CHG-119 新增 IndexService（规范索引生成）
-    spec_index_service = make_spec_index_service(workspace_root)
-    # M5 CHG-120 新增 Spec 域 ReportService（规范报告生成）
-    spec_report_service = make_spec_report_service(workspace_root)
-    # M5 CHG-121 新增 FrontmatterService（规范 Frontmatter 检查/修复）
-    frontmatter_service = make_spec_frontmatter_service(workspace_root)
+    # The center already owns each registry reader. Reuse those same snapshots in the facade.
+    spec_check_service = spec_center_service.check_service if spec_center_service else make_spec_check_service(workspace_root)
+    spec_index_service = spec_center_service.index_service if spec_center_service else None
+    spec_report_service = spec_center_service.report_service if spec_center_service else None
+    frontmatter_service = spec_center_service.frontmatter_service if spec_center_service else None
 
     # M1 阶段：初始化 FacadeRegistry
     registry = FacadeRegistry()
@@ -173,7 +168,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # 3. 创建 QML 桥接对象
     workbench_bridge = WorkbenchBridge(facade=registry.workbench_facade)
     change_bridge = ChangeBridge(facade=registry.change_facade)
-    spec_bridge = SpecBridge(facade=registry.spec_facade)
+    spec_bridge = SpecBridge(facade=registry.spec_facade, workspace_root=workspace_root)
     delivery_bridge = DeliveryBridge(facade=registry.delivery_facade)
     system_bridge = SystemBridge(facade=registry.system_facade)
     ai_context_bridge = AiContextBridge(workspace_root=workspace_root)
@@ -184,7 +179,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     file_watcher_bridge = FileWatcherBridge(workspace_root)
 
     def bind_workspace_facades(facades: FacadeRegistry, path: str) -> None:
-        spec_bridge.set_facade(facades.spec_facade)
+        spec_bridge.set_facade(facades.spec_facade, path)
         delivery_bridge.set_facade(facades.delivery_facade)
         system_bridge.set_facade(facades.system_facade)
         ai_context_bridge.setWorkspaceRoot(path)
@@ -213,7 +208,6 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
                 if sync_result.get("status") == "failed":
                     raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
 
-            new_spec_check_service = make_spec_check_service(new_path)
             new_report_service = make_report_service(
                 project_service=new_project_service,
                 change_service=new_change_service,
@@ -230,9 +224,10 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             new_asset_summary_service = make_asset_summary_service()
             new_doc_refresh_service = make_doc_refresh_service(new_path)
             new_spec_center_service = make_spec_center_service(new_path)
-            new_spec_index_service = make_spec_index_service(new_path)
-            new_spec_report_service = make_spec_report_service(new_path)
-            new_frontmatter_service = make_spec_frontmatter_service(new_path)
+            new_spec_check_service = new_spec_center_service.check_service if new_spec_center_service else make_spec_check_service(new_path)
+            new_spec_index_service = new_spec_center_service.index_service if new_spec_center_service else None
+            new_spec_report_service = new_spec_center_service.report_service if new_spec_center_service else None
+            new_frontmatter_service = new_spec_center_service.frontmatter_service if new_spec_center_service else None
 
             new_registry = FacadeRegistry()
             new_registry.initialize({

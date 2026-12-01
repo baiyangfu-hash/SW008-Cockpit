@@ -10,7 +10,7 @@ import secrets
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from auto_pm.application.core import long_regression
 from auto_pm.application.core.acceptance_runner import (
@@ -102,6 +102,12 @@ from auto_pm.domain.change.decision_service import (
     DecisionError,
     DecisionService,
     DecisionValidationError,
+)
+from auto_pm.domain.spec.core.vault import (
+    SpecVaultError,
+    read_vault_registry,
+    resolve_spec_vault,
+    validate_vault_document,
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
@@ -364,6 +370,9 @@ class PmFacadeService:
 
         draft = self.create_planning_draft(intent)
         try:
+            existing = self._store.get_planning_draft_specs(draft.request_id, require_binding=False)
+            if existing:
+                return existing
             return self._store.bind_planning_draft_specs(
                 draft.request_id, self._effective_spec_sources(self._spec_domains(intent.subject_project_id))
             )
@@ -1531,43 +1540,32 @@ class PmFacadeService:
     def _effective_spec_sources(
         self, domains: frozenset[str] = frozenset({"python", "plc"})
     ) -> tuple[tuple[str, str, str], ...]:
-        registry_path = self._workspace_root / "00_Obsidian_Base全局规范文件仓库" / "spec_registry.json"
-        try:
-            payload = json.loads(registry_path.read_text(encoding="utf-8"))
-        except FileNotFoundError as error:
-            raise PmFacadeError(f"规范注册表不存在: {registry_path}") from error
-        except UnicodeDecodeError as error:
-            raise PmFacadeError(f"规范注册表不是合法 UTF-8，拒绝当作有效规范来源: {registry_path}") from error
-        except json.JSONDecodeError as error:
-            raise PmFacadeError(f"规范注册表 JSON 无效: {error.msg}") from error
-        specs = payload.get("specs") if isinstance(payload, dict) else None
-        if not isinstance(specs, dict):
-            raise PmFacadeError("规范注册表缺少 specs 对象")
         sources: list[tuple[str, str, str]] = []
         covered_domains: set[str] = set()
-        for spec_id, raw in specs.items():
-            if not isinstance(spec_id, str) or not isinstance(raw, dict):
-                raise PmFacadeError("规范注册表含无效条目")
-            entry = cast(dict[str, Any], raw)
-            domain = entry.get("domain")
-            lifecycle = entry.get("lifecycle")
-            if domain not in domains or lifecycle not in {"stable", "active"}:
-                continue
-            canonical_path = entry.get("canonical_path")
-            version = entry.get("version")
-            if not isinstance(canonical_path, str) or not canonical_path.strip():
-                raise PmFacadeError(f"规范 {spec_id} 缺少 canonical_path")
-            if not isinstance(version, str) or not version.strip():
-                raise PmFacadeError(f"规范 {spec_id} 缺少 version")
-            resolved = (self._workspace_root / canonical_path).resolve()
-            try:
-                resolved.relative_to(self._workspace_root.resolve())
-            except ValueError as error:
-                raise PmFacadeError(f"规范 {spec_id} 路径越出工作区: {canonical_path}") from error
-            if not resolved.is_file():
-                raise PmFacadeError(f"规范文件不存在: {spec_id} -> {canonical_path}")
-            covered_domains.add(domain)
-            sources.append((spec_id, canonical_path, version))
+        try:
+            vault = resolve_spec_vault(self._workspace_root)
+            for spec_id, entry in read_vault_registry(vault)["specs"].items():
+                domain = entry.get("domain")
+                if not isinstance(domain, str) or domain not in domains or entry.get("lifecycle") not in ("stable", "active"):
+                    continue
+                if vault.bound:
+                    path = str(validate_vault_document(vault, spec_id, entry))
+                else:
+                    # Older draft hashes include the registry's original workspace-relative spelling.
+                    path = entry.get("canonical_path")
+                    if not isinstance(path, str) or not path.strip():
+                        raise PmFacadeError(f"规范 {spec_id} 缺少 canonical_path")
+                    if not isinstance(entry.get("version"), str) or not entry["version"].strip():
+                        raise PmFacadeError(f"规范 {spec_id} 缺少 version")
+                    resolved = vault.resolve_document(path)
+                    if not resolved.is_relative_to(self._workspace_root):
+                        raise PmFacadeError(f"规范 {spec_id} 路径越出工作区: {path}")
+                    if not resolved.is_file():
+                        raise PmFacadeError(f"规范文件不存在: {spec_id} -> {path}")
+                sources.append((spec_id, path, entry["version"]))
+                covered_domains.add(domain)
+        except SpecVaultError as error:
+            raise PmFacadeError(str(error)) from error
         missing = set(domains) - covered_domains
         if missing:
             raise PmFacadeError(f"规范注册表缺少有效领域: {', '.join(sorted(missing))}")

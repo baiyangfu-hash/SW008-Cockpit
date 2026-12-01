@@ -30,7 +30,7 @@ class CheckService:
     def __init__(self, workspace: Path, config: WorkspaceConfig | None = None) -> None:
         self.workspace = workspace
         self.config = config or WorkspaceConfig(workspace=workspace)
-        self.registry = SpecRegistry(workspace, registry_path=self.config.registry_path)
+        self.registry = SpecRegistry(workspace, config=self.config)
         self.registry_loaded = self.registry.load()
         self.checker = HealthChecker()
 
@@ -43,13 +43,16 @@ class CheckService:
         scope: str = "workspace",
         project_root: Path | None = None,
     ) -> CheckOutput:
+        if auto_fix and not dry_run:
+            self.config.guard_write()
+            self.config.guard_write(self.config.full_registry_path)
         if not self.registry_loaded:
             return CheckOutput(
                 results=[
                     CheckResult(
                         check_id="SHC-000",
                         severity=Severity.ERROR,
-                        message=f"注册表文件不存在或格式错误: {self.registry.path}",
+                        message=self.registry.load_error,
                         details="",
                         fix_suggestion="确认工作空间路径正确且spec_registry.json存在",
                     )
@@ -63,6 +66,7 @@ class CheckService:
             self.workspace,
             self.config,
             project_root=project_root if scope == "project" else None,
+            registry=self.registry,
         )
         effective_check_ids = check_ids
         if scope == "project" and not effective_check_ids:
