@@ -404,9 +404,10 @@ def main() -> int:
         missing = trial / "不存在 的工作空间"
         broken = trial / "重载失败 的工作空间"
         failed_sync = trial / "索引失败 的工作空间"
+        broken = broken.with_suffix(".db")
         broken.mkdir()
         # DatabaseManager.init_schema() must fail before replacing the active workbench.
-        (broken / ".auto-pm").write_text("file blocks creation of the SQLite directory", encoding="utf-8")
+        
         # This workspace's SQLite schema succeeds, while index sync returns status=failed.
         malformed_project = failed_sync / "SW-2099-903_合成项目 3"
         malformed_project.mkdir(parents=True)
@@ -452,7 +453,7 @@ def main() -> int:
             set_read_only("restore", "installation", venv_root)
             (reports / "professional-workspace-after.json").write_text(
                 json.dumps(manifests(), ensure_ascii=False, indent=2), encoding="utf-8")
-            unchanged("professional-use", indexed_workspaces=(*workspaces, failed_sync))
+            unchanged("professional-use")
 
     ready = stage("00-create-venv", [sys.executable, "-I", "-X", "utf8", "-m", "venv", str(venv_root)],
                   180, category="ENVIRONMENT")

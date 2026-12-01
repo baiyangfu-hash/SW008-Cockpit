@@ -18,6 +18,7 @@ import os
 import sqlite3
 from pathlib import Path
 
+from auto_pm.infrastructure.workspace_data import workspace_data_root
 from auto_pm.infrastructure.db.schema import INDEX_DDL, TABLE_DDL, migrate_schema
 
 log = logging.getLogger(__name__)
@@ -38,7 +39,7 @@ class DatabaseManager:
     def __init__(self, workspace_root: str) -> None:
         self.workspace_root = os.path.abspath(workspace_root)
         self._reject_db_path_as_root(self.workspace_root)
-        self.db_dir = os.path.join(self.workspace_root, self.DB_DIR)
+        self.db_dir = str(workspace_data_root(Path(self.workspace_root)) / "cache")
         self.db_path = os.path.join(self.db_dir, self.DB_FILE)
         self._conn: sqlite3.Connection | None = None
 

@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
+from auto_pm.infrastructure.workspace_data import workspace_data_root
 from auto_pm.contracts.continuity import (
     EXECUTION_ACTIVE_WORK_STATES,
     CheckpointItem,
@@ -631,14 +632,25 @@ class ContinuityStore:
         root = Path(workspace_root).resolve()
         self.workspace_root = root
         self._binding = self._current_binding()
+        self._user_database = False
         if self._binding is not None:
             if db_path is not None:
                 raise ContinuityStoreBindingError("工作空间已有显式账本绑定，不能另选数据库文件")
             self._storage_root = self._binding.state_root
             selected = self._binding.database
-        else:
+        elif db_path is not None:
             self._storage_root = root
-            selected = Path(db_path) if db_path is not None else root / ".auto-pm" / "continuity.db"
+            selected = Path(db_path)
+        else:
+            legacy = root / _CANONICAL_RUNTIME_DB
+            external = workspace_data_root(root) / "continuity.db"
+            if any(os.path.lexists(f"{legacy}{suffix}") for suffix in ("", *_SIDECAR_SUFFIXES)):
+                if os.path.lexists(external):
+                    raise ContinuityStoreBindingError("工程和用户数据目录均有账本，请先确认账本归属")
+                self._storage_root, selected = root, legacy
+            else:
+                self._storage_root, selected = Path(external.anchor), external
+                self._user_database = True
         self._clock = _clock or (lambda: datetime.now(UTC))
         try:
             self.db_path = require_safe_workspace_path(
@@ -823,6 +835,8 @@ class ContinuityStore:
         """Return the only workspace-relative database target eligible for settlement."""
 
         db_path = self._validated_db_path()
+        if self._user_database and db_path == workspace_data_root(self.workspace_root) / "continuity.db":
+            return _CANONICAL_RUNTIME_DB
         try:
             relative = db_path.relative_to(self.workspace_root).as_posix()
         except ValueError as error:  # pragma: no cover - constructor already guards this
