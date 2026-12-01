@@ -119,3 +119,44 @@ def test_legacy_report_requires_output_outside_library(locations):
     result = invoke(workspace, "report", "--format", "json", "--output", str(output))
     assert result.exit_code == 0, result.output
     assert json.loads(output.read_text(encoding="utf-8"))["specs"]["LEGACY"]["version"] == "1.2"
+
+
+def test_orphan_lint_only_reports_shared_spec_candidates(locations):
+    workspace, _, vault = locations
+    assert invoke(workspace, "vault", "set", str(vault)).exit_code == 0
+    (vault / "用户笔记.md").write_text("# 我的笔记\nspec_id: EXAMPLE", encoding="utf-8")
+    hidden = vault / ".obsidian"
+    hidden.mkdir()
+    (hidden / "LSP-783.md").write_text("# 配置笔记", encoding="utf-8")
+    domain = vault / "03_PLC自动化域"
+    domain.mkdir()
+    candidates = [domain / "旧规范.md", vault / "LSP-712.md", vault / "新规范.md"]
+    for path in candidates[:2]:
+        path.write_text("# 规范草稿", encoding="utf-8")
+    candidates[2].write_text("---\nspec_id: CUSTOM\n---\n正文", encoding="utf-8")
+    result = invoke(workspace, "lint", "--rule", "orphan_file", "--format", "json")
+    rows = json.loads(result.output)["lint_results"]
+    assert {Path(row["detail"]) for row in rows} == {p.relative_to(vault) for p in candidates}
+
+
+def test_orphan_lint_skips_outside_link(locations, monkeypatch):
+    workspace, _, vault = locations
+    assert invoke(workspace, "vault", "set", str(vault)).exit_code == 0
+    external = workspace / "outside.md"
+    external.write_text("---\nspec_id: OUTSIDE\n---\n# 合成", encoding="utf-8")
+    try:
+        (vault / "LSP-887.md").symlink_to(external)
+    except OSError as exc:
+        pytest.skip(f"此环境未允许创建符号链接：{exc}")
+    from auto_pm.domain.spec.core.scanner import SpecScanner
+
+    read = SpecScanner.extract_frontmatter
+
+    def read_inside(scanner, path):
+        assert path.resolve().is_relative_to(vault)
+        return read(scanner, path)
+
+    monkeypatch.setattr(SpecScanner, "extract_frontmatter", read_inside)
+    result = invoke(workspace, "lint", "--rule", "orphan_file", "--format", "json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["lint_results"] == []

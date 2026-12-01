@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -270,9 +271,131 @@ def post_uninstall(root: Path, evidence: Path, retained: Path) -> None:
         assert git(repo, "show", "HEAD:notes.txt").strip() == "edited after removal"
 
 
+TASK_NAMESPACE = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+# These RegistrationInfo fields describe a definition. All other fields affect the gate.
+TASK_DESCRIPTION_FIELDS = {"Date", "Author", "Description", "Documentation", "Source", "Version"}
+
+
+def digest(value: object) -> str:
+    serialized = json.dumps(value, sort_keys=True, default=lambda data: data.hex())
+    return hashlib.sha256(serialized.encode()).hexdigest()
+
+
+def text_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def task_record(row: dict) -> dict:
+    """Fingerprint task definition fields in memory. Preserve action text, argument order and XML attributes."""
+    from xml.etree import ElementTree as ET
+
+    root = ET.fromstring(row["xml"])
+    if root.tag != TASK_NAMESPACE + "Task":
+        raise ValueError("Unexpected task definition namespace or root")
+
+    def value(node: ET.Element) -> list:
+        # Discard indentation between elements. Whitespace inside leaf values can affect execution.
+        node_text = node.text or ""
+        if len(node) and not node_text.strip():
+            node_text = ""
+        tail = node.tail or ""
+        return [
+            node.tag,
+            node.attrib,
+            node_text,
+            tail if tail.strip() else "",
+            [value(c) for c in node],
+        ]
+
+    behaviors = {}
+    section_order = []
+    metadata = {}
+    for group in root:
+        if group.tag == TASK_NAMESPACE + "RegistrationInfo":
+            for field in list(group):
+                name = field.tag.removeprefix(TASK_NAMESPACE)
+                if (
+                    name in TASK_DESCRIPTION_FIELDS
+                    and field.tag == TASK_NAMESPACE + name
+                    and not field.attrib
+                    and not len(field)
+                    and not (field.tail or "").strip()
+                ):
+                    metadata.setdefault(name, []).append(value(field))
+                    group.remove(field)
+            # Retain other registration data, notably SecurityDescriptor, URI, and extensions.
+            if not len(group) and not group.attrib and not (group.text or "").strip():
+                continue
+        name = group.tag.removeprefix(TASK_NAMESPACE)
+        section_order.append(name)
+        behaviors.setdefault(name, []).append(value(group))
+    behavior_hashes = {name: digest(values) for name, values in behaviors.items()}
+    behavior_hashes["effective_enabled"] = digest(row["enabled"])
+    behavior_hashes["root_attributes"] = digest(root.attrib)
+    if (root.text or "").strip():
+        behavior_hashes["root_text"] = text_digest(root.text)
+    # Unknown elements retain their position relative to the other execution groups.
+    behavior_hashes["section_order"] = digest(section_order)
+    result = {
+        "execution": behavior_hashes,
+        "registration_metadata": {name: digest(values) for name, values in metadata.items()},
+        "xml_sha256": text_digest(row["xml"]),
+    }
+    if "dacl" in row:  # Only read the live DACL of this trial's sentinel.
+        result["dacl_sha256"] = text_digest(row["dacl"])
+        result["execution"]["dacl"] = result["dacl_sha256"]
+    return result
+
+
+def scheduled_tasks_snapshot(rows: list[dict]) -> dict:
+    tasks = {}
+    raw_definitions = []
+    for row in rows:
+        key = text_digest(row["path"])
+        if key in tasks:
+            raise ValueError(f"Duplicate scheduled task identifier: {key}")
+        task = task_record(row)
+        tasks[key] = task
+        encoded = base64.b64encode(bytes.fromhex(task["xml_sha256"])).decode("ascii")
+        raw_definitions.append(row["path"] + "|" + encoded)
+    # Preserve the original full-XML aggregate alongside the individually comparable definitions.
+    return {"count": len(tasks), "sha256": digest(sorted(raw_definitions)), "tasks": tasks}
+
+
+def changed_fields(before: dict, after: dict) -> list[str]:
+    return sorted(key for key in before.keys() | after.keys() if before.get(key) != after.get(key))
+
+
+def scheduled_task_differences(before: dict, after: dict) -> dict:
+    execution, metadata, formatting = {}, {}, []
+    for key in sorted(before.keys() | after.keys()):
+        if key not in before:
+            execution[key] = ["added"]
+            continue
+        if key not in after:
+            execution[key] = ["removed"]
+            continue
+        old, new = before[key], after[key]
+        changed = changed_fields(old["execution"], new["execution"])
+        descriptions = changed_fields(old["registration_metadata"], new["registration_metadata"])
+        if changed:
+            execution[key] = changed
+        if descriptions:
+            metadata[key] = descriptions
+        if not changed and not descriptions and old["xml_sha256"] != new["xml_sha256"]:
+            formatting.append(key)
+    return {
+        "execution": execution,
+        "registration_metadata": metadata,
+        "xml_representation": formatting,
+    }
+
+
 def changed_windows_registrations(before: dict, after: dict) -> list[str]:
     def comparable(section: str, snapshot: dict) -> dict | None:
         record = snapshot.get(section)
+        if section == "TaskScheduler" and record and "tasks" in record:
+            return {key: task["execution"] for key, task in record["tasks"].items()}
         if record and section.startswith(("HKCU-", "HKLM-")) and record.get("count") == 0:
             # An empty Run/RunOnce key cannot launch a program. Preserve its raw presence in evidence.
             return {field: value for field, value in record.items() if field != "present"}
@@ -285,14 +408,10 @@ def changed_windows_registrations(before: dict, after: dict) -> list[str]:
     )
 
 
-def windows_state(report: Path, baseline: Path | None) -> None:
+def windows_state(report: Path, baseline: Path | None, sentinel_file: Path | None) -> None:
     """Compare registration definitions only. Never persist task actions or registry contents."""
     import ctypes
     import winreg
-
-    def digest(value: object) -> str:
-        serialized = json.dumps(value, sort_keys=True, default=lambda data: data.hex())
-        return hashlib.sha256(serialized.encode()).hexdigest()
 
     result = {}
     for folder_id, label in ((7, "Startup-user"), (24, "Startup-common")):
@@ -335,34 +454,56 @@ $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $folders = [Collections.Generic.Stack[object]]::new()
 $folders.Push($scheduler.GetFolder('\'))
-$rows = [Collections.Generic.List[string]]::new()
-$hash = [Security.Cryptography.SHA256]::Create()
+$rows = [Collections.Generic.List[object]]::new()
 while ($folders.Count) {
     $folder = $folders.Pop()
     foreach ($task in $folder.GetTasks(1)) {
-        $bytes = [Text.Encoding]::UTF8.GetBytes($task.Xml)
-        $rows.Add($task.Path + '|' + [Convert]::ToBase64String($hash.ComputeHash($bytes)))
+        $row = @{path = [string]$task.Path; xml = [string]$task.Xml; enabled = [bool]$task.Enabled}
+        if ($task.Path -ceq $env:SW008_SYNTHETIC_TASK_PATH) {
+            $row.dacl = [string]$task.GetSecurityDescriptor(4)
+        }
+        $rows.Add($row)
     }
     foreach ($child in $folder.GetFolders(0)) { $folders.Push($child) }
 }
-ConvertTo-Json -InputObject $rows.ToArray() -Compress
+ConvertTo-Json -InputObject $rows.ToArray() -Depth 3 -Compress
 """
+    sentinel = json.loads(sentinel_file.read_text(encoding="utf-8")) if sentinel_file else None
+    env = {**os.environ, "SW008_SYNTHETIC_TASK_PATH": sentinel["path"] if sentinel else ""}
     proc = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
         capture_output=True,
         encoding="utf-8",
-        errors="replace",
+        errors="strict",
+        env=env,
         timeout=90,
     )
     if proc.returncode:
         raise RuntimeError(f"Cannot enumerate scheduled task registrations: {proc.stderr}")
-    tasks = sorted(json.loads(proc.stdout))
-    result["TaskScheduler"] = {"count": len(tasks), "sha256": digest(tasks)}
-    report.write_text(json.dumps(result, indent=2), encoding="utf-8")
+    result["TaskScheduler"] = scheduled_tasks_snapshot(json.loads(proc.stdout))
+    report.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     if baseline is not None:
         before = json.loads(baseline.read_text(encoding="utf-8"))
+        differences = scheduled_task_differences(
+            before["TaskScheduler"]["tasks"], result["TaskScheduler"]["tasks"]
+        )
+        report.with_name(report.stem + "-task-changes.json").write_text(
+            json.dumps(differences, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        print(json.dumps(differences, sort_keys=True))
         changed = changed_windows_registrations(before, result)
         assert not changed, f"Windows registrations changed: {changed}"
+    if sentinel:
+        verify_task_sentinel(result["TaskScheduler"]["tasks"], sentinel)
+
+
+def verify_task_sentinel(tasks: dict, sentinel: dict) -> None:
+    key = text_digest(sentinel["path"])
+    actual = tasks.get(key, {})
+    for field in ("xml_sha256", "dacl_sha256"):
+        assert actual.get(field) == sentinel[field], (
+            f"Synthetic task {key}: {field} changed or missing"
+        )
 
 
 if __name__ == "__main__":
@@ -376,7 +517,13 @@ if __name__ == "__main__":
         os.environ["GIT_CONFIG_GLOBAL"] = str(config)
         os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
     if mode == "windows-state":
-        windows_state(root, Path(extra[0]) if extra else None)
+        import argparse
+
+        arguments = argparse.ArgumentParser()
+        arguments.add_argument("--baseline", type=Path)
+        arguments.add_argument("--sentinel", type=Path)
+        options = arguments.parse_args(extra)
+        windows_state(root, options.baseline, options.sentinel)
     elif mode == "prepare":
         prepare(root, Path(extra[0]))
     elif mode == "gui":
