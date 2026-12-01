@@ -675,7 +675,9 @@ function Get-NativeTaskProof($Task, [xml]$Definition) {
     try {
         $system = [Environment]::SystemDirectory
         $file = Join-Path (Join-Path $system 'Tasks') $Task.Path.TrimStart('\')
+        $stage = 'probe task filesystem'
         $proof.taskFileSecurity = Read-ProtectedFile $file $system $Task.Path
+        $stage = 'scheduler descriptor'
         $proof.schedulerSecurity = [string]$Task.GetSecurityDescriptor(7)
         if (-not $proof.schedulerSecurity) { throw 'scheduler security' }
         $stage = 'action-mapping'
@@ -713,7 +715,7 @@ function Get-NativeTaskProof($Task, [xml]$Definition) {
         $proof.imageHash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
         $proof.verified = $true
     } catch {
-        $proof.failureStage = $stage
+        $proof.failureStage = $stage + ": " + $_.Exception.Message + " line: " + $_.InvocationInfo.ScriptLineNumber + "; stack: " + $_.ScriptStackTrace
     }
     return $proof
 }
