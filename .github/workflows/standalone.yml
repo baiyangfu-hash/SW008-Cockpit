@@ -23,6 +23,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements/windows-py312.txt
+            pyproject.toml
       - name: Build only this repository's wheel
         shell: pwsh
         run: |
