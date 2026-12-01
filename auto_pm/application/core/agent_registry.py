@@ -32,7 +32,6 @@ from auto_pm.infrastructure.continuity_store import (
     ContinuityStore,
     ContinuityStoreError,
 )
-from auto_pm.infrastructure.ledger_binding import BINDING_FILE
 
 # 小写字母开头，2～20 位小写字母和数字（不带横线：别名 ``<名字>-<6位十六进制>`` 才分得清基名）。
 NAME = re.compile(r"[a-z][a-z0-9]{1,19}")
@@ -119,7 +118,7 @@ class AgentRegistryStore(ContinuityStore):
     @contextmanager
     def _registry_transaction(self) -> Iterator[sqlite3.Connection]:
         if not self.db_path.is_file():
-            raise AgentRegistryError("本机账本还没有初始化（.auto-pm/continuity.db 不存在），没法登记；先在控制根初始化账本")
+            raise AgentRegistryError("本机账本还没有初始化，没法登记；先在控制根初始化账本")
         with self._transaction() as conn:
             if not self._schema_versions(conn):
                 raise AgentRegistryError("本机账本还没有初始化，拒绝建登记表")
@@ -211,15 +210,7 @@ def registered_roster(control_root: str | Path) -> dict[str, str]:
     """
 
     root = Path(control_root)
-    # A workspace with no ledger needs no path validation or SQLite access.
-    # A declared binding still goes through the resolver, including broken links.
-    for marker in (BINDING_FILE, Path(".auto-pm/continuity.db")):
-        try:
-            (root / marker).lstat()
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        break
-    else:
+    if not root.is_dir():
         return {}
     store = AgentRegistryStore(root)
     try:

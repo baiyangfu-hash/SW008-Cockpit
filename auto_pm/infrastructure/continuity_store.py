@@ -23,7 +23,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
-from auto_pm.infrastructure.workspace_data import workspace_data_root
 from auto_pm.contracts.continuity import (
     EXECUTION_ACTIVE_WORK_STATES,
     CheckpointItem,
@@ -98,6 +97,7 @@ from auto_pm.infrastructure.ledger_binding import (
     LedgerBindingError,
     read_ledger_binding,
 )
+from auto_pm.infrastructure.workspace_data import workspace_data_root
 
 
 class ContinuityStoreError(RuntimeError):
@@ -619,6 +619,28 @@ _STORE_RUN_TRANSITIONS = {
 }
 
 
+@dataclass(frozen=True)
+class _LedgerLocation:
+    guard_root: Path
+    database: Path
+    binding: LedgerBinding | None = None
+    legacy: bool = False
+
+
+def _entry_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise ContinuityStoreBindingError(f"无法核对账本位置：{path}。{error}") from error
+    return True
+
+
+def _has_database_files(database: Path) -> bool:
+    return any(_entry_exists(Path(f"{database}{suffix}")) for suffix in ("", *_SIDECAR_SUFFIXES))
+
+
 class ContinuityStore:
     """Transactional persistence for Work state and its append-only events."""
 
@@ -629,34 +651,13 @@ class ContinuityStore:
         *,
         _clock: Callable[[], datetime] | None = None,
     ) -> None:
-        root = Path(workspace_root).resolve()
-        self.workspace_root = root
-        self._binding = self._current_binding()
-        self._user_database = False
-        if self._binding is not None:
-            if db_path is not None:
-                raise ContinuityStoreBindingError("工作空间已有显式账本绑定，不能另选数据库文件")
-            self._storage_root = self._binding.state_root
-            selected = self._binding.database
-        elif db_path is not None:
-            self._storage_root = root
-            selected = Path(db_path)
-        else:
-            legacy = root / _CANONICAL_RUNTIME_DB
-            external = workspace_data_root(root) / "continuity.db"
-            if any(os.path.lexists(f"{legacy}{suffix}") for suffix in ("", *_SIDECAR_SUFFIXES)):
-                if os.path.lexists(external):
-                    raise ContinuityStoreBindingError("工程和用户数据目录均有账本，请先确认账本归属")
-                self._storage_root, selected = root, legacy
-            else:
-                self._storage_root, selected = Path(external.anchor), external
-                self._user_database = True
+        self.workspace_root = Path(workspace_root).resolve()
+        self.requested_db_path = db_path
+        self._location = self._select_location()
         self._clock = _clock or (lambda: datetime.now(UTC))
         try:
             self.db_path = require_safe_workspace_path(
-                self._storage_root,
-                selected,
-                label="Continuity Store path",
+                self._location.guard_root, self._location.database, label="Continuity Store path"
             )
         except ControlRootGuardError as error:
             raise ContinuityStoreError(str(error)) from error
@@ -665,15 +666,40 @@ class ContinuityStore:
         self._write_integrity_checked = False
         self.last_write_timing: dict[str, Any] = {}
 
-    def _current_binding(self) -> LedgerBinding | None:
+    def _select_location(self) -> _LedgerLocation:
+        root = self.workspace_root
+        legacy = root / _CANONICAL_RUNTIME_DB
+        if not root.is_dir():
+            raise ContinuityStoreBindingError(f"工作空间目录不存在：{root}")
+        # A Git control root must resolve to the same authority for hooks and
+        # work commands regardless of account, environment, or current worktree.
+        governed = _entry_exists(root / ".git")
         try:
-            return read_ledger_binding(self.workspace_root)
-        except LedgerBindingError as error:
+            binding = read_ledger_binding(root)
+            external = None if governed else workspace_data_root(root) / "continuity.db"
+        except (LedgerBindingError, ValueError) as error:
             raise ContinuityStoreBindingError(str(error)) from error
+        if binding is not None:
+            if self.requested_db_path is not None:
+                raise ContinuityStoreBindingError("工作空间已有显式账本绑定，不能另选数据库文件")
+            if external is not None and external != binding.database and _has_database_files(external):
+                raise ContinuityStoreBindingError("用户数据目录已有账本，不能再绑定第二个账本")
+            return _LedgerLocation(binding.state_root, binding.database, binding=binding)
+        if self.requested_db_path is not None:
+            selected = root / self.requested_db_path
+            if selected != legacy or governed:
+                return _LedgerLocation(root, selected)
+        if external is None:
+            return _LedgerLocation(root, legacy)
+        if self.requested_db_path is not None or _has_database_files(legacy):
+            if _has_database_files(external):
+                raise ContinuityStoreBindingError("工程和用户数据目录均有账本，请先确认账本归属")
+            return _LedgerLocation(root, legacy, legacy=True)
+        return _LedgerLocation(Path(external.anchor), external)
 
     def _check_binding_unchanged(self) -> None:
-        if self._current_binding() != self._binding:
-            raise ContinuityStoreBindingError("账本绑定已变更，请重新打开驾驶舱或重新运行命令")
+        if self._select_location() != self._location:
+            raise ContinuityStoreBindingError("账本位置或绑定已变更，请重新打开驾驶舱或重新运行命令")
 
     def _utc_now(self) -> datetime:
         current = self._clock()
@@ -683,8 +709,8 @@ class ContinuityStore:
 
     def _require_control_root(self) -> None:
         self._check_binding_unchanged()
-        if self._binding is not None:
-            raise ContinuityStoreBindingError("外置账本在兼容阶段仅可读取，写入尚未启用")
+        if self._location.binding is not None or self._location.legacy:
+            raise ContinuityStoreBindingError("当前使用旧账本，只读兼容模式不允许写入")
         try:
             require_control_root(self.workspace_root)
         except ControlRootGuardError as error:
@@ -706,8 +732,8 @@ class ContinuityStore:
         self._check_binding_unchanged()
         try:
             db_path = require_safe_workspace_path(
-                self._storage_root,
-                self.db_path,
+                self._location.guard_root,
+                self._location.database,
                 label="Continuity Store path",
             )
             sidecars: list[Path] = []
@@ -715,7 +741,7 @@ class ContinuityStore:
                 try:
                     sidecars.append(
                         require_safe_workspace_path(
-                            self._storage_root,
+                            self._location.guard_root,
                             Path(f"{db_path}{suffix}"),
                             label=f"Continuity Store sidecar {suffix}",
                         )
@@ -835,12 +861,10 @@ class ContinuityStore:
         """Return the only workspace-relative database target eligible for settlement."""
 
         db_path = self._validated_db_path()
-        if self._user_database and db_path == workspace_data_root(self.workspace_root) / "continuity.db":
-            return _CANONICAL_RUNTIME_DB
         try:
             relative = db_path.relative_to(self.workspace_root).as_posix()
-        except ValueError as error:  # pragma: no cover - constructor already guards this
-            raise ContinuityStoreError("continuity.db 必须位于工作空间内") from error
+        except ValueError as error:
+            raise ContinuityStoreError("当前账本位于工程外，既有工程相对路径授权不覆盖该账本") from error
         if self._authority_path_key(relative) != self._authority_path_key(_CANONICAL_RUNTIME_DB):
             raise ContinuityStoreError("过期 Run 结算只能作用于 canonical .auto-pm/continuity.db")
         return _CANONICAL_RUNTIME_DB

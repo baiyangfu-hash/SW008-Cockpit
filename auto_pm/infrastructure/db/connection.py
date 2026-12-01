@@ -7,7 +7,7 @@
 
 SQLite 连接管理
 
-DB 路径: <workspace_root>/.auto-pm/index.db
+DB 路径: 当前用户数据目录下此工作空间的 cache/index.db
 使用 WAL 模式提升并发读性能。
 """
 
@@ -18,8 +18,12 @@ import os
 import sqlite3
 from pathlib import Path
 
-from auto_pm.infrastructure.workspace_data import workspace_data_root
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    require_safe_workspace_path,
+)
 from auto_pm.infrastructure.db.schema import INDEX_DDL, TABLE_DDL, migrate_schema
+from auto_pm.infrastructure.workspace_data import workspace_data_root
 
 log = logging.getLogger(__name__)
 
@@ -59,7 +63,21 @@ class DatabaseManager:
 
     def _ensure_dir(self) -> None:
         """确保 DB 目录存在"""
-        Path(self.db_dir).mkdir(parents=True, exist_ok=True)
+        db = Path(self.db_path)
+        try:
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                file = require_safe_workspace_path(
+                    Path(db.anchor), Path(f"{db}{suffix}"), label="工作空间索引"
+                )
+                try:
+                    metadata = file.stat()
+                except FileNotFoundError:
+                    continue
+                if not file.is_file() or metadata.st_nlink != 1:
+                    raise ValueError(f"工作空间索引必须是独立的普通文件：{file}")
+        except ControlRootGuardError as error:
+            raise ValueError(str(error)) from error
+        db.parent.mkdir(parents=True, exist_ok=True)
 
     def get_connection(self) -> sqlite3.Connection:
         """获取 SQLite 连接（WAL 模式，外键开启，单例复用）

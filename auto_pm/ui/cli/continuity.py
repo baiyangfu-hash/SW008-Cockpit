@@ -56,13 +56,14 @@ from auto_pm.contracts.execution_adapter import ExecutionAdapterKind
 from auto_pm.contracts.mission import AuthorityEnvelope, MissionState
 from auto_pm.contracts.orchestration import OrchestrationFinding, RepairAttempt
 from auto_pm.infrastructure import lease_wallet, process_probe
-from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     authority_path_covered,
     clean_git_environment,
     require_governed_worktree,
 )
+from auto_pm.infrastructure.db.connection import DatabaseManager
 from auto_pm.infrastructure.git_timeout import run_git_bounded
 from auto_pm.ui.cli.approval_pin import approval_pin_enforced
 from auto_pm.ui.cli.caller_path import CallerPath
@@ -308,6 +309,23 @@ def _within(paths: tuple[str, ...], roots: tuple[str, ...]) -> list[str]:
 @click.group(name="continuity")
 def continuity_group() -> None:
     """Transactional continuity v2; legacy handoff remains read-only."""
+
+
+@continuity_group.command(name="location")
+@click.pass_obj
+def continuity_location(app_ctx: AppContext) -> None:
+    """显示当前工程、管理账本和专业工作台索引的位置。"""
+    try:
+        ledger = ContinuityStore(app_ctx.control_root).db_path
+        index = DatabaseManager(app_ctx.workspace_root).db_path
+    except (ContinuityStoreError, OSError, ValueError) as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(json.dumps({
+        "workspace": app_ctx.workspace_root,
+        "control_root": app_ctx.control_root,
+        "ledger": str(ledger),
+        "index": str(index),
+    }, ensure_ascii=False, indent=2))
 
 
 @continuity_group.group(name="mission")

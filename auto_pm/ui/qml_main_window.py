@@ -105,14 +105,6 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     except Exception as exc:
         sys.stderr.write(f"[WARNING] 启动时自动同步数据库索引失败: {exc}\n")
 
-    # 2.2 启动时自动执行项目台账对账自愈（自愈机制）
-    try:
-        from auto_pm.change.ledger_reconciler import LedgerReconciler
-        from auto_pm.ui.ledger_self_heal import heal_project_ledgers
-        heal_project_ledgers(workspace_root, project_service.list_projects(), LedgerReconciler(), "启动")
-    except Exception as exc:
-        sys.stderr.write(f"[WARNING] 启动时自动对账失败: {exc}\n")
-
     spec_check_service = make_spec_check_service(workspace_root)
     # V0.8.0 Phase 1 新增 6 个 Service（CHG-090）
     report_service = make_report_service(
@@ -212,14 +204,6 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             sync_result = new_project_service.sync_to_cache()
             if sync_result.get("status") == "failed":
                 raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
-
-            # 自动对账自愈
-            try:
-                from auto_pm.change.ledger_reconciler import LedgerReconciler
-                from auto_pm.ui.ledger_self_heal import heal_project_ledgers
-                heal_project_ledgers(new_path, new_project_service.list_projects(), LedgerReconciler(), "切换")
-            except Exception as exc:
-                sys.stderr.write(f"[WARNING] 切换时自动对账失败: {exc}\n")
 
             new_spec_check_service = make_spec_check_service(new_path)
             new_report_service = make_report_service(

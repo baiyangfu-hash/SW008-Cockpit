@@ -188,7 +188,7 @@ class PmFacadeService:
     ) -> tuple[IntakeClassification | None, str]:
         """Resolve a filing without consuming anything; unclassified legacy requests stay legal."""
 
-        intake = IntakeStore(self._store.workspace_root, self._store.db_path)
+        intake = IntakeStore(self._store.workspace_root, self._store.requested_db_path)
         try:
             filing, item_id = intake.resolve_planning_classification(
                 request_id, project_id, classification, intake_item_id
@@ -221,7 +221,7 @@ class PmFacadeService:
             raise PmFacadeError(str(error)) from error
         draft = self.create_planning_draft(intent)
         try:
-            IntakeStore(self._store.workspace_root, self._store.db_path).bind_planning_classification(
+            IntakeStore(self._store.workspace_root, self._store.requested_db_path).bind_planning_classification(
                 draft.request_id, filing
             )
         except (ContinuityStoreError, ValueError) as error:
@@ -460,7 +460,7 @@ class PmFacadeService:
     ) -> None:
         try:
             IntakeStore(
-                self._store.workspace_root, self._store.db_path
+                self._store.workspace_root, self._store.requested_db_path
             ).submit_classified_planning_scope_card(
                 card, filing, item_id, submitted_by,
                 allow_approved_replay=allow_approved_replay,
@@ -617,7 +617,7 @@ class PmFacadeService:
         if intake_item_id:
             try:
                 original_words = IntakeStore(
-                    self._store.workspace_root, self._store.db_path
+                    self._store.workspace_root, self._store.requested_db_path
                 ).get_item(intake_item_id).ticket.original_words
             except (ContinuityStoreError, ValueError) as error:
                 raise PmFacadeError(str(error)) from error

@@ -1,7 +1,8 @@
-"""Per-user data location for a particular project directory."""
+"""Per-user data location for a particular workspace. Resolution creates no files."""
 
 import os
 import sys
+import sysconfig
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -9,15 +10,22 @@ from uuid import NAMESPACE_URL, uuid5
 def workspace_data_root(workspace: Path) -> Path:
     root = workspace.resolve()
     if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA", ""))
-        fallback = Path.home() / "AppData" / "Local"
+        data_home = Path(os.environ.get("LOCALAPPDATA", ""))
+        if not data_home.is_absolute():
+            data_home = Path.home() / "AppData" / "Local"
     elif sys.platform == "darwin":
-        base = fallback = Path.home() / "Library" / "Application Support"
+        data_home = Path.home() / "Library" / "Application Support"
     else:
-        base = Path(os.environ.get("XDG_DATA_HOME", ""))
-        fallback = Path.home() / ".local" / "share"
+        data_home = Path(os.environ.get("XDG_DATA_HOME", ""))
+        if not data_home.is_absolute():
+            data_home = Path.home() / ".local" / "share"
+
     key = uuid5(NAMESPACE_URL, os.path.normcase(str(root)))
-    target = (base if base.is_absolute() else fallback) / "auto-pm" / "workspaces" / str(key)
-    if target.resolve().is_relative_to(root):
-        raise ValueError("用户数据目录位于工程内，请选择独立的数据目录")
+    target = data_home / "auto-pm" / "workspaces" / str(key)
+    actual = target.resolve()
+    installation = Path(sys.prefix if sys.prefix != sys.base_prefix else sysconfig.get_path("purelib"))
+    if actual.is_relative_to(root) or root.is_relative_to(actual):
+        raise ValueError("用户数据目录与工程目录重叠，请选择独立的数据目录")
+    if actual.is_relative_to(installation.resolve()):
+        raise ValueError("用户数据目录位于安装目录内，请选择独立的数据目录")
     return target

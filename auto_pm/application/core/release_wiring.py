@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,6 +42,7 @@ from auto_pm.application.core.release_deploy_check import (
     exact_tree_ok,
 )
 from auto_pm.application.core.release_ledger import PROJECT_ID, DeployPlan, LedgerError, pick_change
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 
 COMMAND_TIMEOUT_SECONDS = 300
 HELP_COMMANDS = (
@@ -366,21 +367,19 @@ def build_self_checks(
         return code == 0, f"exit={code}" if code == 0 else f"exit={code} {output.strip()[-120:]}"
 
     def event_chain_drill() -> tuple[bool, str]:
-        db = Path(root) / ".auto-pm" / "continuity.db"
-        if not db.is_file():
+        try:
+            store = ContinuityStore(root)
+        except (ContinuityStoreError, OSError, ValueError) as error:
+            return False, str(error)
+        if not store.db_path.is_file():
             return False, "没有 continuity.db"
         scratch = Path(tempfile.mkdtemp(prefix="pmf-drill-"))
         try:
             (scratch / ".auto-pm").mkdir()
             if (Path(root) / ".auto-pm" / "decisions").is_dir():
                 shutil.copytree(Path(root) / ".auto-pm" / "decisions", scratch / ".auto-pm" / "decisions")
-            source = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-            target = sqlite3.connect(scratch / ".auto-pm" / "continuity.db")
-            try:
-                source.backup(target)  # online copy; the live database is only read
-            finally:
-                target.close()
-                source.close()
+            with store._read_connection() as source, closing(sqlite3.connect(scratch / ".auto-pm" / "continuity.db")) as target:
+                source.backup(target)
             code, output = execute([sys.executable, "-B", "-I", str(drill_script), str(container / "releases" / release_id), str(scratch)], Path(root))
             try:
                 result = json.loads(output[output.index("{"):output.rindex("}") + 1])
@@ -388,7 +387,10 @@ def build_self_checks(
                 return False, f"演练输出读不成 JSON（exit={code}）"
             good = code == 0 and result.get("chain_breaks") == 0 and not result.get("run_activity_fail") and "work_run_read_error" not in result
             return good, f"events={result.get('events_total')} breaks={result.get('chain_breaks')} run_activity_fail={len(result.get('run_activity_fail') or [])}"
+        except (ContinuityStoreError, OSError, sqlite3.Error) as error:
+            return False, str(error)
         finally:
+            store.close_read_snapshot()
             shutil.rmtree(scratch, ignore_errors=True)
 
     def tree_check(target: str) -> SelfCheck:
@@ -520,7 +522,6 @@ def _deploy_locked(
 ) -> rd.DeployResult:
     from auto_pm.application.core import release_card
     from auto_pm.domain.change.change_service import ChangeService
-    from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 
     hook_ok, hook_detail = hook_dry_run(base)
     if not hook_ok:

@@ -1104,13 +1104,17 @@ def _enforce_no_open_run(workspace_root: Path, control_root: Path | None) -> int
     except OSError as exc:
         print(f"❌ [auto-pm pre-commit] 物理拦截：解析不出工位或控制根的真实路径，分不清这是不是控制根，为防止证据作废已拒绝提交：{exc}")
         return 1
-    if not (control_root / ".auto-pm" / "continuity.db").is_file():
-        return 0
     from auto_pm.contracts.run_open_commit import run_open_commit_hint
     from auto_pm.infrastructure.continuity_store import ContinuityStore
 
     try:
-        runs = ContinuityStore(control_root).list_open_runs_in_worktree(workspace_root)
+        store = ContinuityStore(control_root)
+        if not store.db_path.exists():
+            return 0
+        try:
+            runs = store.list_open_runs_in_worktree(workspace_root)
+        finally:
+            store.close_read_snapshot()
     except Exception as exc:  # noqa: BLE001 - any read failure means "cannot tell", which refuses
         print(f"❌ [auto-pm pre-commit] 物理拦截：读不出账本里这个工位有没有开着的 Run，为防止证据作废已拒绝提交：{exc}")
         return 1
