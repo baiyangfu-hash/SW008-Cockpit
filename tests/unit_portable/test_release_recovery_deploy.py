@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -205,3 +206,64 @@ def test_rollback_interruption_preserves_original_consent_boundary(
 def test_manual_rollback_respects_active_deployment_lock(tmp_path):
     with wiring._deployment_lock(tmp_path), pytest.raises(deploy.DeployError, match="已有发布"):
         wiring.real_rollback(tmp_path, tmp_path / "unavailable")
+
+
+def test_manual_rollback_recognizes_equivalent_recorded_path_and_keeps_its_spelling(candidate):
+    root, plan, backup, pointers, _decision, _order = candidate
+
+    def identity(_):
+        active = ops.pointer_release(root / check.CONTAINER, ops.ACTIVE)
+        return {"configured_release_id": active, "effective_release_id": active}
+
+    ops.switch(
+        root,
+        plan.release_id,
+        plan.old_release,
+        backup,
+        identity,
+        original_pointers=pointers,
+        commit=plan.commit,
+    )
+    alias = str(backup.parent / ".." / backup.parent.name / backup.name)
+    assert alias != str(backup.resolve()) and backup.samefile(alias)
+    deploy.update_deploy_state(plan.state_file, backup=alias)
+    receipt = plan.evidence_dir / "receipt.json"
+    original_receipt = json.dumps({"pointer_backup": alias}).encode()
+    receipt.write_bytes(original_receipt)
+    assert wiring.real_rollback(root, backup, identity=identity)["active"] == plan.old_release
+    state = deploy.read_deploy_state(plan.state_file)
+    assert state["rollback_intent"] == state["rolled_back_with"] == CONFIRM
+    assert state["backup"] == state["rollback_backup"] == alias
+    assert receipt.read_bytes() == original_receipt and ops.pointer_fingerprints(root) == pointers
+
+
+@pytest.mark.parametrize("mismatch", ["copied_backup", "nested_backup", "release_id"])
+def test_tracked_rollback_rejects_other_backup_or_release_before_mutation(candidate, mismatch):
+    root, plan, backup, pointers, _decision, _order = candidate
+
+    def identity(_):
+        active = ops.pointer_release(root / check.CONTAINER, ops.ACTIVE)
+        return {"configured_release_id": active, "effective_release_id": active}
+
+    ops.switch(
+        root,
+        plan.release_id,
+        plan.old_release,
+        backup,
+        identity,
+        original_pointers=pointers,
+        commit=plan.commit,
+    )
+    offered = backup
+    if mismatch == "release_id":
+        deploy.update_deploy_state(plan.state_file, release="different")
+    else:
+        offered = plan.evidence_dir / "foreign"
+        if mismatch == "nested_backup":
+            offered = offered / "nested"
+        shutil.copytree(backup, offered)
+    state = plan.state_file.read_bytes()
+    active = ops.pointer_fingerprints(root)
+    with pytest.raises(deploy.DeployError, match="核对"):
+        wiring.real_rollback(root, offered, identity=identity)
+    assert plan.state_file.read_bytes() == state and ops.pointer_fingerprints(root) == active

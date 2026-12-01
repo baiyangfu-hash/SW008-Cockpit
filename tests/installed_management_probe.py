@@ -414,17 +414,19 @@ def host_maintenance(key: str, old: dict, new: dict, changed: list, events: dict
         first = datetime.fromisoformat(prior["start_boundary"])
         last = datetime.fromisoformat(current["start_boundary"])
         delta = (last - first).total_seconds()
-        if delta <= 0:
-            return None
         if path == SPP:
             if (
                 event["subject_sha256"] != text_digest("S-1-5-20")
-                or delta > event["window_seconds"]
+                or first.date() != last.date()
+                or not 0 < abs(delta) <= event["window_seconds"]
+                # Security 4702 contains the new definition. Match its exact deadline to the final
+                # task, whether the licensing service moved that deadline earlier or later.
+                or event.get("new_start_boundary_sha256") != text_digest(current["start_boundary"])
             ):
                 return None
             field = "Triggers/CalendarTrigger/StartBoundary"
         else:
-            if event["subject_sha256"] != text_digest("S-1-5-18"):
+            if delta <= 0 or event["subject_sha256"] != text_digest("S-1-5-18"):
                 return None
             if event.get("event_local_second_sha256") != text_digest(current["start_boundary"]):
                 return None
@@ -756,7 +758,15 @@ if ($env:SW008_TASK_AUDIT_START -match '^\d+$' -and $null -ne $cursor) {
             $data = @{}
             foreach ($field in ([xml]$entry.ToXml()).Event.EventData.Data) { $data[[string]$field.Name] = [string]$field.'#text' }
             if ($expectedImages.Keys -ccontains $data.TaskName) {
-                $events.Add(@{path=$data.TaskName; id=$entry.Id; pid=$data.ClientProcessId; subject=$data.SubjectUserSid; localSecond=$entry.TimeCreated.ToString('yyyy-MM-ddTHH:mm:ss')})
+                $boundary = $null
+                if ($entry.Id -eq 4702 -and $data.TaskName -ceq '\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask' -and $data.TaskContentNew) {
+                    $definition = [xml]$data.TaskContentNew
+                    $ns = [Xml.XmlNamespaceManager]::new($definition.NameTable)
+                    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+                    $leaves = $definition.SelectNodes('/t:Task/t:Triggers/t:CalendarTrigger/t:StartBoundary', $ns)
+                    if ($leaves.Count -eq 1) { $boundary = $leaves[0].InnerText }
+                }
+                $events.Add(@{path=$data.TaskName; id=$entry.Id; pid=$data.ClientProcessId; subject=$data.SubjectUserSid; localSecond=$entry.TimeCreated.ToString('yyyy-MM-ddTHH:mm:ss'); boundary=$boundary})
             }
         }
         $auditReadable = $true
@@ -807,6 +817,8 @@ ConvertTo-Json -InputObject @{rows=$rows.ToArray(); cursor=$cursor; started=$sta
                 "client_pid_sha256": text_digest(pid) if pid.isdecimal() and int(pid) > 0 else None,
                 "event_local_second_sha256": text_digest(entry["localSecond"]),
             }
+            if entry.get("boundary"):
+                event["new_start_boundary_sha256"] = text_digest(entry["boundary"])
             events.setdefault(text_digest(entry["path"]), []).append(event)
     tasks["audit_events"] = events
     report.write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")

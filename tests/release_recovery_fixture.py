@@ -111,6 +111,8 @@ def create_fixture(root: Path) -> dict:
     from auto_pm.application.core import release_ship as ship
 
     root.mkdir(parents=True, exist_ok=True)
+    # Windows TEMP can use an 8.3 alias. Pin one on-disk root before Git or a child records any paths.
+    root = root.resolve(strict=True)
     git(root, "init", "-q", "-b", "main")
     for key, value in {
         "user.name": "Synthetic Fixture",
@@ -226,7 +228,14 @@ def create_fixture(root: Path) -> dict:
         encoding="utf-8",
     )
     return dict(
-        commit=sha, release=release, old=old, older=older, gate=gate, audit=audit, drill=drill
+        root=root,
+        commit=sha,
+        release=release,
+        old=old,
+        older=older,
+        gate=gate,
+        audit=audit,
+        drill=drill,
     )
 
 

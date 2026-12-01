@@ -38,6 +38,7 @@ def read(path: Path) -> dict:
 
 def invoke(root: Path, mode: str, args: list[str]) -> None:
     """Only the process inventory, network transport and designated crash point are injected."""
+    root = root.resolve(strict=True)
     runpy.run_path(str(root / "main.py"))["select"]()
     from importlib.metadata import distribution
 
@@ -54,7 +55,7 @@ def invoke(root: Path, mode: str, args: list[str]) -> None:
     sha = read(gate)["commit"]
 
     def gh_run(argv, **kwargs):
-        assert Path(kwargs["cwd"]).resolve() == root and argv[0] == "gh", argv
+        assert argv[0] == "gh" and root.samefile(kwargs["cwd"]), (root, kwargs["cwd"], argv)
         if argv[1:3] == ["run", "list"]:
             output = json.dumps(
                 [
@@ -74,9 +75,8 @@ def invoke(root: Path, mode: str, args: list[str]) -> None:
                 raise subprocess.TimeoutExpired(argv, 120)
             if mode == "missing":
                 return subprocess.CompletedProcess(argv, 1, "", "no artifacts found")
-            dest = Path(argv[argv.index("-D") + 1])
-            assert dest.resolve().is_relative_to(root)
-            dest.mkdir(parents=True, exist_ok=True)
+            dest = Path(argv[argv.index("-D") + 1]).resolve(strict=True)
+            assert dest.is_dir() and dest.is_relative_to(root), (root, dest)
             shutil.copyfile(gate, dest / "gate_summary.json")
             output = ""
         else:
@@ -88,7 +88,7 @@ def invoke(root: Path, mode: str, args: list[str]) -> None:
 
     def after_previous(path, data):
         atomic_bytes(path, data)
-        if path == ops.container_of(root) / "previous_release.json":
+        if path.samefile(ops.container_of(root) / "previous_release.json"):
             interrupt()
 
     with ExitStack() as stack:
@@ -201,8 +201,8 @@ def execute(console: Path, evidence: dict) -> None:
     from auto_pm.application.core import release_deploy_check as check
 
     with tempfile.TemporaryDirectory(prefix="c6-") as scratch:
-        root = Path(scratch) / "control"
-        f = FIXTURE["create_fixture"](root)
+        f = FIXTURE["create_fixture"](Path(scratch) / "control")
+        root = f["root"]
         container = root / check.CONTAINER
         os.environ["AUTO_PM_AUDIT_DIR"] = str(root / ".auto-pm" / "synthetic-audit")
         baseline = root / ".auto-pm" / "synthetic-baseline.json"
@@ -258,10 +258,7 @@ def execute(console: Path, evidence: dict) -> None:
                 identity["effective_release_id"] == identity["configured_release_id"] == active
             ), identity
             actual = root / identity["runtime_load_path"]
-            assert (
-                actual.resolve()
-                == (container / "releases" / active / "auto_pm" / "__init__.py").resolve()
-            )
+            assert actual.samefile(container / "releases" / active / "auto_pm" / "__init__.py")
             phases = {
                 "prepared": "prepared",
                 "after_install": "installed",
@@ -352,7 +349,8 @@ def execute(console: Path, evidence: dict) -> None:
         assert state == read(folder / "state.json")
         run(root, console, deploy_args, mode="partial", code=STOPPED)
         observe("between_pointers", f["old"], f["old"])
-        backup = Path(read(folder / "state.json")["backup"])
+        backup = Path(read(folder / "state.json")["backup"]).resolve(strict=True)
+        assert backup.parent.samefile(folder)
         original_backup = hashes(backup)
         assert prior == {s: original_backup[s] for s in prior}
         assert not receipt.exists()
@@ -369,9 +367,8 @@ def execute(console: Path, evidence: dict) -> None:
         run(root, console, deploy_args, mode="normal")
         receipt_raw = receipt.read_bytes()
         record = read(receipt)
-        assert (
-            record["change"] == state["change_id"] + " completed"
-            and Path(record["pointer_backup"]) == backup
+        assert record["change"] == state["change_id"] + " completed" and backup.samefile(
+            record["pointer_backup"]
         ), record
         true_ship = [
             "ship",
@@ -384,10 +381,11 @@ def execute(console: Path, evidence: dict) -> None:
             "--json",
         ]
         shipped = json.loads(run(root, console, true_ship, mode="normal"))
-        assert shipped["result"]["ok"] and Path(shipped["result"]["receipt"]) == receipt, shipped
+        assert shipped["result"]["ok"] and receipt.samefile(shipped["result"]["receipt"]), shipped
         assert receipt.read_bytes() == receipt_raw and rows(root, state["change_id"]) == settled
+        backups = list(folder.glob("pointer_backup_*"))
         assert (
-            list(folder.glob("pointer_backup_*")) == [backup] and hashes(backup) == original_backup
+            len(backups) == 1 and backups[0].samefile(backup) and hashes(backup) == original_backup
         )
         assert digest(container / "deployment_manifest.json") == installed_manifest
         observe("completed_replay", f["release"], f["old"])

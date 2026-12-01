@@ -530,27 +530,53 @@ def _deployment_lock(root: Path) -> Iterator[None]:
         yield
 
 
+def _rollback_state_file(root: Path, offered: Path, resolved: Path) -> Path | None:
+    reports = (root / ".auto-pm" / "reports").resolve()
+    states = set()
+    # Check both sides of a backup directory link, including requests for a nested copy within an owned evidence folder.
+    for parent in (offered.parent.resolve(), resolved.parent):
+        if not parent.is_relative_to(reports):
+            continue
+        parts = parent.relative_to(reports).parts
+        if parts and os.path.normcase(parts[0]).startswith(os.path.normcase(EVIDENCE_PREFIX)):
+            path = reports / parts[0] / "state.json"
+            if os.path.lexists(path):
+                states.add(path)
+    if len(states) > 1:
+        raise rd.DeployError("回退备份跨越两个已有状态记录的发布目录，请核对原备份")
+    return next(iter(states), None)
+
+
 def real_rollback(root: Path, backup: Path, *, identity: ops.Identity | None = None) -> dict[str, Any]:
     """A user-requested pointer restoration shares the deployment lock with build/switch/closure."""
     with _deployment_lock(root):
-        # A manual rollback of this deploy must not subsequently be mistaken for an interrupted forward switch.
-        backup = Path(backup).resolve()
-        evidence = backup.parent
-        path = evidence / "state.json"
-        owned = evidence.parent == (root / ".auto-pm" / "reports").resolve() and evidence.name.startswith(EVIDENCE_PREFIX)
-        state = rd.read_deploy_state(path) if owned and path.is_file() else {}
-        tracked = state and state.get("release") == evidence.name[len(EVIDENCE_PREFIX):] and str(backup) in (state.get("backup"), state.get("rollback_backup"))
-        pointers = original_pointers(state) if tracked else None
-        if tracked:
-            if not isinstance(state.get("confirmation"), str) or not state["confirmation"].strip():
-                raise rd.DeployError("原发布状态缺少确认引用，请核对该备份对应的发布证据")
-            ops._check_backup_sums(backup)
-            if pointers and any(hashlib.sha256((backup / slot).read_bytes()).hexdigest() != expected for slot, expected in pointers.items()):
-                raise ops.ReleaseOpsError("原指针备份与本次发布记录不一致，已停止回退")
-            rd.update_deploy_state(path, rollback_intent=state["confirmation"], rollback_backup=str(backup))
+        offered = Path(backup)
+        backup = offered.resolve()
+        path = _rollback_state_file(root, offered, backup)
+        if path is None:
+            return ops.rollback(root, backup, identity or cockpit_identity)
+
+        state = rd.read_deploy_state(path)
+        release = state.get("release")
+        if not isinstance(release, str) or os.path.normcase(EVIDENCE_PREFIX + release) != os.path.normcase(path.parent.name):
+            raise rd.DeployError(f"原发布身份与 {path} 不一致，请核对发布号和原备份")
+        recorded = state.get("backup") or state.get("rollback_backup")
+        try:
+            same = isinstance(recorded, str) and Path(recorded).is_absolute() and backup.samefile(recorded)
+        except (OSError, ValueError):
+            same = False
+        if not same:
+            raise rd.DeployError(f"回退备份与 {path} 记载的本次备份不符，请核对原备份路径")
+        confirmation = state.get("confirmation")
+        if not isinstance(confirmation, str) or not confirmation.strip():
+            raise rd.DeployError("原发布状态缺少确认引用，请核对该备份对应的发布证据")
+        pointers = original_pointers(state)
+        ops._check_backup_sums(backup)
+        if pointers and any(hashlib.sha256((backup / slot).read_bytes()).hexdigest() != expected for slot, expected in pointers.items()):
+            raise ops.ReleaseOpsError("原指针备份与本次发布记录不一致，已停止回退")
+        rd.update_deploy_state(path, rollback_intent=confirmation, rollback_backup=recorded)
         result = ops.rollback(root, backup, identity or cockpit_identity, original_pointers=pointers)
-        if tracked:
-            rd.update_deploy_state(path, rolled_back_with=state["confirmation"])
+        rd.update_deploy_state(path, rolled_back_with=confirmation)
         return result
 
 
