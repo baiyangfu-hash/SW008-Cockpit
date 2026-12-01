@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import traceback
@@ -769,12 +770,13 @@ ConvertTo-Json -InputObject @{rows=$rows.ToArray(); cursor=$cursor; started=$sta
 """
     sentinel = json.loads(sentinel_file.read_text(encoding="utf-8")) if sentinel_file else None
     env = {**os.environ, "SW008_SYNTHETIC_TASK_PATH": sentinel["path"] if sentinel else ""}
+    env.pop("PSModulePath", None)
     before = json.loads(baseline.read_text(encoding="utf-8")) if baseline is not None else None
     env["SW008_TASK_AUDIT_START"] = (
         str(before["TaskScheduler"].get("audit_cursor", "")) if before else ""
     )
     proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+        [shutil.which("pwsh.exe") or "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
         capture_output=True,
         encoding="utf-8",
         errors="strict",
