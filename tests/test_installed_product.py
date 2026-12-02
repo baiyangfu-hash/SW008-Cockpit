@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -539,6 +540,15 @@ cache.write_bytes(b"deliberately invalid SQLite cache")
             sentinel = ["--sentinel", str(task_marker)] if hosted_windows else []
             stage("windows-" + name, [*host_probe, "windows-state", str(destination), *baseline, *sentinel],
                   host_environment=True)
+            # Evidence only; never substitute for the registration gate above.
+            diagnostic = Path(__file__).with_name("windows_runner_task_control.ps1")
+            if (hosted_windows and diagnostic.is_file()
+                    and os.environ.get("GITHUB_HEAD_REF") == "codex/optional-github"):
+                stage("windows-task-diagnostic-" + name,
+                      [shutil.which("pwsh.exe") or "pwsh.exe", "-NoProfile", "-NonInteractive",
+                       "-File", str(diagnostic), "-ProductSnapshot", "-ReportPath",
+                       str(reports / f"task-control-{name}.json")],
+                      timeout=45, category="ENVIRONMENT", host_environment=True)
 
     vault_fixture = trial / "独立规范库验收"
     vault_probe = str(Path(__file__).with_name("installed_vault_probe.py").resolve())

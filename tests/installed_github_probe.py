@@ -86,7 +86,10 @@ def main(evidence: Path, console: Path) -> None:
                     "p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); "
                     "t.write_text(str(os.getpid()), encoding='ascii'); t.replace(p); "
                     "time.sleep(15)")
-            child = real_popen([sys.executable, "-I", "-c", code, str(marker)], *positional, **kwargs)
+            # A Windows venv's python.exe is a redirector, not the process running
+            # this code. Launch the base interpreter so the marker and owned PID agree.
+            interpreter = sys._base_executable if sys.platform == "win32" else sys.executable
+            child = real_popen([interpreter, "-I", "-c", code, str(marker)], *positional, **kwargs)
             children.append(child)
             return child
 

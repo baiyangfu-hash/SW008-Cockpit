@@ -1,6 +1,6 @@
-# TEMPORARY PR diagnostic. This runner is never given the Cockpit wheel or
-# credentials. Read only one task; do not enable auditing or modify any task.
-param([Parameter(Mandatory)][string]$ReportPath)
+# TEMPORARY PR diagnostic. The default mode runs on a separate runner with
+# no Cockpit installation. Read only one task without changing it or auditing.
+param([Parameter(Mandatory)][string]$ReportPath, [switch]$ProductSnapshot)
 $ErrorActionPreference = 'Stop'
 $key = '6137a887b08bde613f10c2469a266d09ae1a4771d17512f64acba2c4d4d1e883'
 function Hash([string]$Text) {
@@ -71,7 +71,7 @@ function Sample($Task) {
     $report
 }
 $clock = [Diagnostics.Stopwatch]::StartNew()
-$start = (Get-Date).AddMinutes(-3)
+$start = if ($ProductSnapshot) { (Get-Date).AddMinutes(-15) } else { (Get-Date).AddMinutes(-3) }
 $svc = New-Object -ComObject Schedule.Service
 $svc.Connect()
 $queue = [Collections.Generic.Stack[object]]::new()
@@ -84,11 +84,12 @@ while ($queue.Count -and -not $match) {
     }
     foreach ($child in $folder.GetFolders(0)) { $queue.Push($child) }
 }
-$report = @{image=$env:ImageOS; imageVersion=$env:ImageVersion; pathSha256=$key; found=($null -ne $match); noApp=$true}
+$report = @{image=$env:ImageOS; imageVersion=$env:ImageVersion; pathSha256=$key; found=($null -ne $match); noApp=(-not $ProductSnapshot)}
 if ($match) {
     $path = [string]$match.Path
     if ($path -match '^\\Microsoft\\Windows(\\[\w .()\-]+)+$') { $report['nativeNamespacePath'] = $path }
-    $report['samples'] = @(foreach ($second in 0, 15, 30, 60, 120, 210, 330) {
+    $times = if ($ProductSnapshot) { @(0) } else { @(0, 15, 30, 60, 120, 210, 330) }
+    $report['samples'] = @(foreach ($second in @($times)) {
         $pause = [Math]::Ceiling($second - $clock.Elapsed.TotalSeconds)
         if ($pause -gt 0) { Start-Sleep -Seconds $pause }
         $cut = $path.LastIndexOf('\')
