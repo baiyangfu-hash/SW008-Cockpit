@@ -1,0 +1,133 @@
+name: Verified Windows local trial
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/windows-local-trial]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  windows-x64-delivery:
+    runs-on: windows-2025
+    timeout-minutes: 35
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      WHEEL_RUN: "46833059147"
+      PRODUCT_COMMIT: "b37682a1d064d82be9db289ebe0de48f7411eed7"
+      WHEEL_SHA256: "d60ce206235bd04d460ba345e101e08484d61743cf20fa67d3db6798d00670b0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Reuse the unchanged archive after a previous desktop test failure
+        id: kit-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ${{ runner.temp }}/delivery/SW008-Cockpit-Windows-x64.zip
+            ${{ runner.temp }}/delivery/SHA256SUMS.txt
+            ${{ runner.temp }}/delivery/provenance.json
+            ${{ runner.temp }}/delivery/wheel-acceptance.json
+            ${{ runner.temp }}/delivery/本机使用说明.md
+          key: local-trial-${{ env.WHEEL_SHA256 }}-${{ hashFiles('.github/workflows/windows-local-trial.yml', 'packaging/windows/build.ps1', 'packaging/windows/Launch.cs', 'packaging/windows/trial_gui.py', 'packaging/windows/本机使用说明.md', 'requirements/windows-py312.txt') }}
+      - name: Fetch wheel and original Windows acceptance report
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: standalone-windows-b37682a1d064d82be9db289ebe0de48f7411eed7-1
+          path: ${{ runner.temp }}/accepted
+          github-token: ${{ github.token }}
+          run-id: ${{ env.WHEEL_RUN }}
+      - name: Verify original wheel, build the portable kit and archive it
+        if: steps.kit-cache.outputs.cache-hit != 'true'
+        id: build-kit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'local-kit'
+          $out = Join-Path $env:RUNNER_TEMP 'delivery'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $wheel = Get-Item "$env:RUNNER_TEMP/accepted/product-wheel/auto_pm-1.3.3-py3-none-any.whl"
+          $summary = Get-Content "$env:RUNNER_TEMP/accepted/installed-product-report/summary.json" -Raw | ConvertFrom-Json
+          if ((Get-FileHash $wheel.FullName).Hash -ne $env:WHEEL_SHA256 -or $summary.wheel_sha256 -ne $env:WHEEL_SHA256 -or
+              $summary.steps.Count -ne 25 -or @($summary.steps | Where-Object result -ne 'PASS').Count) {
+            throw 'Source wheel digest or prior acceptance evidence mismatch'
+          }
+          ./packaging/windows/build.ps1 -Wheel $wheel.FullName -Output $root
+          $bundle = Join-Path $root 'SW008-Cockpit-Trial'
+          $wheelDir = New-Item -ItemType Directory -Path "$bundle/wheel"
+          Copy-Item -LiteralPath $wheel.FullName,'requirements/windows-py312.txt' -Destination $wheelDir
+          Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $bundle
+          $zip = Join-Path $out 'SW008-Cockpit-Windows-x64.zip'
+          tar.exe -a -cf $zip -C $root SW008-Cockpit-Trial
+          if ($LASTEXITCODE -ne 0) { throw "Archive failed ($LASTEXITCODE)" }
+          $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          @("$hash  SW008-Cockpit-Windows-x64.zip", "$env:WHEEL_SHA256  SW008-Cockpit-Trial/wheel/$($wheel.Name)") |
+            Set-Content -Encoding ascii -LiteralPath "$out/SHA256SUMS.txt"
+          Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $out
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/accepted/installed-product-report/summary.json" -Destination "$out/wheel-acceptance.json"
+          [ordered]@{product_commit=$env:PRODUCT_COMMIT; packaging_commit=$env:GITHUB_SHA;
+            wheel_run=$env:WHEEL_RUN; wheel_sha256=$env:WHEEL_SHA256; portable_zip_sha256=$hash;
+            portable_zip_bytes=(Get-Item $zip).Length; packaging_run=$env:GITHUB_RUN_ID} |
+            ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath "$out/provenance.json"
+          Write-Host "Packaged $($zip) with SHA-256 $hash"
+      - name: Launch two independently extracted copies and validate offline use
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'delivery'
+          $zip = Join-Path $out 'SW008-Cockpit-Windows-x64.zip'
+          $record = Get-Content "$out/provenance.json" -Raw | ConvertFrom-Json
+          if ($record.product_commit -ne $env:PRODUCT_COMMIT -or $record.wheel_sha256 -ne $env:WHEEL_SHA256 -or
+              (Get-FileHash -LiteralPath $zip).Hash -ne $record.portable_zip_sha256) {
+            throw 'Portable archive provenance or checksum mismatch'
+          }
+          $first = Join-Path $env:RUNNER_TEMP '试用 A'
+          $second = Join-Path $env:RUNNER_TEMP '试用 B'
+          foreach ($target in $first,$second) {
+            New-Item -ItemType Directory -Path $target | Out-Null
+            tar.exe -xf $zip -C $target
+            if ($LASTEXITCODE -ne 0) { throw "Extraction failed ($LASTEXITCODE)" }
+          }
+          ./packaging/windows/verify.ps1 -Bundle "$first/SW008-Cockpit-Trial" -SecondBundle "$second/SW008-Cockpit-Trial" -Evidence "$out/acceptance"
+          [ordered]@{packaging_run=$record.packaging_run; acceptance_run=$env:GITHUB_RUN_ID;
+            acceptance_commit=$env:GITHUB_SHA; portable_zip_sha256=$record.portable_zip_sha256} |
+            ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath "$out/acceptance-run.json"
+      - name: Cache build bytes for focused diagnostic retries
+        if: failure() && steps.build-kit.outcome == 'success' && steps.kit-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/delivery/SW008-Cockpit-Windows-x64.zip
+            ${{ runner.temp }}/delivery/SHA256SUMS.txt
+            ${{ runner.temp }}/delivery/provenance.json
+            ${{ runner.temp }}/delivery/wheel-acceptance.json
+            ${{ runner.temp }}/delivery/本机使用说明.md
+          key: ${{ steps.kit-cache.outputs.cache-primary-key }}
+      - name: Upload verified kit
+        uses: actions/upload-artifact@v4
+        with:
+          name: SW008-Cockpit-Windows-x64-delivery
+          path: ${{ runner.temp }}/delivery/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+      - name: Retain diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-local-trial-diagnostics
+          path: |
+            ${{ runner.temp }}/delivery/acceptance/
+            ${{ runner.temp }}/试用 A/SW008-Cockpit-Trial/TrialData/startup.log
+            ${{ runner.temp }}/试用 B/SW008-Cockpit-Trial/TrialData/startup.log
+          if-no-files-found: ignore
+          retention-days: 14
