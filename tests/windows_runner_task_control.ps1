@@ -1,6 +1,6 @@
 # TEMPORARY PR diagnostic. This runner is never given the Cockpit wheel or
 # credentials. Read only one task; do not enable auditing or modify any task.
-param([Parameter(Mandatory)][string]$Report)
+param([Parameter(Mandatory)][string]$ReportPath)
 $ErrorActionPreference = 'Stop'
 $key = '6137a887b08bde613f10c2469a266d09ae1a4771d17512f64acba2c4d4d1e883'
 function Hash([string]$Text) {
@@ -37,22 +37,22 @@ function ImageProof([string]$Image) {
     $signature = Get-AuthenticodeSignature -LiteralPath $path
     $microsoft = $signature.Status -eq 'Valid' -and $signature.SignerCertificate.Subject -match '(?:^|,\s*)O=Microsoft Corporation(?:,|$)'
     $proof = @{status=[string]$signature.Status; microsoft=$microsoft; fileSha256=(Get-FileHash -LiteralPath $path).Hash}
-    if ($microsoft) { $proof.image=[IO.Path]::GetFileName($path) }
+    if ($microsoft) { $proof['image']=[IO.Path]::GetFileName($path) }
     $proof
 }
 function Sample($Task) {
     [xml]$definition = $Task.Xml
     $report = Describe $definition
-    $report.utc = [DateTime]::UtcNow.ToString('o')
-    $report.enabled = [bool]$Task.Enabled
+    $report['utc'] = [DateTime]::UtcNow.ToString('o')
+    $report['enabled'] = [bool]$Task.Enabled
     try {
         $file = Join-Path ([Environment]::SystemDirectory) ('Tasks\' + $Task.Path.TrimStart('\'))
         $acl = Get-Acl -LiteralPath $file
-        $report.fileAcl = Hash $acl.Sddl
-        $report.aclProtected = $acl.AreAccessRulesProtected
-        $report.schedulerAcl = Hash ($Task.GetSecurityDescriptor(7))
-    } catch { $report.aclError = $_.Exception.GetType().Name }
-    $report.actions = @(foreach ($action in $definition.DocumentElement.SelectNodes("*[local-name()='Actions']/*")) {
+        $report['fileAcl'] = Hash $acl.Sddl
+        $report['aclProtected'] = $acl.AreAccessRulesProtected
+        $report['schedulerAcl'] = Hash ($Task.GetSecurityDescriptor(7))
+    } catch { $report['aclError'] = $_.Exception.GetType().Name }
+    $report['actions'] = @(foreach ($action in $definition.DocumentElement.SelectNodes("*[local-name()='Actions']/*")) {
         try {
             switch ($action.LocalName) {
                 Exec { ImageProof ($action.SelectSingleNode("*[local-name()='Command']").InnerText) }
@@ -87,8 +87,8 @@ while ($queue.Count -and -not $match) {
 $report = @{image=$env:ImageOS; imageVersion=$env:ImageVersion; pathSha256=$key; found=($null -ne $match); noApp=$true}
 if ($match) {
     $path = [string]$match.Path
-    if ($path -match '^\\Microsoft\\Windows(\\[\w .()\-]+)+$') { $report.nativeNamespacePath = $path }
-    $report.samples = @(foreach ($second in 0, 15, 30, 60, 120, 210, 330) {
+    if ($path -match '^\\Microsoft\\Windows(\\[\w .()\-]+)+$') { $report['nativeNamespacePath'] = $path }
+    $report['samples'] = @(foreach ($second in 0, 15, 30, 60, 120, 210, 330) {
         $pause = [Math]::Ceiling($second - $clock.Elapsed.TotalSeconds)
         if ($pause -gt 0) { Start-Sleep -Seconds $pause }
         $cut = $path.LastIndexOf('\')
@@ -97,23 +97,23 @@ if ($match) {
         catch { @{utc=[DateTime]::UtcNow.ToString('o'); error=$_.Exception.GetType().Name} }
     })
     try {
-        $report.events = @(foreach ($event in (Get-WinEvent -FilterHashtable @{LogName='Security'; ID=4702; StartTime=$start})) {
+        $report['events'] = @(foreach ($event in (Get-WinEvent -FilterHashtable @{LogName='Security'; ID=4702; StartTime=$start})) {
             $eventData = @{}
             foreach ($field in ([xml]$event.ToXml()).Event.EventData.Data) { $eventData[[string]$field.Name] = [string]$field.'#text' }
-            if ($eventData.TaskName -cne $path) { continue }
-            $subject = $eventData.SubjectUserSid
+            if ($eventData['TaskName'] -cne $path) { continue }
+            $subject = $eventData['SubjectUserSid']
             if ($subject -notmatch '^S-1-5-(18|19|20)$') { $subject = Hash $subject }
             $row = @{utc=$event.TimeCreated.ToUniversalTime().ToString('o'); subject=$subject; id=4702}
-            if ($eventData.TaskContentNew) { $row.newDefinition = Describe ([xml]$eventData.TaskContentNew) }
-            if ($eventData.ClientProcessId -match '^[1-9]\d*$') {
-                $row.clientPidSha256 = Hash $eventData.ClientProcessId
-                $proc = Get-Process -Id ([int]$eventData.ClientProcessId) -ErrorAction SilentlyContinue
+            if ($eventData['TaskContentNew']) { $row['newDefinition'] = Describe ([xml]$eventData['TaskContentNew']) }
+            if ($eventData['ClientProcessId'] -match '^[1-9]\d*$') {
+                $row['clientPidSha256'] = Hash $eventData['ClientProcessId']
+                $proc = Get-Process -Id ([int]$eventData['ClientProcessId']) -ErrorAction SilentlyContinue
                 try {
-                    if ($proc -and $proc.Path -and $proc.StartTime -le $event.TimeCreated) { $row.client = ImageProof $proc.Path }
-                } catch { $row.clientStatus = $_.Exception.GetType().Name }
+                    if ($proc -and $proc.Path -and $proc.StartTime -le $event.TimeCreated) { $row['client'] = ImageProof $proc.Path }
+                } catch { $row['clientStatus'] = $_.Exception.GetType().Name }
             }
             $row
         })
-    } catch { $report.auditStatus = $_.FullyQualifiedErrorId.Split(',')[0] }
+    } catch { $report['auditStatus'] = $_.FullyQualifiedErrorId.Split(',')[0] }
 }
-$report | ConvertTo-Json -Depth 12 | Set-Content -Encoding utf8 -LiteralPath $Report
+$report | ConvertTo-Json -Depth 12 | Set-Content -Encoding utf8 -LiteralPath $ReportPath
