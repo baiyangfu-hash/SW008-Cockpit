@@ -1,0 +1,65 @@
+name: Inspect downloaded Windows trial
+on:
+  push:
+    branches: [codex/readback-windows-kit]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  inspect-existing-delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SW008-Cockpit-Windows-x64-delivery
+          path: kit
+          repository: baiyangfu-hash/SW008-Cockpit
+          github-token: ${{ github.token }}
+          run-id: 46860051493
+      - name: Check the published bytes and desktop evidence
+        shell: python
+        run: |
+          import hashlib, json, pathlib, zipfile
+          root = pathlib.Path('kit')
+          archive = root / 'SW008-Cockpit-Windows-x64.zip'
+          with archive.open('rb') as handle:
+              digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+          assert digest == 'e6bc0c3ef242c725b76bb786b41683a04aa00e741d5f424b1d31561c56d7e45e'
+          def read(path):
+              return json.loads((root / path).read_text(encoding='utf-8-sig'))
+          report = read('acceptance/report.json')
+          assert report['passed'] and len(report['visible']) == 2
+          checks = {row['stage']:row for row in report['checks']}
+          assert set(checks) == {'first-A','first-B','reopen-A','reopen-B'}
+          assert checks['first-A']['request_id'] != checks['first-B']['request_id']
+          for tag in 'AB':
+              assert checks['first-'+tag]['request_id'] == checks['reopen-'+tag]['request_id']
+          assert all(row['exit_code']==0 and row['after_close']['remaining']==0 for row in checks.values())
+          assert all(probe['before']==0 and probe['during']!=0 for probe in report['offline']['Probes'])
+          prefix = 'SW008-Cockpit-Trial/'
+          with zipfile.ZipFile(archive) as z:
+              assert z.testzip() is None
+              wheel = z.read(prefix + 'wheel/auto_pm-1.3.3-py3-none-any.whl')
+              assert hashlib.sha256(wheel).hexdigest() == read('wheel-acceptance.json')['wheel_sha256']
+              exe = z.read(prefix + 'SW008-Cockpit-Trial.exe')
+              assert all(row['executable_sha256'].lower()==hashlib.sha256(exe).hexdigest() for row in checks.values())
+              assert not any(n.startswith(prefix+'TrialData/') for n in z.namelist())
+              build = json.loads(z.read(prefix + 'build.json').decode('utf-8-sig'))
+              (root/'build.json').write_text(json.dumps(build,indent=2))
+          print('Read back verified archive', digest, 'size', archive.stat().st_size, 'signature', build['launcher_signature'])
+          print('Verified drafts',[(k,r['objective'],r['request_id']) for k,r in checks.items()])
+          print('Offline checks', report['offline']['Probes'], 'Visible checks', report['visible'])
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SW008-desktop-acceptance
+          path: |
+            kit/acceptance/
+            kit/acceptance-run.json
+            kit/build.json
+            kit/provenance.json
+            kit/wheel-acceptance.json
+            kit/SHA256SUMS.txt
+            kit/本机使用说明.md
+          if-no-files-found: error
+          retention-days: 90
