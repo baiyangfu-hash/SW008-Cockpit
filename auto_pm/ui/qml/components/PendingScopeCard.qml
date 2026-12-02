@@ -78,7 +78,8 @@ Rectangle {
 
         Text {
             objectName: "approverLabel"
-            text: card && card.approver ? "批准人：" + card.approver : "批准人：未配置"
+            text: card && card.approver ? "批准人：" + card.approver :
+                card && card.approval_pin_required ? "批准人：以本人输入的口令为准" : "批准人：未配置"
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSizeSm
             Layout.fillWidth: true

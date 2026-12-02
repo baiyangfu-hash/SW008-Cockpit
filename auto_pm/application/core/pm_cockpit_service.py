@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
 from auto_pm.application.core.mission_admission import admission_verdict
 from auto_pm.application.core.pm_closure_service import (
@@ -19,6 +20,7 @@ from auto_pm.application.core.pm_closure_service import (
     PmClosureService,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.start_claim_review import unconfirmed_start_claim
 from auto_pm.contracts.continuity import (
     CheckpointItem,
     RunItem,
@@ -40,6 +42,7 @@ from auto_pm.contracts.mission import (
     MissionBoard,
     MissionState,
 )
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem, StartClaimReview
 from auto_pm.contracts.pm_cockpit import (
     CockpitUserAction,
     PmCockpitActivity,
@@ -106,6 +109,7 @@ class _ProjectFacts:
     runs_by_work: dict[str, tuple[RunItem, ...]]
     checkpoints: tuple[CheckpointItem, ...]
     started_run_ids: frozenset[str]
+    start_claim_reviews: dict[str, StartClaimReview]
 
 
 _EXPECTED_CAPABILITIES = {"PARK": "SUPPORTED", "RESUME_PARKED": "SUPPORTED", "PREEMPT": "UNSUPPORTED"}
@@ -167,6 +171,7 @@ class PmCockpitService:
         cards: list[PmCockpitProjectCard] = []
         activities: list[PmCockpitActivity] = []
         pending: list[PmCockpitPendingScopeCard] = []
+        planning: list[PlanningWorkflowItem] = []
         boards: list[PmCockpitMissionBoard] = []
         notices: list[str] = [store_note] if store_note else []
         for mapping in mappings:
@@ -178,6 +183,10 @@ class PmCockpitService:
                 cards.append(self._card(mapping, facts))
                 activities.extend(self._activities(mapping.project_id, facts))
                 pending.extend(self._pending_cards(mapping, facts, notices))
+                try:
+                    planning.extend(self._store.list_planning_workflow(mapping.project_id))
+                except (ContinuityStoreError, sqlite3.Error, OSError, ValueError):
+                    notices.append(f"{mapping.project_id}: 规划进度无法安全读取。")
                 boards.append(
                     self._board(
                         mapping,
@@ -195,6 +204,7 @@ class PmCockpitService:
             projects=tuple(cards),
             activities=tuple(activities),
             pending_cards=tuple(pending),
+            planning_workflow=tuple(planning),
             boards=tuple(boards),
             notices=tuple(dict.fromkeys(notices)),
         )
@@ -368,13 +378,15 @@ class PmCockpitService:
         except PmFacadeError as error:
             raise PmCockpitError(str(error)) from error
 
-    def approve_scope(self, request_id: str, plan_hash: str) -> PlanningApprovalResult:
+    def approve_scope(self, request_id: str, plan_hash: str, *, approval_pin: str = '') -> PlanningApprovalResult:
         """Apply the user's one scope approval; the approver comes from configuration only."""
 
         request_id, plan_hash = request_id.strip(), plan_hash.strip()
         if not request_id or not plan_hash:
             raise PmCockpitError("未找到要批准的范围卡。")
-        if not self._approver:
+        if not self._approver and (
+            not approval_pin or ApprovalProofService(self._control_root).cockpit_readiness().status != "PIN_REQUIRED"
+        ):
             raise PmCockpitError(_APPROVER_MISSING_REASON)
         facade = self._facade_override or self._real_facade()
         try:
@@ -383,6 +395,7 @@ class PmCockpitService:
                     expected_plan_hash=plan_hash,
                     approver=self._approver,
                     approval_evidence_ref=self._approval_evidence(plan_hash),
+                    **({'approval_pin': approval_pin} if approval_pin else {}),
                 )
         except PmFacadeError as error:
             raise PmCockpitError(str(error)) from error
@@ -393,10 +406,10 @@ class PmCockpitService:
         who = hashlib.sha256(self._approver.encode("utf-8")).hexdigest()[:8]
         return f"user-confirmation:cockpit-{plan_hash[:16]}-{who}"
 
-    def confirm_acceptance(self, mission_id: str) -> PmConfirmationCard:
+    def confirm_acceptance(self, mission_id: str, *, approval_pin: str = '') -> PmConfirmationCard:
         """Apply final user acceptance after the existing verification gate has opened."""
         try:
-            return self._real_facade().accept(mission_id)
+            return self._real_facade().accept(mission_id, **({'approval_pin': approval_pin} if approval_pin else {}))
         except PmFacadeError as error:
             raise PmCockpitError(str(error)) from error
 
@@ -546,8 +559,13 @@ class PmCockpitService:
             if (checkpoint := self._store.latest_checkpoint(run.run_id)) is not None
         )
         started_run_ids: set[str] = set()
+        start_claim_reviews: dict[str, StartClaimReview] = {}
         for runs in runs_by_work.values():
             for run in runs:
+                if run.state is RunState.READY:
+                    review = unconfirmed_start_claim(self._store.list_run_activities(run.run_id))
+                    if review is not None:
+                        start_claim_reviews[run.run_id] = review
                 try:
                     self._store.get_run_started_evidence(run.run_id)
                 except ContinuityStoreError:
@@ -559,6 +577,7 @@ class PmCockpitService:
             runs_by_work=runs_by_work,
             checkpoints=checkpoints,
             started_run_ids=frozenset(started_run_ids),
+            start_claim_reviews=start_claim_reviews,
         )
 
     def _card(
@@ -568,6 +587,21 @@ class PmCockpitService:
         work = self._primary_work(mission, facts.works)
         blocked = self._is_blocked(mission, work, facts.runs_by_work)
         action, next_action = self._next_action(mission, blocked)
+        focused_run = self._primary_run(facts.runs_by_work.get(work.work_id, ())) if work else None
+        claim_review = facts.start_claim_reviews.get(focused_run.run_id) if focused_run else None
+        review_start = mission is not None and mission.state is MissionState.ACTIVE and claim_review is not None
+        if review_start and not blocked and claim_review is not None:
+            action, next_action = CockpitUserAction.REVIEW_ESCALATION, claim_review.reason
+            blocked = True
+        acceptance_pin_required = False
+        if action is CockpitUserAction.CONFIRM_ACCEPTANCE:
+            proof = ApprovalProofService(self._control_root).cockpit_readiness()
+            if proof.status == "BLOCKED":
+                action, next_action = CockpitUserAction.NONE, proof.reason
+                blocked = True
+            elif proof.status == "PIN_REQUIRED":
+                acceptance_pin_required = True
+                next_action = "本人输入口令，确认最终验收"
         completion_state, completion_note = self._completion(mission)
         return PmCockpitProjectCard(
             project_id=mapping.project_id,
@@ -575,7 +609,7 @@ class PmCockpitService:
             mission=mission.title if mission else "暂无进行中的需求",
             mission_id=mission.mission_id if mission else "",
             milestone=self._milestone(mission),
-            progress=self._progress(
+            progress="启动待核对" if review_start else self._progress(
                 mission, work, facts.runs_by_work, facts.started_run_ids
             ),
             blocked=blocked,
@@ -584,6 +618,7 @@ class PmCockpitService:
             current_owner=work.owner if work else "驾驶舱待命",
             next_user_action=next_action,
             user_action=action,
+            acceptance_pin_required=acceptance_pin_required,
             completion_state=completion_state,
             completion_note=completion_note,
         )
@@ -612,8 +647,12 @@ class PmCockpitService:
                 f"{mapping.project_id}: 待批准范围卡无法安全读取；驾驶舱没有尝试修复或重建它。"
             )
             return ()
+        proof = ApprovalProofService(self._control_root).cockpit_readiness() if submitted else None
+
         def blocked_reason(scope_paths: tuple[str, ...]) -> str:
-            if not self._approver:
+            if proof is not None and proof.status == "BLOCKED":
+                return proof.reason
+            if not self._approver and (proof is None or proof.status != "PIN_REQUIRED"):
                 return _APPROVER_MISSING_REASON
             # TD-071 card 3: past the soft limit or over an open card's paths, the button stays off and
             # the reason says why; the user's word is given on the command line (pm approve --admission-release-ref).
@@ -640,6 +679,7 @@ class PmCockpitService:
                 submitted_at=item.submitted_at,
                 approver=self._approver,
                 can_approve=not blocked_reason(item.card.scope_paths),
+                approval_pin_required=proof is not None and proof.status == "PIN_REQUIRED",
                 approve_blocked_reason=blocked_reason(item.card.scope_paths),
             )
             for item in submitted
@@ -831,6 +871,11 @@ class PmCockpitService:
             return resume(state.NO_ACTIVE_WORK, action.NONE, "需求仍在准备阶段，尚无可执行内容。")
         if mission.state is MissionState.ACCEPTANCE_PENDING:
             if currency is PmCockpitEvidenceCurrency.CURRENT:
+                proof = ApprovalProofService(self._control_root).cockpit_readiness()
+                if proof.status == "BLOCKED":
+                    return resume(state.NEEDS_REVIEW, action.NONE, proof.reason)
+                if proof.status == "PIN_REQUIRED":
+                    return resume(state.WAITING_FOR_USER, action.CONFIRM_ACCEPTANCE, proof.reason)
                 return resume(
                     state.WAITING_FOR_USER,
                     action.CONFIRM_ACCEPTANCE,
@@ -857,8 +902,13 @@ class PmCockpitService:
             state, action = monitoring
             reason = "已授权，等待执行或验证流转，无需操作。"
         elif run.state is RunState.READY:
-            state, action = monitoring
-            reason = "执行正在启动，无需操作。"
+            claim_review = facts.start_claim_reviews.get(run.run_id)
+            if claim_review is None:
+                state, action = monitoring
+                reason = "尚无启动确认。"
+            else:
+                state, action = review
+                reason = claim_review.reason
         elif run.state is RunState.PENDING:
             state, action = review
             reason = "执行结果仍待核验；为避免重复执行，不会自动重试。"

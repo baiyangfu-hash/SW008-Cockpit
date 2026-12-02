@@ -64,6 +64,110 @@ ApplicationWindow {
             : (response.message || "无法读取证据。")
     }
 
+    function submitScope(requestId, planHash, pin) {
+        if (cockpitView.isApproveBusy(requestId))
+            return
+        cockpitView.setApproveBusy(requestId, true)
+        var response = pmCockpitBridge.approveScopeAndStart(requestId, planHash, pin)
+        root.statusMessage = response.message || "范围未能提交批准。"
+        if (!response.accepted) {
+            cockpitView.setApproveBusy(requestId, false)
+            if (!response.busy)
+                root.raiseActionAlert("approve:" + requestId, "批准失败：" + root.statusMessage)
+        }
+    }
+
+    function submitAcceptance(missionId, pin) {
+        var response = pmCockpitBridge.confirmAcceptance(missionId, pin)
+        root.statusMessage = response.message || "已记录最终验收。"
+        if (response.success && response.closing)
+            cockpitView.setCloseBusy(missionId, true)
+        else if (response.success)
+            root.raiseActionAlert("close:" + missionId, "需求 " + missionId
+                + "：验收已记录，但收尾没能开始。请关闭驾驶舱窗口，再由主执行重试收口。")
+        else
+            root.raiseActionAlert("accept:" + missionId, "需求 " + missionId + " 验收没有记录："
+                + (response.message || "原因不明。") + " 请不要重复点击，关闭窗口后交主执行处理。")
+        root.refreshSnapshot()
+    }
+
+    Dialog {
+        id: proofDialog
+        objectName: "humanProofDialog"
+        modal: true
+        closePolicy: Popup.CloseOnEscape
+        anchors.centerIn: parent
+        title: action === "scope" ? "批准范围并开始" : "确认最终验收"
+        property string action
+        property string targetId
+        property string targetHash
+
+        function request(kind, id, hash) {
+            if (opened)
+                return
+            action = kind
+            targetId = id
+            targetHash = hash
+            proofInput.clear()
+            open()
+        }
+
+        onOpened: proofInput.forceActiveFocus()
+        onClosed: {
+            proofInput.clear()
+            action = ""
+            targetId = ""
+            targetHash = ""
+        }
+
+        function submit() {
+            if (proofInput.length === 0)
+                return
+            // Keep input local to this action. It never goes in the snapshot or the Agent's environment.
+            var pin = proofInput.text
+            proofInput.clear()
+            var kind = action
+            var id = targetId
+            var hash = targetHash
+            close()
+            if (kind === "scope")
+                root.submitScope(id, hash, pin)
+            else if (kind === "accept")
+                root.submitAcceptance(id, pin)
+            pin = ""
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSm
+            Label {
+                text: "请输入本人的批准口令。"
+                Layout.fillWidth: true
+            }
+            TextField {
+                id: proofInput
+                objectName: "humanProofInput"
+                Layout.fillWidth: true
+                echoMode: TextInput.Password
+                inputMethodHints: Qt.ImhHiddenText | Qt.ImhSensitiveData | Qt.ImhNoPredictiveText
+                Accessible.name: "批准口令"
+                onAccepted: proofDialog.submit()
+            }
+        }
+        footer: RowLayout {
+            Item { Layout.fillWidth: true }
+            Button {
+                text: "取消"
+                onClicked: proofDialog.reject()
+            }
+            Button {
+                objectName: "humanProofSubmit"
+                text: "确认"
+                enabled: proofInput.length > 0
+                onClicked: proofDialog.submit()
+            }
+        }
+    }
+
     Views.BossCockpitView {
         id: cockpitView
         anchors.fill: parent
@@ -71,6 +175,7 @@ ApplicationWindow {
         activities: root.snapshot.activities || []
         notices: root.snapshot.notices || []
         pendingCards: root.snapshot.pending_cards || []
+        planningWorkflow: root.snapshot.planning_workflow || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
         statusMessage: root.statusMessage
@@ -85,14 +190,11 @@ ApplicationWindow {
             root.planningDraft = response.success ? response.draft : null
         }
         onEvidenceRequested: root.showEvidence(projectId)
-        onScopeApprovalConfirmed: function(requestId, planHash) {
-            var response = pmCockpitBridge.approveScopeAndStart(requestId, planHash)
-            root.statusMessage = response.message || "范围未能提交批准。"
-            if (!response.accepted) {
-                cockpitView.setApproveBusy(requestId, false)
-                if (!response.busy)
-                    root.raiseActionAlert("approve:" + requestId, "批准失败：" + root.statusMessage)
-            }
+        onScopeApprovalConfirmed: function(requestId, planHash, pinRequired) {
+            if (pinRequired)
+                proofDialog.request("scope", requestId, planHash)
+            else
+                root.submitScope(requestId, planHash, "")
         }
         onStartConfirmed: function(missionId) {
             var response = pmCockpitBridge.startExecution(missionId)
@@ -103,18 +205,11 @@ ApplicationWindow {
                     root.raiseActionAlert("start:" + missionId, "需求 " + missionId + " 启动失败：" + root.statusMessage)
             }
         }
-        onAcceptanceConfirmed: function(missionId) {
-            var response = pmCockpitBridge.confirmAcceptance(missionId)
-            root.statusMessage = response.message || "已记录最终验收。"
-            if (response.success && response.closing)
-                cockpitView.setCloseBusy(missionId, true)
-            else if (response.success)
-                root.raiseActionAlert("close:" + missionId, "需求 " + missionId
-                    + "：验收已记录，但收尾没能开始。请关闭驾驶舱窗口，再由主执行重试收口。")
+        onAcceptanceConfirmed: function(missionId, pinRequired) {
+            if (pinRequired)
+                proofDialog.request("accept", missionId, "")
             else
-                root.raiseActionAlert("accept:" + missionId, "需求 " + missionId + " 验收没有记录："
-                    + (response.message || "原因不明。") + " 请不要重复点击，关闭窗口后交主执行处理。")
-            root.refreshSnapshot()
+                root.submitAcceptance(missionId, "")
         }
         onSyncRetryRequested: function(missionId) {
             var response = pmCockpitBridge.retryClosure(missionId)

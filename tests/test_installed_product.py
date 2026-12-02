@@ -236,6 +236,17 @@ def main() -> int:
             (reports / "synthetic-projects-after.json").write_text(
                 json.dumps({str(root): snapshot(root) for root in watched},
                            ensure_ascii=False, indent=2), encoding="utf-8")
+            # Separate governed, disposable fixture. No production projects, agents or credentials.
+            quality_ready = stage("08-install-workflow-quality-tools", [
+                str(python), "-I", "-X", "utf8", "-m", "pip", "install",
+                "--disable-pip-version-check", *constraint_args, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3",
+            ], 240, category="ENVIRONMENT")
+            if quality_ready:
+                for scenario in ("gui-scope", "claim-only", "gui-accept"):
+                    stage(f"08-workflow-{scenario}", [
+                        str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
+                        str(trial), scenario,
+                    ], 240)
     finally:
         # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
         for root in workspaces:

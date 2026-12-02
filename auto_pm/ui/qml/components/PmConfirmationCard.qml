@@ -91,6 +91,7 @@ Rectangle {
 
         PrimaryButton {
             visible: card && card.user_action === "CONFIRM_ACCEPTANCE"
+            objectName: "acceptMissionButton"
             text: "确认验收"
             type: "accent"
             loading: root.busy
