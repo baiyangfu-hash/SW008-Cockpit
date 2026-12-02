@@ -83,3 +83,48 @@ jobs:
             ${{ runner.temp }}/product-wheel
           if-no-files-found: warn
           retention-days: 14
+
+  windows-portable-trial:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/optional-github'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+      - name: Build isolated Windows trial
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./packaging/windows/build.ps1 -Output "$env:RUNNER_TEMP/cockpit-trial"
+      - name: Test the extracted build from its Windows executable
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP/cockpit-trial"
+          $zip = "$root/SW008-Cockpit-Trial-x64.zip"
+          tar.exe -a -cf $zip -C $root SW008-Cockpit-Trial
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $target = "$env:RUNNER_TEMP/试用验收 with spaces"
+          Expand-Archive -LiteralPath $zip -DestinationPath $target
+          try {
+            ./packaging/windows/verify.ps1 -Bundle "$target/SW008-Cockpit-Trial"
+          } finally {
+            if (Test-Path -LiteralPath "$target/SW008-Cockpit-Trial/TrialData/startup.log") {
+              Get-Content -LiteralPath "$target/SW008-Cockpit-Trial/TrialData/startup.log" -Tail 35
+            }
+          }
+          Get-FileHash -LiteralPath $zip | Format-Table -AutoSize
+          (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant() | Set-Content -Encoding ascii "$root/SW008-Cockpit-Trial-x64.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SW008-Cockpit-Windows-x64-trial
+          path: |
+            ${{ runner.temp }}/cockpit-trial/SW008-Cockpit-Trial-x64.zip
+            ${{ runner.temp }}/cockpit-trial/SW008-Cockpit-Trial-x64.sha256
+          if-no-files-found: error
+          retention-days: 14
