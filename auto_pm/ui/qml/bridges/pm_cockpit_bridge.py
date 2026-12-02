@@ -595,7 +595,8 @@ class PmCockpitBridge(QObject):
             self._snapshot_worker,
             self._evidence_worker,
         ]
-        return tuple(type(worker).__name__ for worker in workers if worker is not None and not worker.done)
+        names = tuple(type(worker).__name__ for worker in workers if worker is not None and not worker.done)
+        return (*names, "GithubIntegration") if self._github.pending() else names
 
     def shutdown(self, timeout_ms: int = 60_000) -> bool:
         """Refuse new work, then wait (bounded) for the tasks already running; never touches the shared pool."""

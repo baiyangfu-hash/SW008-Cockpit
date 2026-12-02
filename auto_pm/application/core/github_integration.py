@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from threading import Lock
 
 from auto_pm.application.core.paths import get_config_file_path, write_user_preference
 
@@ -47,7 +48,44 @@ def save_github_enabled(root: str | Path, enabled: bool) -> None:
     write_user_preference(preference_path(root), "true" if enabled else "false")
 
 
-def _read(root: str | Path, args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+class ProbeProcess:
+    """Own the probe's one direct child at a time, including the spawn/cancel race."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._child: subprocess.Popen[str] | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            if self._child is not None:
+                self._child.kill()
+
+    def run(self, args: list[str], *, timeout: int, **options) -> subprocess.CompletedProcess[str]:
+        with self._lock:
+            if self._cancelled:
+                raise OSError("Probe cancelled")
+            child = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+            self._child = child
+        try:
+            stdout, stderr = child.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(args, child.returncode, stdout, stderr)
+        except BaseException:
+            # Reap the direct child even when communicate times out.
+            child.kill()
+            child.communicate()
+            raise
+        finally:
+            with self._lock:
+                self._child = None
+            child.stdout.close()
+            child.stderr.close()
+
+
+def _read(
+    root: str | Path, args: list[str], timeout: int, process: ProbeProcess | None = None,
+) -> subprocess.CompletedProcess[str]:
     env = {
         **os.environ, "GH_PROMPT_DISABLED": "1", "GH_NO_UPDATE_NOTIFIER": "1",
         "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1", "GIT_TERMINAL_PROMPT": "0",
@@ -55,19 +93,19 @@ def _read(root: str | Path, args: list[str], timeout: int) -> subprocess.Complet
     # API traffic must target github.com, not a user's default enterprise host.
     for key in ("GH_HOST", "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"):
         env.pop(key, None)
-    return subprocess.run(
-        args, cwd=root, env=env, capture_output=True, text=True, encoding="utf-8",
-        errors="replace", timeout=timeout, check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    options = dict(cwd=root, env=env, text=True, encoding="utf-8", errors="replace",
+                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+    if process is not None:
+        return process.run(args, timeout=timeout, **options)
+    return subprocess.run(args, capture_output=True, timeout=timeout, check=False, **options)
 
 
-def _origin_repository(root: str | Path) -> str | None:
+def _origin_repository(root: str | Path, process: ProbeProcess | None = None) -> str | None:
     # Plain folders must not accidentally inherit an enclosing repository.
     if not os.path.lexists(Path(root) / ".git"):
         return None
     try:
-        remote = _read(root, ["git", "remote", "get-url", "origin"], 2)
+        remote = _read(root, ["git", "remote", "get-url", "origin"], 2, process)
     except (OSError, subprocess.TimeoutExpired):
         return None
     match = REPO_RE.fullmatch(remote.stdout.strip()) if remote.returncode == 0 else None
@@ -82,18 +120,18 @@ def github_enabled(root: str | Path) -> bool:
     return preference if preference is not None else _origin_repository(root) is not None
 
 
-def probe_github(root: str | Path) -> tuple[str, str]:
+def probe_github(root: str | Path, process: ProbeProcess | None = None) -> tuple[str, str]:
     """Return a safe status, never raw remote URLs, tokens or process output."""
     if github_preference(root) is False:
         return "disabled", DISABLED
-    repo = _origin_repository(root)
+    repo = _origin_repository(root, process)
     if not repo:
         return "unconfigured", "本地模式：未配置指向 github.com 的 origin。"
     # Recheck after resolving Git configuration in case the user went offline meanwhile.
     if github_preference(root) is False:
         return "disabled", DISABLED
     try:
-        info = _read(root, ["gh", "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".full_name"], 7)
+        info = _read(root, ["gh", "api", "--hostname", "github.com", f"repos/{repo}", "--jq", ".full_name"], 7, process)
     except FileNotFoundError:
         return "unconfigured", "离线模式：未安装 GitHub CLI（gh）；本地功能照常。"
     except (OSError, subprocess.TimeoutExpired):

@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -33,10 +34,17 @@ def main(evidence: Path, console: Path) -> None:
     outcome = "connected"
     started, release = Event(), Event()
     real_run = subprocess.run
+    real_popen = subprocess.Popen
+    run_probe_process = github_integration.ProbeProcess.run
+    children = []
+    retry_count_at_close = None
+    closing_started = None
 
-    def execute(args, **kwargs):
+    def execute(_process, args, **kwargs):
         if args[:1] != ["gh"]:
-            return real_run(args, **kwargs)
+            return run_probe_process(_process, args, **kwargs)
+        if outcome == "close":
+            return run_probe_process(_process, args, **kwargs)
         calls.append(args)
         assert args == ["gh", "api", "--hostname", "github.com", "repos/example/synthetic", "--jq", ".full_name"]
         assert kwargs["timeout"] <= 7 and kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
@@ -67,8 +75,23 @@ def main(evidence: Path, console: Path) -> None:
         # New managed projects must initialize their local ledger explicitly.
         ContinuityStore(workspace).initialize("2026-01-01T00:00:00Z", "1.3.3")
 
+        marker = Path(temp) / "child-pid"
+        def spawn(args, *positional, **kwargs):
+            if args[:1] != ["gh"]:
+                return real_popen(args, *positional, **kwargs)
+            assert outcome == "close"
+            # Launch a real, harmless local child on both Windows and POSIX. It never
+            # exits by itself within the close assertion or talks to any remote.
+            code = ("import os, sys, time; from pathlib import Path; "
+                    "p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); "
+                    "t.write_text(str(os.getpid()), encoding='ascii'); t.replace(p); "
+                    "time.sleep(15)")
+            child = real_popen([sys.executable, "-I", "-c", code, str(marker)], *positional, **kwargs)
+            children.append(child)
+            return child
+
         def exercise() -> None:
-            nonlocal outcome
+            nonlocal outcome, retry_count_at_close, closing_started
             try:
                 (window,) = [w for w in app.topLevelWindows() if w.isVisible()]
                 bridge = qmlContext(window).contextProperty("pmCockpitBridge")
@@ -149,18 +172,52 @@ def main(evidence: Path, console: Path) -> None:
                 img = window.grabWindow()
                 if not img.isNull():
                     img.save(str(evidence / "offline-cockpit.png"))
+                outcome = "close"
+                click("githubGoOnlineButton")
+                wait_until(lambda: bool(children and marker.is_file() and marker.stat().st_size))
+                (child,) = children
+                assert int(marker.read_text(encoding="ascii")) == child.pid
+                assert child.poll() is None and github.pending()
+                retry_count_at_close = len(calls)
+                closing_started = time.monotonic()
+                assert window.close(), "Normal window close was refused without any active writes"
+                assert not github._retry.isActive() and not github._timer.isActive()
+                assert not bridge._snapshot_refresh_timer.isActive()
+                github.refresh()
+                assert not bridge.startSnapshotRefresh()["accepted"]
             except BaseException as error:
                 errors.append(error)
-            finally:
                 release.set()
                 app.quit()
 
-        with patch.object(github_integration.subprocess, "run", side_effect=execute):
-            QTimer.singleShot(350, exercise)
-            result = entry.load().main(args=["--workspace", str(workspace), "gui", "--debug"], standalone_mode=False)
-        assert result in (None, 0), result
-        if errors:
-            raise errors[0]
+        watchdog = QTimer()
+        watchdog.setSingleShot(True)
+        def expired():
+            errors.append(AssertionError("GUI event loop did not exit on window close"))
+            app.quit()
+        watchdog.timeout.connect(expired)
+        try:
+            with (patch.object(github_integration.ProbeProcess, "run", new=execute),
+                  patch.object(github_integration.subprocess, "Popen", new=spawn)):
+                QTimer.singleShot(350, exercise)
+                watchdog.start(10_000)
+                result = entry.load().main(args=["--workspace", str(workspace), "gui", "--debug"], standalone_mode=False)
+            assert result in (None, 0), result
+            if errors:
+                raise errors[0]
+            (child,) = children
+            # Check before the fixture cleans up anything.
+            assert child.poll() is not None, "The probe child survived normal GUI exit"
+            assert closing_started is not None and time.monotonic() - closing_started < 3, (
+                "Window exit waited for the probe timeout instead of cancelling it"
+            )
+            assert len(calls) == retry_count_at_close
+        finally:
+            watchdog.stop()
+            for child in children:
+                child.kill()
+                child.wait(timeout=3)
+        github_integration.save_github_enabled(workspace, False)
         refused = real_run([console, "-w", workspace, "release", "ship", "abc1234", "--json"],
                            capture_output=True, text=True, encoding="utf-8")
         report = json.loads(refused.stdout)
@@ -168,7 +225,8 @@ def main(evidence: Path, console: Path) -> None:
         assert not report["can_switch"] and not report["deployed"] and report["next_step"], report
         assert len(calls) == 6, calls
         (evidence / "github-mode.json").write_text(json.dumps({"states": states, "requests": len(calls),
-            "local_project_and_draft_work_during_timeout": True, "disabled_release_gate_refused": True}),
+            "local_project_and_draft_work_during_timeout": True, "disabled_release_gate_refused": True,
+            "normal_window_close_reaps_real_probe_child": True}),
             encoding="utf-8")
 
 

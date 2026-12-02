@@ -10,6 +10,7 @@ from PySide6.QtCore import QObject, Property, QTimer, Signal, Slot
 
 from auto_pm.application.core.github_integration import (
     DISABLED,
+    ProbeProcess,
     github_preference,
     probe_github,
     save_github_enabled,
@@ -26,6 +27,7 @@ class GithubIntegrationBridge(QObject):
         self._message = "尚未检查 GitHub 连接。" if self._enabled else DISABLED
         self._state = "unchecked" if self._enabled else "disabled"
         self._job: Future[tuple[str, str]] | None = None
+        self._process: ProbeProcess | None = None
         self._stale = False
         self._closed = False
         self._last_checked = ""
@@ -67,6 +69,8 @@ class GithubIntegrationBridge(QObject):
             self._retry.stop()
             self._last_checked = ""
             self._stale = self._job is not None
+            if self._process is not None:
+                self._process.cancel()
             self._show("disabled", DISABLED)
         else:
             self.refresh()
@@ -91,17 +95,18 @@ class GithubIntegrationBridge(QObject):
         job: Future[tuple[str, str]] = Future()
         self._job = job
         root = self._root
+        process = self._process = ProbeProcess()
 
         def run() -> None:
             try:
-                job.set_result(probe_github(root))
+                job.set_result(probe_github(root, process))
             except Exception:
                 job.set_result(("unavailable", "无法核对 GitHub 连接；本地功能照常。"))
 
         try:
             Thread(target=run, name="cockpit-github-check", daemon=True).start()
         except RuntimeError:
-            self._job = None
+            self._job = self._process = None
             self._show("unavailable", "无法启动 GitHub 连接检查；本地功能照常。")
             return
         self._timer.start()
@@ -110,7 +115,7 @@ class GithubIntegrationBridge(QObject):
         if self._job is None or not self._job.done():
             return
         result = self._job.result()
-        self._job = None
+        self._job = self._process = None
         self._timer.stop()
         stale, self._stale = self._stale, False
         if self._closed or not self._enabled:
@@ -121,7 +126,12 @@ class GithubIntegrationBridge(QObject):
             self._last_checked = datetime.now().strftime("%H:%M:%S")
             self._show(*result)
 
+    def pending(self) -> bool:
+        return self._job is not None and not self._job.done()
+
     def close(self) -> None:
         self._closed = True
         self._retry.stop()
         self._timer.stop()
+        if self._process is not None:
+            self._process.cancel()

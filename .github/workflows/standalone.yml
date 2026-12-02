@@ -10,6 +10,25 @@ concurrency:
   group: standalone-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  windows-runner-only-diagnostic:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'codex/optional-github'
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Identify the sole unattributed scheduler trigger change without the product
+        shell: pwsh
+        run: |
+          ./tests/windows_runner_task_control.ps1 -Report "$env:RUNNER_TEMP/runner-task-control.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runner-task-control-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/runner-task-control.json
+          if-no-files-found: error
+          retention-days: 7
   windows-installed-wheel:
     runs-on: windows-latest
     timeout-minutes: 25
