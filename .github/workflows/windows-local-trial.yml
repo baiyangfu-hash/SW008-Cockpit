@@ -67,7 +67,7 @@ jobs:
           Copy-Item -LiteralPath $wheel.FullName,'requirements/windows-py312.txt' -Destination $wheelDir
           Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $bundle
           $zip = Join-Path $out 'SW008-Cockpit-Windows-x64.zip'
-          tar.exe -a -cf $zip -C $root SW008-Cockpit-Trial
+          python -I -m zipfile -c $zip $bundle
           if ($LASTEXITCODE -ne 0) { throw "Archive failed ($LASTEXITCODE)" }
           $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
           @("$hash  SW008-Cockpit-Windows-x64.zip", "$env:WHEEL_SHA256  SW008-Cockpit-Trial/wheel/$($wheel.Name)") |
@@ -94,7 +94,7 @@ jobs:
           $second = Join-Path $env:RUNNER_TEMP '试用 B'
           foreach ($target in $first,$second) {
             New-Item -ItemType Directory -Path $target | Out-Null
-            tar.exe -xf $zip -C $target
+            python -I -m zipfile -e $zip $target
             if ($LASTEXITCODE -ne 0) { throw "Extraction failed ($LASTEXITCODE)" }
           }
           ./packaging/windows/verify.ps1 -Bundle "$first/SW008-Cockpit-Trial" -SecondBundle "$second/SW008-Cockpit-Trial" -Evidence "$out/acceptance"
