@@ -199,10 +199,12 @@ def rows(root: Path, change: str) -> dict:
 
 def execute(console: Path, evidence: dict) -> None:
     from auto_pm.application.core import release_deploy_check as check
+    from auto_pm.application.core.github_integration import save_github_enabled
 
     with tempfile.TemporaryDirectory(prefix="c6-") as scratch:
         f = FIXTURE["create_fixture"](Path(scratch) / "control")
         root = f["root"]
+        save_github_enabled(root, True)
         container = root / check.CONTAINER
         os.environ["AUTO_PM_AUDIT_DIR"] = str(root / ".auto-pm" / "synthetic-audit")
         baseline = root / ".auto-pm" / "synthetic-baseline.json"

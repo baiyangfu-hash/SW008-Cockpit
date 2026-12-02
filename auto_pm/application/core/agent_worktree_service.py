@@ -31,6 +31,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.contracts.intake import NOTE_ACTOR_NO_MARKER, NOTE_ACTOR_UNKNOWN
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
@@ -133,8 +134,6 @@ RUN_PLAN_NAME = re.compile(r"^run-plan-[0-9a-f]{16}$")
 TERMINAL_RUN_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 MAIN_REF = "refs/remotes/origin/main"
 LOCAL_MAIN_REF = "refs/heads/main"
-_GITHUB_MODE_PATH = Path(".auto-pm") / "reports" / "local_merge" / "github_mode.json"
-_GITHUB_MODE_OFF = "关"
 _STATIONS_LOCK_SECONDS = 60.0  # 等别的对话开/收工位的最长时间
 # WS-001 / problem pool item 33 rule 4: at most this many directories under ``.auto-pm/worktrees`` at one time.
 # Counted by directory, not by roster: the unregistered shells and ``m3-*`` leftovers are exactly what piles up.
@@ -1836,13 +1835,7 @@ class AgentWorktreeService:
         return ""
 
     def _github_off(self) -> bool:
-        """本机 GitHub 档设为“关”时（GH-001，卡 311）不碰网络：open/close/sweep/make-room 自动免 fetch。"""
-        path = self._root / _GITHUB_MODE_PATH
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            return False
-        return isinstance(data, dict) and data.get("mode") == _GITHUB_MODE_OFF
+        return not github_enabled(self._root)
 
     def _ref_exists(self, ref: str) -> bool:
         return self._git("show-ref", "--verify", "--quiet", ref).returncode == 0

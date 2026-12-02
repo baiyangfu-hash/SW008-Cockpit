@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Protocol
 
+from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.application.core.gate_precheck_service import PrecheckService
 from auto_pm.application.core.gate_run_service import (
     ENV_ALLOW,
@@ -476,8 +477,7 @@ class GitHubGateExecutor:
         return True, ""
 
     def _disabled(self) -> bool:
-        path = self.root / ".auto-pm/reports/local_merge/github_mode.json"
-        return path.is_file() and _json_file(path).get("mode") == "关"
+        return not github_enabled(self.root)
 
     def _repo(self) -> str:
         remote = git(self.root, "remote", "get-url", "origin").removesuffix(".git")
@@ -580,7 +580,7 @@ class GitHubGateExecutor:
 
     def inspect(self, attempt: GateAttempt, candidate: GateCandidate) -> Observation:
         if self._disabled():
-            return Observation(attempt.state, detail="GitHub 档位为关，保留现有执行状态")
+            return Observation(attempt.state, attempt.handle, attempt.detail)
         try:
             run = self._find(attempt, candidate)
             if run is None:

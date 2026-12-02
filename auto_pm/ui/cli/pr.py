@@ -15,6 +15,7 @@ from rich.console import Console
 
 from auto_pm.app_context import AppContext
 from auto_pm.application.core.agent_worktree_service import AgentWorktreeError, AgentWorktreeService
+from auto_pm.application.core.github_integration import DISABLED, github_enabled
 from auto_pm.application.core.pr_open_service import PrOpenRefusedError, PrOpenService
 from auto_pm.application.core.pr_ready_service import PrReadyService, render
 from auto_pm.application.core.pr_settle_service import PrSettleError, PrSettleService
@@ -72,6 +73,9 @@ def open_cmd(
         require_runtime_identity_for_workspace(ctx)
     app_ctx: AppContext = ctx.obj
     root = app_ctx.control_root or app_ctx.workspace_root or os.getcwd()
+    enabled = github_enabled(root)
+    if not dry_run and not enabled:
+        raise click.ClickException(DISABLED)
     try:
         service = PrOpenService(root)
         agent = resolve_station_name(AgentWorktreeService(root, measure_size=False), agent)
@@ -83,7 +87,7 @@ def open_cmd(
             safety_circuit=safety_circuit,
             title=title,
             sweep=sweep,
-            fetch=not no_fetch,
+            fetch=enabled and not no_fetch,
         )
     except AgentWorktreeError as error:
         _fail(error)
@@ -124,6 +128,8 @@ def ready_cmd(ctx: click.Context, number: int, repo: str | None, reports_dirs: t
     """合并前放行检查（只读）：审计报告、必过检查、safety-zone、安全签字；缺一条退出 1，不合并"""
     app_ctx: AppContext = ctx.obj
     root = Path(app_ctx.control_root or app_ctx.workspace_root or os.getcwd())
+    if not github_enabled(root):
+        raise click.ClickException(DISABLED)
     dirs = (root / "reviews", *reports_dirs)
     try:
         report = PrReadyService(root, report_dirs=dirs, repo=repo).check(number)

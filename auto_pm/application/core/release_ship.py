@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from auto_pm.application.core import release_deploy_check as check
+from auto_pm.application.core.github_integration import DISABLED
 from auto_pm.application.core import release_ops as ops
 
 CANDIDATES_DIR = Path(".auto-pm") / "release-candidates"
@@ -246,7 +247,7 @@ def ship(
     root: Path,
     commit_spec: str,
     *,
-    github: GitHubPort,
+    github: GitHubPort | None,
     confirm_ref: str = "",
     approver: str = "",
     deploy: Callable[..., Any] | None = None,
@@ -257,21 +258,19 @@ def ship(
     first = check.preflight(root, commit_spec)  # only to resolve the commit and the release id
     commit, release_id = first.commit, first.release_id
     active = _configured_release(root)
-    gate, verdict_path = (
-        _gate(root, commit, release_id, github)
-        if commit and release_id
-        else (
-            {
-                "state": "missing",
-                "run_id": None,
-                "run_url": "",
-                "verdict_path": "",
-                "verdict_sha256": "",
-                "detail": "提交认不出",
-            },
-            None,
-        )
-    )
+    if github is not None and commit and release_id:
+        gate, verdict_path = _gate(root, commit, release_id, github)
+    else:
+        reason = DISABLED if github is None else "提交认不出"
+        gate, verdict_path = {
+            "state": "disabled" if github is None else "missing",
+            "run_id": None,
+            "run_url": "",
+            "verdict_path": "",
+            "verdict_sha256": "",
+            "detail": reason,
+            "next_step": reason,
+        }, None
     audit, signoff_path = (
         _audit(root, release_id)
         if release_id

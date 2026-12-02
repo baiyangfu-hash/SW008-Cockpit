@@ -179,6 +179,10 @@ def test_native_maintenance_needs_exact_identity_leaf_and_audit(monkeypatch, cas
             [event],
         )
     if path == probe.SPP:
+        utc_base = new_time.removesuffix("+00:00")
+        assert accepted(update, [{**event, "new_start_boundary_sha256": probe.text_digest(utc_base + "Z")}])
+        for bad in (utc_base, utc_base + "+01:00", utc_base.replace("12:10:10", "12:10:11") + "Z"):
+            assert not accepted(update, [{**event, "new_start_boundary_sha256": probe.text_digest(bad)}])
         assert not accepted(update, [{**event, "window_seconds": 1}])
         earlier = old_time.replace("12:10:03", "12:10:01")
         earlier_row = {**original, "xml": xml.replace(old_time, earlier)}
