@@ -27,6 +27,7 @@ from auto_pm.contracts.continuity_resume import (
 from auto_pm.contracts.intake import IntakeNoteSummary, IntakeSummary
 from auto_pm.contracts.interlock_matrix import exit_hint
 from auto_pm.contracts.mission import Mission, MissionState
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
 from auto_pm.infrastructure.continuity_store import (
     LEASE_RENEWAL_RED_COUNT,
     ContinuityStore,
@@ -34,7 +35,9 @@ from auto_pm.infrastructure.continuity_store import (
 )
 from auto_pm.infrastructure.intake_store import IntakeStore
 
+from .approval_proof_service import ApprovalProofService
 from .stale_residue import classify_residue
+from .start_claim_review import unconfirmed_start_claim
 from .workspace_context_service import WorkspaceContextError, WorkspaceContextService
 
 
@@ -86,6 +89,7 @@ class ContinuityResumeService:
         work_candidates: tuple[WorkItem, ...] = ()
         run_candidates: tuple[ResumeRunCandidate, ...] = ()
         mission_candidates: tuple[Mission, ...] = ()
+        planning: tuple[PlanningWorkflowItem, ...] = ()
         db_exists = self._store.db_path.is_file()
         if db_exists:
             try:
@@ -236,7 +240,15 @@ class ContinuityResumeService:
             # nothing here opens or creates the store.
             # D-357: raw notes take over this one state only (somebody already said what they want; triage it first).
             # Every other state keeps its own next action; the ``notes`` block is reported in all of them.
-            next_action = "USE_INBOX" if notes.is_empty else "TRIAGE_NOTES"
+            if db_exists:
+                try:
+                    planning = self._store.list_planning_workflow(context.subject_project_id)
+                except (ContinuityStoreError, ValueError) as error:
+                    raise ContinuityResumeError(f"无法安全读取规划进度: {error}") from error
+            if planning:
+                next_action = planning[0].next_action if len(planning) == 1 else "CHOOSE_PLANNING_REQUEST"
+            else:
+                next_action = "USE_INBOX" if notes.is_empty else "TRIAGE_NOTES"
         if conflicts == ["LEASE_EXPIRED"]:
             # 只有租约过期这一个冲突时的出口是回收（continuity run reclaim）：申请人必须换一个名字（原持有者续租被拒、
             # 自己回收自己也被拒），原持有者进程判不出时还须用户本人 pm sign-risk 签字。settle-expired 要另开恢复
@@ -244,6 +256,19 @@ class ContinuityResumeService:
             next_action = "RECLAIM_EXPIRED_RUN"
         elif conflicts:
             next_action = ""
+        start_claim_review = None
+        if next_action == "START_RUN" and run is not None:
+            try:
+                start_claim_review = unconfirmed_start_claim(self._store.list_run_activities(run.run_id))
+            except (ContinuityStoreError, ValueError) as error:
+                raise ContinuityResumeError(f"无法核验执行启动记录: {error}") from error
+            if start_claim_review is not None:
+                next_action = start_claim_review.action
+        human_proof = (
+            ApprovalProofService(self._root).cockpit_readiness()
+            if next_action == "AWAIT_USER_ACCEPTANCE" or any(item.actor == "human" for item in planning)
+            else None
+        )
         read_set = tuple(item.path for item in context.read_set) + (
             (str(self._store.db_path),) if db_exists else ()
         )
@@ -262,6 +287,12 @@ class ContinuityResumeService:
             "lease": lease_view.model_dump(mode="json") if lease_view else None,
             "conflicts": conflicts,
         }
+        if start_claim_review is not None:
+            seed["start_claim_review"] = start_claim_review.model_dump(mode="json")
+        if human_proof is not None:
+            seed["human_proof"] = human_proof.model_dump(mode="json")
+        if planning:
+            seed["planning_workflow"] = [item.model_dump(mode="json") for item in planning]
         if not intake.is_empty:
             seed["intake"] = intake.model_dump(mode="json")
         if not notes.is_empty:  # a project without raw notes keeps the evidence_id it had before D-357
@@ -296,6 +327,9 @@ class ContinuityResumeService:
             read_set=read_set,
             intake=intake,
             notes=notes,
+            planning_workflow=planning,
+            human_proof=human_proof,
+            start_claim_review=start_claim_review,
             evidence_id=f"RESUME-{digest[:16].upper()}",
         )
 

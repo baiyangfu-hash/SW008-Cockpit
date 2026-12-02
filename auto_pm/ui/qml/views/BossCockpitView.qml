@@ -15,6 +15,7 @@ Item {
     property var startBusyByMission: ({})
     property var closeBusyByMission: ({})
     property var pendingCards: []
+    property var planningWorkflow: []
     property var boards: []
     property var approveBusyByRequest: ({})
     property string statusMessage: ""
@@ -25,9 +26,9 @@ Item {
     signal draftInputChanged()
     signal evidenceRequested(string projectId)
     signal startConfirmed(string missionId)
-    signal acceptanceConfirmed(string missionId)
+    signal acceptanceConfirmed(string missionId, bool pinRequired)
     signal syncRetryRequested(string missionId)
-    signal scopeApprovalConfirmed(string requestId, string planHash)
+    signal scopeApprovalConfirmed(string requestId, string planHash, bool pinRequired)
     signal actionAlertDismissed()
 
     function isStartBusy(missionId) {
@@ -82,11 +83,10 @@ Item {
         approveBusyByRequest = next
     }
 
-    function requestScopeApproval(requestId, planHash) {
+    function requestScopeApproval(requestId, planHash, pinRequired) {
         if (!requestId || !planHash || isApproveBusy(requestId))
             return
-        setApproveBusy(requestId, true)
-        scopeApprovalConfirmed(requestId, planHash)
+        scopeApprovalConfirmed(requestId, planHash, pinRequired)
     }
 
     // An approved card leaves the pending list with the next snapshot; until then it stays busy so that
@@ -249,12 +249,26 @@ Item {
             }
 
             Repeater {
+                model: root.planningWorkflow.filter(function(item) { return item.revision === 0 })
+                delegate: Text {
+                    objectName: "savedPlanningDraftRow"
+                    Layout.fillWidth: true
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontSizeSm
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: modelData.project_id + " · " + modelData.objective
+                          + "\n待 Agent 编制范围 · " + modelData.request_id
+                }
+            }
+
+            Repeater {
                 model: root.pendingCards
                 delegate: Components.PendingScopeCard {
                     Layout.fillWidth: true
                     card: modelData
                     busy: root.isApproveBusy(modelData.request_id)
-                    onApproveRequested: root.requestScopeApproval(modelData.request_id, modelData.plan_hash)
+                    onApproveRequested: root.requestScopeApproval(modelData.request_id, modelData.plan_hash, modelData.approval_pin_required === true)
                 }
             }
 
@@ -281,7 +295,7 @@ Item {
                         card: modelData
                         busy: root.isStartBusy(modelData.mission_id)
                         onStartConfirmed: root.requestStart(modelData.mission_id)
-                        onAcceptanceConfirmed: root.acceptanceConfirmed(modelData.mission_id)
+                        onAcceptanceConfirmed: root.acceptanceConfirmed(modelData.mission_id, modelData.acceptance_pin_required === true)
                     }
                     Text {
                         visible: modelData.completion_state === "PENDING_SYNC"

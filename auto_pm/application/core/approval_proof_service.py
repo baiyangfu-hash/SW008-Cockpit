@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from auto_pm.contracts.planning_workflow import HumanProofReadiness
 from auto_pm.infrastructure.git_timeout import run_git_bounded
 
 REGISTRY_RELATIVE_PATH = "SYS-2026-001_WorkspaceGovernance/approvers.json"
@@ -259,6 +260,15 @@ class ApprovalProofService:
             env=environment,
         )
 
+    def cockpit_readiness(self) -> HumanProofReadiness:
+        """Disclose where the user can act, never a verifier, PIN or approval reference."""
+        keys, problem = self.committed_state()
+        if problem:
+            return HumanProofReadiness(status="BLOCKED", reason="无法核验批准口令配置，暂不能确认；请交 PM 排查。")
+        if keys is not None:
+            return HumanProofReadiness(status="PIN_REQUIRED", reason="已启用批准口令，须由本人输入。")
+        return HumanProofReadiness(status="LEGACY_CONFIRMATION")
+
     def enforced(self) -> bool:
         return self.committed_keys() is not None
 
@@ -285,8 +295,8 @@ class ApprovalProofService:
         self._refuse_when_locked(moment)
         if not pin:
             raise ApprovalProofError(
-                "已启用批准口令：这一步必须由用户本人在终端输入批准口令"
-                "（批准范围用 main.py pm approve，最终验收用 main.py pm accept，命令会提示输入；驾驶舱界面暂不能输入口令）。"
+                "已启用批准口令：这一步必须由用户本人输入批准口令"
+                "（批准范围用 main.py pm approve，最终验收用 main.py pm accept，命令或驾驶舱会提示输入）。"
                 "agent 不得索要或代填口令"
             )
         for key in keys:

@@ -6,7 +6,7 @@ import hmac
 import json
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
@@ -110,6 +110,65 @@ def _plain_error(error: BaseException) -> str:
 @click.group(name="pm")
 def pm_group() -> None:
     """面向用户的 PM 门面：计划、确认、执行、恢复与验收。"""
+
+
+@pm_group.command(name="catalog")
+@click.argument("path", nargs=-1)
+@click.pass_context
+def catalog_pm(ctx: click.Context, path: tuple[str, ...]) -> None:
+    """输出当前构建的命令与参数目录（JSON），不执行被查询的命令。
+
+    例如：auto-pm pm catalog pm plan。列出语法不代表当前状态允许执行；
+    项目状态与下一步请查询 pm orient --json。
+    """
+    def children(parent: click.Context) -> list[tuple[str, click.Command]]:
+        if not isinstance(parent.command, click.Group):
+            return []
+        commands = []
+        for name in parent.command.list_commands(parent):
+            child = parent.command.get_command(parent, name)
+            if child is not None and not child.hidden:
+                commands.append((name, child))
+        return commands
+
+    def describe(current: click.Context, parts: tuple[str, ...]) -> Iterator[dict[str, Any]]:
+        command = current.command
+        if parts:
+            yield {
+                "path": parts,
+                "description": command.help or "",
+                "deprecated": command.deprecated,
+                "parameters": [
+                    {
+                        "name": param.name,
+                        "kind": "option" if isinstance(param, click.Option) else "argument",
+                        "flags": param.opts + param.secondary_opts if isinstance(param, click.Option) else [],
+                        "required": param.required,
+                        "repeatable": param.multiple or param.nargs == -1,
+                        "nargs": param.nargs,
+                        "takes_value": not (isinstance(param, click.Option) and param.is_flag),
+                        "type": param.type.name,
+                        "choices": [str(x) for x in param.type.choices] if isinstance(param.type, click.Choice) else [],
+                        "help": param.help if isinstance(param, click.Option) else "",
+                    }
+                    for param in command.params
+                    if not (isinstance(param, click.Option) and param.hidden)
+                ],
+            }
+        for name, child in children(current):
+            yield from describe(click.Context(child, info_name=name, parent=current), (*parts, name))
+
+    selected = ctx.find_root()
+    for segment in path:
+        child = dict(children(selected)).get(segment)
+        if child is None:
+            raise click.ClickException(f"目录没有这个命令路径: {' '.join(path)}")
+        selected = click.Context(child, info_name=segment, parent=selected)
+    click.echo(json.dumps({
+        "schema_version": "cli-syntax-catalog.v1",
+        "state_query": ["pm", "orient", "--json"],
+        "commands": list(describe(selected, path)),
+    }, ensure_ascii=False, indent=2))
 
 
 def _facade(ctx: click.Context) -> PmFacadeService:
@@ -1597,6 +1656,18 @@ def _echo_resume_text(payload: ContinuityResume) -> None:
     for other in payload.mission_candidates:
         click.echo(f"其他开着的卡: {other.mission_id} [{other.state.value}] {other.title}")
     click.echo(f"下一合法动作: {payload.next_legal_action or '-'}")
+    if payload.start_claim_review:
+        review = payload.start_claim_review
+        click.echo(f"启动待核对: {review.run_id} | {review.reason}")
+    if payload.human_proof and payload.human_proof.reason:
+        click.echo(f"人工确认: {payload.human_proof.reason}")
+    for item in payload.planning_workflow:
+        click.echo(
+            f"规划: {item.request_id} [{item.actor}: {item.next_action}] "
+            f"修订 {item.revision} | {item.plan_hash or '-'}"
+        )
+        if item.command_help:
+            click.echo(f"命令发现: auto-pm {' '.join(item.command_help)} --help")
     for conflict in payload.conflicts:
         click.echo(f"冲突: {conflict}")
     for hint in payload.exit_hints:

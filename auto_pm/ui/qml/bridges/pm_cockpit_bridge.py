@@ -63,10 +63,11 @@ class _StartWorker(QRunnable):
 class _ApproveStartWorker(QRunnable):
     """Approve one pending scope card and start it, off the QML main thread (one user click)."""
 
-    def __init__(self, request_id: str, plan_hash: str, service: PmCockpitService) -> None:
+    def __init__(self, request_id: str, plan_hash: str, service: PmCockpitService, approval_pin: str = "") -> None:
         super().__init__()
         self._request_id = request_id
         self._plan_hash = plan_hash
+        self._approval_pin = approval_pin
         self._service = service
         self.setAutoDelete(False)
         self.result: tuple[bool, str] | None = None
@@ -76,7 +77,13 @@ class _ApproveStartWorker(QRunnable):
         approved = False
         try:
             try:
-                approval = self._service.approve_scope(self._request_id, self._plan_hash)
+                pin, self._approval_pin = self._approval_pin, ""
+                try:
+                    approval = self._service.approve_scope(
+                        self._request_id, self._plan_hash, **({"approval_pin": pin} if pin else {}),
+                    )
+                finally:
+                    pin = ""
             except PmCockpitError as error:
                 self.result = (False, str(error) or "范围未能批准，已保留现场。")
                 return
@@ -420,7 +427,8 @@ class PmCockpitBridge(QObject):
         }
 
     @Slot(str, str, result="QVariant")
-    def approveScopeAndStart(self, request_id: str, plan_hash: str) -> dict[str, Any]:
+    @Slot(str, str, str, result="QVariant")
+    def approveScopeAndStart(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
         """Queue the user's single approve-and-start click; replays of the same card are refused."""
         request_id, plan_hash = request_id.strip(), plan_hash.strip()
         if not request_id or not plan_hash:
@@ -429,7 +437,7 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._approve_workers:
             return {"accepted": False, "busy": True, "message": "正在批准并启动，请勿重复操作。"}
-        worker = _ApproveStartWorker(request_id, plan_hash, self._service)
+        worker = _ApproveStartWorker(request_id, plan_hash, self._service, approval_pin)
         self._approve_workers[request_id] = worker
         try:
             self._thread_pool.start(worker)
@@ -441,11 +449,12 @@ class PmCockpitBridge(QObject):
         return {"accepted": True, "busy": True, "message": "已提交批准，正在后台批准并启动。"}
 
     @Slot(str, result="QVariant")
-    def confirmAcceptance(self, mission_id: str) -> dict[str, Any]:
+    @Slot(str, str, result="QVariant")
+    def confirmAcceptance(self, mission_id: str, approval_pin: str = "") -> dict[str, Any]:
         """Apply one explicit final acceptance, then close it out in the background."""
         if self._closing or not self._snapshot_delivery_enabled:
             return {"success": False, "message": "驾驶舱正在关闭。", "closing": False}
-        result = self._confirmation_result("acceptance", mission_id)
+        result = self._confirmation_result("acceptance", mission_id, approval_pin=approval_pin)
         queued = result["success"] and bool(self._queue_closure(mission_id.strip())["accepted"])
         return {**result, "closing": queued}
 
@@ -476,14 +485,14 @@ class PmCockpitBridge(QObject):
             self._close_poll_timer.start()
         return {"accepted": True, "busy": True, "message": "已提交收尾请求，正在后台同步。"}
 
-    def _confirmation_result(self, action: str, mission_id: str) -> dict[str, Any]:
+    def _confirmation_result(self, action: str, mission_id: str, *, approval_pin: str = "") -> dict[str, Any]:
         if not mission_id.strip():
             return {"success": False, "message": "未找到可确认的需求。"}
         try:
             card = (
                 self._service.confirm_start(mission_id)
                 if action == "start"
-                else self._service.confirm_acceptance(mission_id)
+                else self._service.confirm_acceptance(mission_id, **({"approval_pin": approval_pin} if approval_pin else {}))
             )
         except PmCockpitError as error:
             return {"success": False, "message": str(error)}

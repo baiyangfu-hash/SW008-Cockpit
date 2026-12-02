@@ -15,6 +15,7 @@ from auto_pm.contracts.execution_adapter import (
     ExecutionActivityStage,
     ExecutionFailureCode,
 )
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
 
 
 class CockpitUserAction(StrEnum):
@@ -101,6 +102,7 @@ class PmCockpitProjectCard(BaseModel):
     current_owner: str
     next_user_action: str
     user_action: CockpitUserAction = CockpitUserAction.NONE
+    acceptance_pin_required: bool = False
     completion_state: PmCockpitCompletionState = PmCockpitCompletionState.NOT_STARTED
     completion_note: str = Field(default="", max_length=200)
 
@@ -190,6 +192,7 @@ class PmCockpitPendingScopeCard(BaseModel):
     submitted_at: str = Field(min_length=1)
     approver: str = ""
     can_approve: bool
+    approval_pin_required: bool = False
     approve_blocked_reason: str = Field(default="", max_length=200)
 
     @model_validator(mode="after")
@@ -237,5 +240,6 @@ class PmCockpitSnapshot(BaseModel):
     projects: tuple[PmCockpitProjectCard, ...]
     activities: tuple[PmCockpitActivity, ...] = ()
     pending_cards: tuple[PmCockpitPendingScopeCard, ...] = ()
+    planning_workflow: tuple[PlanningWorkflowItem, ...] = ()
     boards: tuple[PmCockpitMissionBoard, ...] = ()
     notices: tuple[str, ...] = ()

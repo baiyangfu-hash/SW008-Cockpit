@@ -1,0 +1,44 @@
+"""Read-only planning stage shared by the GUI and the agent CLI."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict
+
+
+class HumanProofReadiness(BaseModel):
+    """Configuration status only; never proof that an action is authorized."""
+
+    model_config = ConfigDict(frozen=True)
+
+    status: Literal["LEGACY_CONFIRMATION", "PIN_REQUIRED", "BLOCKED"]
+    reason: str = ""
+
+
+class StartClaimReview(BaseModel):
+    """A no-retry review, never an execution grant or proof a process is alive."""
+
+    model_config = ConfigDict(frozen=True)
+
+    run_id: str
+    operation_id: str
+    event_id: str
+    action: Literal["REVIEW_UNCONFIRMED_START"] = "REVIEW_UNCONFIRMED_START"
+    reason: str = "已记录启动请求，但未确认进程已启动。请先核对，避免重复执行。"
+
+
+class PlanningWorkflowItem(BaseModel):
+    """An existing request, never an approval or an execution grant."""
+
+    model_config = ConfigDict(frozen=True)
+
+    project_id: str
+    request_id: str
+    objective: str
+    revision: int
+    plan_hash: str
+    next_action: Literal["PREPARE_SCOPE", "AWAIT_HUMAN_SCOPE_REVIEW"]
+    actor: Literal["agent", "human"]
+    # An entry point for discovery, not a runnable command or an authorization.
+    command_help: tuple[str, ...] = ()

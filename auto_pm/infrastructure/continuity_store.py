@@ -72,6 +72,7 @@ from auto_pm.contracts.mission import (
     user_evidence_problem,
 )
 from auto_pm.contracts.orchestration import OrchestrationOutcome
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
 from auto_pm.contracts.pm_facade import (
     PlanningDraft,
     PlanningDraftOverview,
@@ -2029,29 +2030,68 @@ class ContinuityStore:
         )
         return revision
 
+    def list_planning_workflow(self, subject_project_id: str) -> tuple[PlanningWorkflowItem, ...]:
+        """Read both pre-approval stages from the same immutable ledger snapshot."""
+        with self._read_connection() as conn:
+            if not self._table_exists(conn, "planning_drafts"):
+                return ()
+            submitted = self._pending_planning_cards(conn, subject_project_id)
+            has_cards = self._table_exists(conn, "planning_scope_cards")
+            unsubmitted_only = (
+                "AND NOT EXISTS (SELECT 1 FROM planning_scope_cards c WHERE c.request_id=d.request_id)"
+            ) if has_cards else ""
+            rows = conn.execute(
+                f"""SELECT d.* FROM planning_drafts d
+                WHERE d.subject_project_id=? AND NOT EXISTS (
+                    SELECT 1 FROM planning_draft_decision_bindings b WHERE b.request_id=d.request_id
+                ) {unsubmitted_only} ORDER BY d.created_at, d.request_id""",
+                (subject_project_id,),
+            ).fetchall()
+            drafts = (
+                PlanningWorkflowItem(
+                    project_id=draft.subject_project_id, request_id=draft.request_id, objective=draft.objective,
+                    revision=0, plan_hash="", next_action="PREPARE_SCOPE",
+                    actor="agent", command_help=("pm", "plan"),
+                )
+                for draft in (self._planning_draft_from_row(row) for row in rows)
+            )
+            reviews = (
+                PlanningWorkflowItem(
+                    project_id=subject_project_id, request_id=item.card.request_id, objective=item.objective,
+                    revision=item.revision, plan_hash=item.card.plan_hash,
+                    next_action="AWAIT_HUMAN_SCOPE_REVIEW", actor="human",
+                )
+                for item in submitted
+            )
+            return (*drafts, *reviews)
+
     def list_pending_planning_scope_cards(
         self, subject_project_id: str
     ) -> tuple[SubmittedPlanningScopeCard, ...]:
         """List the newest scope card of every not yet approved request of one project."""
-
         with self._read_connection() as conn:
-            if not self._table_exists(conn, "planning_scope_cards"):
-                return ()
-            rows = conn.execute(
-                """SELECT c.* FROM planning_scope_cards c
-                JOIN planning_drafts d ON d.request_id = c.request_id
-                WHERE d.subject_project_id=?
-                AND c.revision = (SELECT MAX(revision) FROM planning_scope_cards
-                                  WHERE request_id = c.request_id)
-                AND NOT EXISTS (SELECT 1 FROM planning_draft_decision_bindings b
-                                WHERE b.request_id = c.request_id)
-                ORDER BY c.created_at, c.request_id""",
-                (subject_project_id,),
-            ).fetchall()
-            return tuple(
-                self._submitted_planning_scope_card(conn, row, latest_revision=int(row["revision"]))
-                for row in rows
-            )
+            return self._pending_planning_cards(conn, subject_project_id)
+
+    def _pending_planning_cards(
+        self, conn: sqlite3.Connection, subject_project_id: str
+    ) -> tuple[SubmittedPlanningScopeCard, ...]:
+        if not self._table_exists(conn, "planning_scope_cards"):
+            return ()
+        rows = conn.execute(
+            """SELECT c.* FROM planning_scope_cards c
+            JOIN planning_drafts d ON d.request_id = c.request_id
+            WHERE d.subject_project_id=?
+            AND c.revision = (SELECT MAX(revision) FROM planning_scope_cards
+                              WHERE request_id = c.request_id)
+            AND NOT EXISTS (SELECT 1 FROM planning_draft_decision_bindings b
+                            WHERE b.request_id = c.request_id)
+            ORDER BY c.created_at, c.request_id""",
+            (subject_project_id,),
+        ).fetchall()
+        return tuple(
+            self._submitted_planning_scope_card(conn, row, latest_revision=int(row["revision"]))
+            for row in rows
+        )
 
     def get_submitted_planning_scope_card(
         self, request_id: str, plan_hash: str

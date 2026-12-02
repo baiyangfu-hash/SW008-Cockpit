@@ -10,6 +10,11 @@ from auto_pm.contracts.continuity import CheckpointItem, RunItem, WorkItem
 from auto_pm.contracts.continuity_query import ContinuityQuery, plain_payload, validation_summary
 from auto_pm.contracts.intake import IntakeNoteSummary, IntakeSummary
 from auto_pm.contracts.mission import Mission
+from auto_pm.contracts.planning_workflow import (
+    HumanProofReadiness,
+    PlanningWorkflowItem,
+    StartClaimReview,
+)
 from auto_pm.contracts.workspace_context import WorkspaceContext
 
 
@@ -76,6 +81,9 @@ class ContinuityResume(BaseModel):
     # D-357: raw notes waiting for triage.  A top-level block (this model does not forbid extras), never a field of ``intake``:
     # ``IntakeSummary`` forbids extras, so an older release would refuse the whole answer.
     notes: IntakeNoteSummary = Field(default_factory=IntakeNoteSummary)
+    planning_workflow: tuple[PlanningWorkflowItem, ...] = ()
+    human_proof: HumanProofReadiness | None = None
+    start_claim_review: StartClaimReview | None = None
     evidence_id: str
     query: ContinuityQuery | None = None
 
