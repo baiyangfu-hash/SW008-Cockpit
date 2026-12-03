@@ -8523,8 +8523,6 @@ class ContinuityStore:
     # ---- TD-071: park / unpark (one ACTIVE Mission per project, the others put down with a checkpoint) ----
 
     _PARKABLE_MISSION_STATES = frozenset({MissionState.ACTIVE, MissionState.BLOCKED})
-    # VERIFYING is parkable (D5): a card stuck in verification must be able to put the key down; the Run goes
-    # to BLOCKED and ``unpark`` brings it back as RUNNING, so it is verified afresh.
     _PARKABLE_RUN_STATES = frozenset({RunState.RUNNING, RunState.BLOCKED, RunState.VERIFYING})
 
     def _validated_park_paths(self, raw: object, *, label: str) -> tuple[str, ...]:
@@ -8659,7 +8657,7 @@ class ContinuityStore:
 
         Checks the caller still holds the Run's lease, writes a park checkpoint (where it got to and
         what is next), fences the lease with ``PARKED:`` (row kept, expiry untouched), moves the Run
-        RUNNING -> BLOCKED and the Mission to PARKED, and records one open ``run_parks`` row.  Any
+        to BLOCKED and the Mission to the requested stop state, and records one open ``run_parks`` row.  Any
         failure writes nothing.
         """
 
@@ -8868,6 +8866,32 @@ class ContinuityStore:
             # Built inside the transaction, so a bad row rolls the whole park back.
             return self._get_mission_park(conn, park_id)
 
+    @classmethod
+    def _state_after_unpark(
+        cls, conn: sqlite3.Connection, *, run_id: str, run_version: int, park_id: str,
+    ) -> RunState:
+        row = conn.execute(
+            """SELECT * FROM events WHERE aggregate_type='run' AND aggregate_id=?
+            AND event_type='RUN_PARKED' ORDER BY rowid DESC LIMIT 1""",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ContinuityStoreError("缺少 Run 的搁着事件，无法恢复原阶段")
+        payload = cls._validated_event_payload(row, label="Run 搁着")
+        previous = payload.get("from_state")
+        if (
+            payload.get("schema_version") != "run-parked.v1"
+            or payload.get("run_id") != run_id
+            or payload.get("park_id") != park_id
+            or payload.get("new_state") != RunState.BLOCKED.value
+            or type(payload.get("result_version")) is not int
+            or payload["result_version"] != run_version
+            or not isinstance(previous, str)
+            or previous not in cls._PARKABLE_RUN_STATES
+        ):
+            raise ContinuityStoreError("Run 搁着事件与当前断点、版本或阶段不一致")
+        return RunState.VERIFYING if previous == RunState.VERIFYING.value else RunState.RUNNING
+
     def unpark_mission(
         self,
         *,
@@ -8886,8 +8910,8 @@ class ContinuityStore:
         Refuses unless the project has no other ACTIVE Mission and no other held lease, the
         Mission's authority is still current, and the worktree is exactly as the park checkpoint left
         it (same HEAD, same changed files).  Grants a new lease (a new epoch) to ``new_owner_id``,
-        who may differ from the one who parked it, moves Run BLOCKED -> RUNNING and Mission
-        PARKED -> ACTIVE, and closes the park record.  ``approval_evidence_ref`` points at the
+        who may differ from the one who parked it. A Run parked in VERIFYING resumes verification;
+        other Runs return to RUNNING. The Mission becomes ACTIVE and the park closes. ``approval_evidence_ref`` points at the
         user's own words and is recorded in the event.
         """
 
@@ -8956,6 +8980,9 @@ class ContinuityStore:
             run = self._get_run(conn, park.run_id)
             if run.state is not RunState.BLOCKED:
                 raise ContinuityStoreError(f"搁着的 Run 应为 BLOCKED（当前 {run.state.value}）")
+            restored_state = self._state_after_unpark(
+                conn, run_id=run.run_id, run_version=run.version, park_id=park.park_id,
+            )
             lease = self._get_lease(conn, run.run_id)
             if not lease.lease_token.startswith(PARKED_TOKEN_PREFIX):
                 raise ContinuityStoreError("搁着的 Run 租约没有处于摘牌状态（数据不一致）")
@@ -9017,7 +9044,7 @@ class ContinuityStore:
             cursor = conn.execute(
                 """UPDATE run_items SET state=?, version=version+1, updated_at=?
                 WHERE run_id=? AND version=?""",
-                (RunState.RUNNING.value, event_time, run.run_id, run.version),
+                (restored_state.value, event_time, run.run_id, run.version),
             )
             if cursor.rowcount != 1:
                 raise ContinuityStoreError("Run 不存在或版本冲突")
@@ -9031,7 +9058,7 @@ class ContinuityStore:
                     "park_id": park.park_id,
                     "from_owner": lease.owner_id,
                     "to_owner": new_owner_id,
-                    "new_state": RunState.RUNNING.value,
+                    "new_state": restored_state.value,
                     "result_version": run.version + 1,
                     "expires_at": new_expires,
                     # The lease version this grant produces: the new epoch (see _grant_epoch).

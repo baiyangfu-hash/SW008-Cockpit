@@ -1274,9 +1274,14 @@ class PmFacadeService:
         run = runs[0]
         try:
             owner_id = self._store.get_lease(run.run_id).owner_id
+            lease_epoch = self._store.get_grant_epoch(run.run_id)
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
         checkpoint_id = f"CP-{run.run_id}-VERIFY"
+        # A fresh lease after a park must produce evidence newer than the park checkpoint.
+        # Renewals keep their epoch, so retrying the same verification remains idempotent.
+        if lease_epoch > 1:
+            checkpoint_id += f"-E{lease_epoch}"
         try:
             collector = EvidenceCollectionService(self._workspace_root)
             # Same comparison as the acceptance gate, before anything is written.

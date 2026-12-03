@@ -14,6 +14,8 @@ from pathlib import Path
 
 import auto_pm
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.continuity_execution_service import ContinuityExecutionService
+from auto_pm.application.core.evidence_collection_service import EvidenceCollectionService
 from auto_pm.application.core.lease_handover_service import LeaseHandoverService
 from auto_pm.application.core.local_execution_orchestrator import LocalExecutionOrchestrator
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
@@ -222,9 +224,17 @@ def run(base: Path, scenario: str = "approve") -> None:
         # Re-open the installer-facing service after the actual process/dispatch ended.
         fresh = PmFacadeService(root, local_orchestrator=LocalExecutionOrchestrator(root, executor=clean_executor))
         if personal:
-            assert Path(store.get_run(receipt.run_id).worktree_path).is_relative_to(state)
+            run = store.get_run(receipt.run_id)
+            assert Path(run.worktree_path).is_relative_to(state)
             assert store.db_path.is_relative_to(state)
             owner = store.get_lease(receipt.run_id).owner_id
+            # Model an interruption after the quality checkpoint was persisted, before the
+            # Mission transitioned. This is genuine pre-park evidence for the same Run.
+            before_park = ContinuityExecutionService(root, store=store).append_verified_checkpoint(
+                checkpoint_id=f"CP-{run.run_id}-VERIFY", run_id=run.run_id, owner_id=owner,
+                lease_token=lease_token, project_root=Path(run.worktree_path),
+                profile=EvidenceCollectionService(root).checkpoint_profile_for_run(run),
+            )
             pause = MissionSwitchService(root).park(
                 mission_id=approved.mission_id, reason="synthetic offline interruption",
                 summary="one local edit is ready for verification", approval_pin=pin, lease_token=lease_token,
@@ -236,6 +246,8 @@ def run(base: Path, scenario: str = "approve") -> None:
             )
             assert restored.park.run_id == receipt.run_id and restored.park.checkpoint_id == pause.checkpoint_id
             assert restored.checkpoint_summary == "one local edit is ready for verification"
+            assert store.get_run(receipt.run_id).state.value == "VERIFYING"
+            assert store.latest_checkpoint(receipt.run_id).checkpoint_id == pause.checkpoint_id
             lease_token = LeaseHandoverService(root).token_for(receipt.run_id, owner)
             progress = json.loads(invoke("resume", PID, "--json"))
             assert progress["run"]["run_id"] == receipt.run_id
@@ -248,7 +260,12 @@ def run(base: Path, scenario: str = "approve") -> None:
         assert out.verified, reason
         assert out.run_id == receipt.run_id and launch_count.read_text() == "1"
         assert "1/1" in reason
-        assert store.latest_checkpoint(receipt.run_id) is not None
+        latest = store.latest_checkpoint(receipt.run_id)
+        assert latest is not None and latest.checkpoint_id == out.checkpoint_id
+        if personal:
+            assert latest.sequence > before_park.sequence
+            assert latest.checkpoint_id not in {pause.checkpoint_id, before_park.checkpoint_id}
+            assert len(latest.evidence) == 1
         try:
             fresh.accept(approved.mission_id, approval_pin="")
         except PmFacadeError as err:
