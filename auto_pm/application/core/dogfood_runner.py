@@ -12,7 +12,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from auto_pm.infrastructure.control_root_guard import managed_worktree_path
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
+from auto_pm.infrastructure.personal_planning import planning_record_path
 
 _VENV_TIMEOUT_SECONDS = 600.0
 
@@ -183,7 +185,7 @@ class DogfoodRunner:
     def write_report(self, report: dict[str, Any]) -> Path:
         """Write evidence to ignored runtime storage, never into a project ledger."""
         run_id = f"run-{datetime.now(UTC).strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
-        report_dir = self.workspace_root / ".auto-pm" / "reports" / "dogfood" / run_id
+        report_dir = planning_record_path(self.workspace_root, ".auto-pm", "reports", "dogfood", run_id)
         report_dir.mkdir(parents=True, exist_ok=True)
         report_path = report_dir / "isolation-review.json"
         temp_path = report_dir / f".{report_path.name}.{uuid.uuid4().hex}.tmp"
@@ -277,7 +279,7 @@ class DogfoodRunner:
         return str(environment)
 
     def _validate_candidate_location(self, candidate: Path) -> None:
-        worktree_root = (self.workspace_root / ".auto-pm" / "worktrees").resolve()
+        worktree_root = managed_worktree_path(self.workspace_root)
         try:
             candidate.relative_to(worktree_root)
         except ValueError as exc:

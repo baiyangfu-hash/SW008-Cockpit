@@ -10,6 +10,7 @@ Rectangle {
     property bool busy: false
     signal startConfirmed()
     signal acceptanceConfirmed()
+    signal recheckRequested()
 
     implicitHeight: content.implicitHeight + Theme.spacingLg * 2
     color: Theme.surface
@@ -34,7 +35,7 @@ Rectangle {
                 elide: Text.ElideRight
             }
             Text {
-                text: card && card.blocked ? "需要决策" : "已整理"
+                text: card && card.needs_policy_repair ? "待环境核查" : card && card.blocked ? "需要决策" : "已整理"
                 color: card && card.blocked ? Theme.error : Theme.success
                 font.pixelSize: Theme.fontSizeSm
             }
@@ -97,6 +98,15 @@ Rectangle {
             loading: root.busy
             Layout.alignment: Qt.AlignRight
             onClicked: root.acceptanceConfirmed()
+        }
+
+        PrimaryButton {
+            visible: !!card && !!card.mission_id && card.needs_policy_repair === true
+            objectName: "recheckAcceptanceButton"
+            text: "重新检查"
+            type: "secondary"
+            Layout.alignment: Qt.AlignRight
+            onClicked: root.recheckRequested()
         }
     }
 }

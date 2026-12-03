@@ -49,7 +49,7 @@ class IntakeStore(ContinuityStore):
 
     @contextmanager
     def _intake_transaction(self) -> Iterator[sqlite3.Connection]:
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
         with self._transaction() as conn:
             if not self._schema_versions(conn):
@@ -206,7 +206,7 @@ class IntakeStore(ContinuityStore):
     ) -> tuple[IntakeNote, ...]:
         """List the notes of one project in the order they were recorded.  Read-only: creates neither ledger nor table."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_notes"):
@@ -385,7 +385,7 @@ class IntakeStore(ContinuityStore):
     def get_item(self, item_id: str) -> IntakeItem:
         """Read one item by its identifier."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_items"):
@@ -402,7 +402,7 @@ class IntakeStore(ContinuityStore):
     ) -> tuple[IntakeItem, ...]:
         """List the items of one project in the order they were proposed."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_items"):
@@ -480,6 +480,14 @@ class IntakeStore(ContinuityStore):
             )
             return decided
 
+    def planning_kind_hint(self, request_id: str) -> IntakeKind | None:
+        if not self.ledger_exists():
+            return None
+        with self._read_connection() as conn:
+            if not self._table_exists(conn, "events"):
+                return None
+            return self._draft_kind_hint(conn, request_id)
+
     def resolve_planning_classification(
         self,
         request_id: str,
@@ -488,7 +496,7 @@ class IntakeStore(ContinuityStore):
         item_id: str = "",
     ) -> tuple[IntakeClassification | None, str]:
         """Read and validate a filing without creating a binding or consuming an item."""
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             if item_id:
                 raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
             return classification, ""
@@ -554,6 +562,10 @@ class IntakeStore(ContinuityStore):
                     f"只有已确认的条目可以转为计划，当前为 {item.status.value}"
                 )
             classification = item.classification
+        if classification is not None and self._table_exists(conn, "events"):
+            original_kind = self._draft_kind_hint(conn, request_id)
+            if original_kind is not None and original_kind is not classification.kind:
+                raise ContinuityStoreError("计划类型与用户保存的草稿类型不同")
         return classification, item_id
 
     def submit_classified_planning_scope_card(
@@ -674,7 +686,7 @@ class IntakeStore(ContinuityStore):
         the database file open. It creates nothing.
         """
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return None
         with self._transaction() as conn:
             if not self._table_exists(conn, "planning_draft_intake_bindings"):

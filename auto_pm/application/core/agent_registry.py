@@ -33,6 +33,7 @@ from auto_pm.infrastructure.continuity_store import (
     ContinuityStoreError,
 )
 from auto_pm.infrastructure.ledger_binding import BINDING_FILE
+from auto_pm.infrastructure.personal_workspace import personal_state_root, runtime_data_root
 
 # 小写字母开头，2～20 位小写字母和数字（不带横线：别名 ``<名字>-<6位十六进制>`` 才分得清基名）。
 NAME = re.compile(r"[a-z][a-z0-9]{1,19}")
@@ -118,7 +119,7 @@ class AgentRegistryStore(ContinuityStore):
 
     @contextmanager
     def _registry_transaction(self) -> Iterator[sqlite3.Connection]:
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise AgentRegistryError("本机账本还没有初始化（.auto-pm/continuity.db 不存在），没法登记；先在控制根初始化账本")
         with self._transaction() as conn:
             if not self._schema_versions(conn):
@@ -142,7 +143,7 @@ class AgentRegistryStore(ContinuityStore):
     def list_registrations(self, *, include_retired: bool = False) -> tuple[AgentRegistration, ...]:
         """登记过的 AI，按名字排。只读：不建账本也不建表；没有账本、没有表都是“一个也没登记”。"""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, TABLE):
@@ -220,7 +221,8 @@ def registered_roster(control_root: str | Path) -> dict[str, str]:
             continue
         break
     else:
-        return {}
+        if personal_state_root(root) is None:
+            return {}
     store = AgentRegistryStore(root)
     try:
         return {item.name: item.branch_prefix for item in store.list_registrations() if not name_problem(item.name)}
@@ -311,7 +313,7 @@ class AgentRegistryService:
         """``name`` 还在哪里用着（工位目录、有效占位）；没在用返回空串。占位表读不出来也算在用（失败关闭）。"""
 
         found: list[str] = []
-        folder = self._root / ".auto-pm" / "worktrees"
+        folder = runtime_data_root(self._root) / "worktrees"
         if folder.is_dir():
             shape = re.compile(rf"{re.escape(name)}(?:-[0-9a-f]{{6}})?")
             found += [f"工位 {child.name}" for child in sorted(folder.iterdir()) if child.is_dir() and shape.fullmatch(child.name)]

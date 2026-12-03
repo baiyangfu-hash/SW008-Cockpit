@@ -1,0 +1,14 @@
+_subdirectory: template
+project_id:
+  type: str
+project_name:
+  type: str
+description:
+  type: str
+  default: "{{ project_name }}"
+business_line:
+  type: str
+  default: SW
+version:
+  type: str
+  default: V1.0.0

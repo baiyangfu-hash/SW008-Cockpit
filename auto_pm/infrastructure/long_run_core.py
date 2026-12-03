@@ -683,7 +683,9 @@ def _abandon(run_dir: Path, reason: str, pids: list[int]) -> None:
 def run_directory(control_root: str | Path, name: str) -> Path:
     if NAME_RE.fullmatch(name) is None:
         raise LongRunError("任务名只能用字母、数字、点、下划线、连字符，且不超过 64 个字符")
-    return Path(control_root).resolve() / RUN_ROOT / name
+    from auto_pm.infrastructure.personal_workspace import runtime_data_root
+
+    return runtime_data_root(control_root) / "long-run" / name
 
 
 def _git_head(cwd: Path) -> str:

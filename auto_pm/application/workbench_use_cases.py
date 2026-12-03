@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Generic, TypeVar
 
+from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
 from auto_pm.application.core.protocols import (
     AssetSummaryServiceProtocol,
     DashboardServiceProtocol,
@@ -296,24 +297,24 @@ class WorkbenchUseCases:
             from auto_pm.application.core.constants import get_template_name
             from auto_pm.application.core.paths import (
                 ProjectDestinationError,
+                project_folder_name,
                 resolve_project_destination,
             )
 
             try:
                 dest_root = resolve_project_destination(self.project_service.workspace_root, stack, dest_dir or None)
+                project_dir = project_folder_name(project_id, project_name)
             except ProjectDestinationError as error:
                 return CommandOutcome(False, str(error))
-            project_dir = f"{project_id}_{project_name}"
             dest_path = os.path.abspath(os.path.join(dest_root, project_dir))
             if os.path.exists(dest_path):
                 return CommandOutcome(False, f"目标路径已存在: {dest_path}")
 
-            template_name = get_template_name(stack, mode if stack == "plc" else "")
+            template_name = get_template_name(stack, mode, available=self.template_service.list_templates())
             try:
                 business_line, _ = resolve_business_line(project_id, business_line or None)
             except InvalidBusinessLineError as error:
                 return CommandOutcome(False, str(error))
-            os.makedirs(dest_root, exist_ok=True)
             self.template_service.copy_template(
                 template_name,
                 dest_path,
@@ -332,7 +333,8 @@ class WorkbenchUseCases:
                     self.project_service.retrofit_project_by_path(dest_path)
                 except Exception:
                     pass
-            self.project_service.sync_to_cache(force_full=True)
+            if self.project_service.is_cache_available():
+                self.project_service.sync_to_cache(force_full=True)
             try:
                 from auto_pm.infrastructure.logging.audit import audit_log
 
@@ -463,60 +465,55 @@ class WorkbenchUseCases:
             return CommandOutcome(False, str(exc))
 
     def save_workspace_root(self, workspace_root: str) -> CommandOutcome[dict[str, Any]]:
-        try:
-            from auto_pm.application.core.paths import get_config_file_path
+        payload: dict[str, Any] = {
+            "config_saved": False,
+            "runtime_reloaded": False,
+            "workspace_root": self.project_service.workspace_root,
+        }
 
-            workspace_root = os.path.abspath(workspace_root)
-            if not os.path.isdir(workspace_root):
-                return CommandOutcome(
-                    False,
-                    f"路径不存在或不是目录: {workspace_root}",
-                    {
-                        "config_saved": False,
-                        "runtime_reloaded": False,
-                        "workspace_root": workspace_root,
-                    },
-                )
-            with open(get_config_file_path(), "w", encoding="utf-8") as file:
-                file.write(workspace_root)
-            payload: dict[str, Any] = {
-                "config_saved": True,
-                "runtime_reloaded": False,
-                "workspace_root": workspace_root,
-            }
-            if not self.reload_callback:
-                return CommandOutcome(
-                    True,
-                    f"配置已保存到: {workspace_root}；当前运行态未执行重载",
-                    payload,
-                )
+        def failure(message: str) -> CommandOutcome[dict[str, Any]]:
+            saved_workspace = read_workspace_preference()
+            payload["saved_workspace_root"] = str(saved_workspace) if saved_workspace else ""
+            saved_status = (
+                f"已保存的工作空间为 {saved_workspace}。"
+                if saved_workspace else "未找到可恢复的工作空间偏好。"
+            )
+            return CommandOutcome(
+                False,
+                f"{message}。当前打开 {payload['workspace_root']}。{saved_status}",
+                payload,
+            )
+
+        if not workspace_root:
+            return failure("请选择工作空间目录")
+        workspace_root = os.path.abspath(workspace_root)
+        if not os.path.isdir(workspace_root):
+            return failure(f"路径不存在或不是目录：{workspace_root}")
+        if not callable(self.reload_callback):
+            return failure("工作空间重载功能不可用")
+
+        try:
             reload_result = self.reload_callback(workspace_root)
             payload["runtime_reloaded"] = bool(reload_result.get("success"))
             payload["reload_message"] = reload_result.get("message", "")
-            payload["reloaded_workspace_root"] = reload_result.get(
-                "workspace_root", workspace_root
-            )
-            if payload["runtime_reloaded"]:
-                return CommandOutcome(
-                    True,
-                    f"配置已保存，运行态已重载到: {workspace_root}",
-                    payload,
-                )
-            return CommandOutcome(
-                False,
-                f"配置已保存，但运行态重载失败: {reload_result.get('message', '未知错误')}",
-                payload,
+            payload["reloaded_workspace_root"] = reload_result.get("workspace_root") or (
+                workspace_root if payload["runtime_reloaded"] else payload["workspace_root"]
             )
         except Exception as exc:
-            return CommandOutcome(
-                False,
-                f"保存失败: {exc}",
-                {
-                    "config_saved": False,
-                    "runtime_reloaded": False,
-                    "workspace_root": workspace_root,
-                },
-            )
+            return failure(f"工作空间重载失败：{exc}")
+        if not payload["runtime_reloaded"]:
+            return failure(f"工作空间重载失败：{payload['reload_message'] or '未知错误'}")
+
+        active_workspace = payload["reloaded_workspace_root"]
+        payload["workspace_root"] = active_workspace
+        try:
+            write_workspace_preference(active_workspace)
+        except (OSError, UnicodeError) as exc:
+            return failure(f"工作空间已打开，但偏好保存失败：{exc}")
+
+        payload["config_saved"] = True
+        payload["saved_workspace_root"] = active_workspace
+        return CommandOutcome(True, f"已打开并记住工作空间：{active_workspace}", payload)
 
     def initialize_project_pm(self, project_id: str) -> CommandOutcome[dict[str, Any]]:
         try:

@@ -39,7 +39,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from auto_pm.change.change_service import ChangeService
+from auto_pm.application.core.planning_change_service import planning_changes
 from auto_pm.core.project_service import ProjectService
 from auto_pm.ui.factories import (
     make_asset_summary_service,
@@ -97,7 +97,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
     # 2. 初始化后端 Service（后端零改动约束：直接复用现有 Service）
     project_service = ProjectService(workspace_root=workspace_root, db=db)
-    change_service = ChangeService(workspace_root=workspace_root, db=db)
+    change_service = planning_changes(Path(workspace_root), db=db)
 
     # 2.1 自动执行增量索引同步（自愈机制，解决文件变更后 GUI 缓存状态不符问题）
     try:
@@ -142,6 +142,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # M1 阶段：初始化 FacadeRegistry
     registry = FacadeRegistry()
     registry.initialize({
+        "workspace_root": workspace_root,
         "project_service": project_service,
         "change_service": change_service,
         "spec_check_service": spec_check_service,
@@ -187,10 +188,17 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # 消除 CLI 改文件后 GUI 缓存鸿沟（CHG-SCPT-2026-141）。自建 DB 连接，不依赖共享 db。
     file_watcher_bridge = FileWatcherBridge(workspace_root)
 
+    def bind_workspace_facades(facades: FacadeRegistry, path: str) -> None:
+        spec_bridge.set_facade(facades.spec_facade)
+        delivery_bridge.set_facade(facades.delivery_facade)
+        system_bridge.set_facade(facades.system_facade)
+        ai_context_bridge.setWorkspaceRoot(path)
+        change_bridge.set_facade(facades.change_facade)
+        workbench_bridge.set_facade(facades.workbench_facade)
+
     # 3.5 注册运行时工作空间切换重载回调
     def reload_workspace(new_path: str) -> dict[str, object]:
-        nonlocal db
-        old_workspace_root = registry.workbench_facade._project_service.workspace_root if registry.workbench_facade else workspace_root
+        nonlocal db, registry, workspace_root
         new_db = None
         try:
             # 1. 先在旁路构建新运行态，成功后再切换，避免旧运行态半失效
@@ -200,12 +208,11 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
             # 2. 重新创建所有 Services
             new_project_service = ProjectService(workspace_root=new_path, db=new_db)
-            new_change_service = ChangeService(workspace_root=new_path, db=new_db)
-            # 同步缓存
-            try:
-                new_project_service.sync_to_cache()
-            except Exception as exc:
-                sys.stderr.write(f"[WARNING] 切换工作空间自动同步数据库索引失败: {exc}\n")
+            new_change_service = planning_changes(Path(new_path), db=new_db)
+            # 项目列表使用索引。同步失败时继续使用原工作空间。
+            sync_result = new_project_service.sync_to_cache()
+            if sync_result.get("status") == "failed":
+                raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
 
             # 自动对账自愈
             try:
@@ -236,13 +243,9 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             new_spec_report_service = make_spec_report_service(new_path)
             new_frontmatter_service = make_spec_frontmatter_service(new_path)
 
-            # 3. 新运行态准备完成后，再做切换
-            file_watcher_bridge.prepareForReload()
-            db.close()
-            db = new_db
-
-            # 4. 重建 Facades 并更新 registry
-            registry.initialize({
+            new_registry = FacadeRegistry()
+            new_registry.initialize({
+                "workspace_root": new_path,
                 "project_service": new_project_service,
                 "change_service": new_change_service,
                 "spec_check_service": new_spec_check_service,
@@ -256,28 +259,23 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
                 "index_service": new_spec_index_service,
                 "spec_report_service": new_spec_report_service,
                 "frontmatter_service": new_frontmatter_service,
-            })
+            }, reload_callback=reload_workspace)
 
-            # 5. 更新所有 Bridges 的 Facade 引用并通知刷新
-            workbench_bridge.set_facade(registry.workbench_facade)
-            change_bridge.set_facade(registry.change_facade)
-            spec_bridge.set_facade(registry.spec_facade)
-            delivery_bridge.set_facade(registry.delivery_facade)
-            system_bridge.set_facade(registry.system_facade)
-            ai_context_bridge.setWorkspaceRoot(new_path)
-
-            # 6. 重建文件监听（更新工作空间路径，恢复监听）
-            file_watcher_bridge.rebuild(new_path)
-            log.info("工作空间已成功重载并同步：%s", new_path)
-            return {
-                "success": True,
-                "message": f"运行态已重载: {new_path}",
-                "workspace_root": new_path,
-            }
+            # 保留旧运行态，直到监听器和所有 Bridge 都完成切换。
+            try:
+                file_watcher_bridge.prepareForReload()
+                file_watcher_bridge.rebuild(new_path)
+                bind_workspace_facades(new_registry, new_path)
+            except Exception:
+                try:
+                    bind_workspace_facades(registry, workspace_root)
+                finally:
+                    file_watcher_bridge.rebuild(workspace_root)
+                raise
         except Exception as e:
             sys.stderr.write(f"[ERROR] 重载工作空间失败: {e}\n")
             log.exception("重载工作空间失败")
-            if new_db is not None and new_db is not db:
+            if new_db is not None:
                 try:
                     new_db.close()
                 except Exception:
@@ -285,8 +283,21 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             return {
                 "success": False,
                 "message": str(e),
-                "workspace_root": old_workspace_root,
+                "workspace_root": workspace_root,
             }
+
+        old_db = db
+        db, registry, workspace_root = new_db, new_registry, new_path
+        try:
+            old_db.close()
+        except Exception:
+            log.warning("关闭旧工作空间的数据库连接时出错", exc_info=True)
+        log.info("工作空间已成功重载并同步：%s", new_path)
+        return {
+            "success": True,
+            "message": f"运行态已重载: {new_path}",
+            "workspace_root": new_path,
+        }
 
     registry.reload_callback = reload_workspace
     if registry.workbench_facade:

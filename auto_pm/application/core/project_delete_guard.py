@@ -51,7 +51,7 @@ def open_work_blockers(control_root: str | Path, project_id: str) -> list[str]:
     blockers: list[str] = []
     try:
         store = ContinuityStore(control_root)
-        if not store.db_path.is_file():
+        if not store.ledger_exists():
             return []
         for mission in store.list_missions(project_id):
             blockers.append(f"开着的 Mission {mission.mission_id}（{mission.state.value}）")

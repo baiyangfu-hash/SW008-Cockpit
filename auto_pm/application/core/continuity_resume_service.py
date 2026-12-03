@@ -90,7 +90,7 @@ class ContinuityResumeService:
         run_candidates: tuple[ResumeRunCandidate, ...] = ()
         mission_candidates: tuple[Mission, ...] = ()
         planning: tuple[PlanningWorkflowItem, ...] = ()
-        db_exists = self._store.db_path.is_file()
+        db_exists = self._store.ledger_exists()
         if db_exists:
             try:
                 missions = self._store.list_active_missions(context.subject_project_id)
@@ -219,6 +219,14 @@ class ContinuityResumeService:
             except ContinuityStoreError as error:
                 raise ContinuityResumeError(f"收件箱无法读取: {error}") from error
 
+        # A draft may be prepared while a different Mission is running. Keep the
+        # active Run's legal action independent from the selected draft's handoff.
+        if db_exists:
+            try:
+                planning = self._store.list_planning_workflow(context.subject_project_id)
+            except (ContinuityStoreError, ValueError) as error:
+                raise ContinuityResumeError(f"无法安全读取规划进度: {error}") from error
+
         next_action = self._next_action(
             mission.state if mission else None,
             work.state if work else None,
@@ -240,11 +248,6 @@ class ContinuityResumeService:
             # nothing here opens or creates the store.
             # D-357: raw notes take over this one state only (somebody already said what they want; triage it first).
             # Every other state keeps its own next action; the ``notes`` block is reported in all of them.
-            if db_exists:
-                try:
-                    planning = self._store.list_planning_workflow(context.subject_project_id)
-                except (ContinuityStoreError, ValueError) as error:
-                    raise ContinuityResumeError(f"无法安全读取规划进度: {error}") from error
             if planning:
                 next_action = planning[0].next_action if len(planning) == 1 else "CHOOSE_PLANNING_REQUEST"
             else:
@@ -264,11 +267,19 @@ class ContinuityResumeService:
                 raise ContinuityResumeError(f"无法核验执行启动记录: {error}") from error
             if start_claim_review is not None:
                 next_action = start_claim_review.action
-        human_proof = (
-            ApprovalProofService(self._root).cockpit_readiness()
-            if next_action == "AWAIT_USER_ACCEPTANCE" or any(item.actor == "human" for item in planning)
-            else None
-        )
+        human_proof = None
+        # Surface the condition early. Only a step which actually needs a signature changes owner.
+        if planning or next_action in {"USE_INBOX", "TRIAGE_NOTES", "AWAIT_USER_ACCEPTANCE"}:
+            proof = ApprovalProofService(self._root).cockpit_readiness()
+            if proof.status == "BLOCKED" or next_action == "AWAIT_USER_ACCEPTANCE" or any(
+                item.actor == "human" for item in planning
+            ):
+                human_proof = proof
+            if proof.status == "BLOCKED":
+                planning = tuple(item.with_readiness(proof) for item in planning)
+                if next_action in {"AWAIT_USER_ACCEPTANCE", "AWAIT_HUMAN_SCOPE_REVIEW"}:
+                    next_action = "RESTORE_APPROVAL_POLICY"
+
         read_set = tuple(item.path for item in context.read_set) + (
             (str(self._store.db_path),) if db_exists else ()
         )

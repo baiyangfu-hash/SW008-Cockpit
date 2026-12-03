@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from auto_pm.infrastructure import long_run_core as _core
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 __all__ = [
     "DEFAULT_TIMEOUT_MINUTES",
@@ -31,7 +32,7 @@ stop = _core.stop
 def list_tasks(control_root: str | Path) -> list[dict[str, Any]]:
     """One row per task under ``.auto-pm/long-run`` (read-only); a record that cannot be read is listed as UNREADABLE, not left out."""
 
-    base = Path(control_root) / _core.RUN_ROOT
+    base = runtime_data_root(control_root) / "long-run"
     names = sorted(path.name for path in base.iterdir() if path.is_dir()) if base.is_dir() else []
     rows: list[dict[str, Any]] = []
     for task in names:

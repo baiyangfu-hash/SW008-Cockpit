@@ -19,6 +19,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from auto_pm.infrastructure.personal_planning import planning_record_path
+
 if TYPE_CHECKING:
     from auto_pm.application.core.pm_saga_service import PmClosureSagaCoordinator
 
@@ -112,12 +114,12 @@ class AiHandoffService:
 
     @property
     def inbox_dir(self) -> Path:
-        return self._workspace_root / ".auto-pm" / "handoffs"
+        return planning_record_path(self._workspace_root, ".auto-pm", "handoffs")
 
     @property
     def failure_dir(self) -> Path:
         """Return the ignored evidence directory for failed Saga attempts."""
-        return self._workspace_root / ".auto-pm" / "reports" / "dogfood" / "handoff-saga"
+        return planning_record_path(self._workspace_root, ".auto-pm", "reports", "dogfood", "handoff-saga")
 
     def create_request(
         self,

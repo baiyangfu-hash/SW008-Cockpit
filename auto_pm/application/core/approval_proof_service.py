@@ -188,6 +188,11 @@ class ApprovalProofService:
     def committed_state(self) -> tuple[list[ApproverKey] | None, str]:
         """(keys or None, '') when the state is clear; (None, reason) when approvals must be refused."""
 
+        keys, problem, _ = self._read_policy()
+        return keys, problem
+
+    def _read_policy(self) -> tuple[list[ApproverKey] | None, str, bool]:
+        """Read the same policy for signing and display. Mark failures from an enclosing root."""
         enclosing = next((parent for parent in self._root.parents if (parent / ".git").exists()), None)
         if enclosing is not None:
             # A folder below a repository (e.g. ``-w <control root>/0100_PLC自动化``) must not shed the PIN that
@@ -200,7 +205,11 @@ class ApprovalProofService:
                     f"批准口令由上级仓库 {enclosing} 管着，这一步必须在控制根运行（-w/--control-root 指向它），"
                     "不能用它的子目录当工作区"
                     + (f"；{problem}" if problem else "")
-                )
+                ), True
+        keys, problem = self._local_committed_state()
+        return keys, problem, False
+
+    def _local_committed_state(self) -> tuple[list[ApproverKey] | None, str]:
         if not (self._root / ".git").exists():
             # Not inside any PIN-enforcing Git working tree (a scratch workspace): there is no committed file to read.
             return None, ""
@@ -262,9 +271,14 @@ class ApprovalProofService:
 
     def cockpit_readiness(self) -> HumanProofReadiness:
         """Disclose where the user can act, never a verifier, PIN or approval reference."""
-        keys, problem = self.committed_state()
+        keys, problem, enclosing = self._read_policy()
         if problem:
-            return HumanProofReadiness(status="BLOCKED", reason="无法核验批准口令配置，暂不能确认；请交 PM 排查。")
+            source = "上级工程的审批规则" if enclosing else "本工程已提交的审批登记"
+            return HumanProofReadiness(
+                status="BLOCKED",
+                reason=f"审批暂不可用。请环境维护者核查{source}，恢复后可在原卡重新检查。",
+                issue="ENCLOSING_POLICY" if enclosing else "LOCAL_POLICY",
+            )
         if keys is not None:
             return HumanProofReadiness(status="PIN_REQUIRED", reason="已启用批准口令，须由本人输入。")
         return HumanProofReadiness(status="LEGACY_CONFIRMATION")

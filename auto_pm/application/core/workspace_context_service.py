@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.contracts.workspace_context import (
     ContextEvidence,
@@ -18,6 +19,7 @@ from auto_pm.contracts.workspace_context import (
     WorkspaceRegistry,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
 
 class WorkspaceContextError(RuntimeError):
@@ -27,10 +29,7 @@ class WorkspaceContextError(RuntimeError):
 class WorkspaceContextService:
     """Resolve context without global scans, session text inference, or latest state."""
 
-    _DEFAULT_REGISTRY = Path(
-        "SYS-2026-001_WorkspaceGovernance",
-        "workspace_registry.json",
-    )
+    _DEFAULT_REGISTRY = REGISTRY
 
     def __init__(
         self,
@@ -65,6 +64,9 @@ class WorkspaceContextService:
         candidate_path = Path(start_path) if start_path is not None else Path.cwd()
         candidate_path = candidate_path.resolve()
         self._require_workspace_path(candidate_path, "调用目录")
+        local = self._personal_mapping()
+        if local is not None:
+            return self._personal_context(local, project_id.strip())
         _, mappings = self._load_registry()
 
         if project_id.strip():
@@ -161,10 +163,45 @@ class WorkspaceContextService:
             conflicts=conflicts,
         )
 
+    def _personal_mapping(self) -> WorkspaceProjectMapping | None:
+        if self._registry_path != self._workspace_root / self._DEFAULT_REGISTRY:
+            return None
+        try:
+            return personal_project_mapping(self._workspace_root)
+        except (OSError, PersonalWorkspaceError) as error:
+            raise WorkspaceContextError(str(error)) from error
+
+    def _personal_context(self, mapping: WorkspaceProjectMapping, requested: str) -> WorkspaceContext:
+        if requested and requested != mapping.project_id:
+            raise WorkspaceContextError(f"所选个人工程的编号为 {mapping.project_id}，与请求不一致。")
+        root = self._workspace_root
+        state = personal_state_root(root)
+        if state is None:
+            raise WorkspaceContextError("个人工程登记已改变，请重新打开工程。")
+        anchor = state / "identity.json"
+        evidence = [ContextEvidence(path=str(anchor), sha256=self._sha256(anchor))]
+        candidate = self._candidate_commit() if root != self._execution_root else ""
+        identity = self._evidence_id(
+            mapping.project_id, evidence, "", "", "", "", "", "", (),
+            str(root), str(self._execution_root), candidate,
+        )
+        known = self._scanner.try_identify_project(str(root))
+        return WorkspaceContext(
+            workspace_root=str(root), control_root=str(root), execution_root=str(self._execution_root),
+            candidate_commit=candidate, resolution_source="explicit" if requested else "directory",
+            subject_project_id=mapping.project_id,
+            subject=ContextProject(
+                project_id=mapping.project_id, name=root.name, path=".", source="personal-workspace",
+                stack=known.stack if known else "unknown", phase=known.phase if known else "",
+            ),
+            development_root=".", read_set=tuple(evidence), evidence_id=identity,
+        )
+
     def registered_project_ids(self) -> tuple[str, ...]:
         """Read-only list of the project ids the Workspace Registry declares."""
 
-        return tuple(self._load_registry()[1])
+        local = self._personal_mapping()
+        return (local.project_id,) if local is not None else tuple(self._load_registry()[1])
 
     def _load_registry(
         self,

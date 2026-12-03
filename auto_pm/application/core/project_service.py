@@ -23,12 +23,14 @@ import logging
 import os
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, cast
 
 import yaml
 
 from auto_pm.application.core.constants import get_template_name
 from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
+from auto_pm.application.core.personal_project import personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.domain.models import ProjectInfo, ProjectListItem, ProjectRecord
 from auto_pm.domain.models.project import VALID_BUSINESS_LINES, extract_business_line
@@ -99,7 +101,20 @@ class ProjectService:
         Returns:
             项目列表，按 project_id 排序；性质、状态从工作区登记表带上（CHG-SCPT-2026-650）
         """
-        return self.with_registry(self._scanner.scan(scan_depth=scan_depth))
+        projects = self._scanner.scan(scan_depth=scan_depth)
+        root = Path(self.workspace_root)
+        personal = personal_project_mapping(root)
+        if personal is not None:
+            # Keep any subprojects visible to the professional project browser. The
+            # selected checkout itself has the same local task ID in the CLI and GUI.
+            selected = next((p for p in projects if Path(p.path) == root), None)
+            if selected is None:
+                selected = ProjectInfo(project_id=personal.project_id, name=root.name, path=str(root))
+                projects.insert(0, selected)
+            else:
+                selected.project_id = personal.project_id
+            return projects
+        return self.with_registry(projects)
 
     def with_registry(self, projects: list[ProjectInfo]) -> list[ProjectInfo]:
         """给扫描出的项目带上登记表里的性质、状态；登记表读不出时两栏留空、registered 为 False，并记一条警告。

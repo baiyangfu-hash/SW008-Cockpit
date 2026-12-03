@@ -10,6 +10,7 @@ Rectangle {
     property var card: ({})
     property bool busy: false
     signal approveRequested()
+    signal recheckRequested()
 
     readonly property bool approvable: !!card && card.can_approve === true
 
@@ -32,7 +33,8 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Text {
-                text: "待您批准的范围 · " + (card && card.project_name ? card.project_name : "项目")
+                text: (root.approvable ? "待您批准的范围 · " : "范围已保存 · ")
+                      + (card && card.project_name ? card.project_name : "项目")
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontSizeLg
                 font.bold: true
@@ -78,7 +80,8 @@ Rectangle {
 
         Text {
             objectName: "approverLabel"
-            text: card && card.approver ? "批准人：" + card.approver :
+            text: card && card.needs_policy_repair ? "当前负责人：环境维护者" :
+                card && card.approver ? "批准人：" + card.approver :
                 card && card.approval_pin_required ? "批准人：以本人输入的口令为准" : "批准人：未配置"
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSizeSm
@@ -97,11 +100,21 @@ Rectangle {
 
         PrimaryButton {
             objectName: "approveScopeButton"
+            visible: root.approvable
             text: root.busy ? "正在批准并启动…" : "批准范围并开始"
             enabled: root.approvable && !root.busy
             loading: root.busy
             Layout.alignment: Qt.AlignRight
             onClicked: root.approveRequested()
+        }
+
+        PrimaryButton {
+            objectName: "recheckScopeButton"
+            visible: !!card && !root.approvable
+            text: "重新检查"
+            type: "secondary"
+            Layout.alignment: Qt.AlignRight
+            onClicked: root.recheckRequested()
         }
     }
 }

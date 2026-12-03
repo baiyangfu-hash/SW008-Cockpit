@@ -18,6 +18,7 @@ import yaml
 
 from auto_pm.constraint.guard import FileGuard
 from auto_pm.constraint.models import Workflow, WorkflowRun, WorkflowStep
+from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.logging.audit import audit_log
 
 _COMMAND_TIMEOUT_SECONDS = 300.0
@@ -39,10 +40,9 @@ class WorkflowEngine:
     def __init__(self, workspace_root: Path, guard: FileGuard | None = None) -> None:
         self._workspace_root = Path(workspace_root)
         self._guard = guard or FileGuard(workspace_root)
-        # 数据目录跟随工作空间（与 FileGuard 一致），测试传 tmp_path 自动隔离
-        self._data_dir = self._workspace_root / ".auto-pm" / "constraint"
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._runs_file = self._data_dir / "workflow_runs.json"
+        self._runs_file = planning_record_path(
+            self._workspace_root, ".auto-pm", "constraint", "workflow_runs.json"
+        )
 
     def find_workflows_dir(self) -> Path:
         pkg_dir = Path(__file__).resolve().parent / "definitions" / "workflows"
@@ -200,6 +200,7 @@ class WorkflowEngine:
             "steps_completed": run_record.steps_completed,
             "step_logs": run_record.step_logs,
         })
+        self._runs_file.parent.mkdir(parents=True, exist_ok=True)
         self._runs_file.write_text(
             json.dumps(runs, ensure_ascii=False, indent=2), encoding="utf-8"
         )

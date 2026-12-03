@@ -17,6 +17,25 @@ ApplicationWindow {
     title: "我的驾驶舱"
     color: Theme.background
 
+    header: ToolBar {
+        visible: typeof personalWorkspacePicker !== "undefined"
+        height: visible ? implicitHeight : 0
+        RowLayout {
+            anchors.fill: parent
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                text: typeof personalWorkspacePath !== "undefined" ? personalWorkspacePath : ""
+                elide: Text.ElideMiddle
+            }
+            Button {
+                text: "切换工程"
+                Accessible.name: text
+                onClicked: personalWorkspacePicker.chooseWorkspace()
+            }
+        }
+    }
+
     property var snapshot: ({ projects: [], activities: [], notices: [] })
     property var planningDraft: null
     property string statusMessage: ""
@@ -181,6 +200,10 @@ ApplicationWindow {
         statusMessage: root.statusMessage
         actionAlert: root.actionAlert
         onActionAlertDismissed: root.clearActionAlert(root.actionAlertKey)
+        onRecheckRequested: root.refreshSnapshot()
+        onCopyHandoffRequested: function(projectId, requestId) {
+            root.statusMessage = pmCockpitBridge.copyPlanningHandoff(projectId, requestId)
+        }
         onDraftInputChanged: root.planningDraft = null
         onPlanningDraftRequested: function(projectId, objective, acceptanceText, kind) {
             var response = pmCockpitBridge.createPlanningDraft(
@@ -188,6 +211,7 @@ ApplicationWindow {
             )
             root.statusMessage = response.message || "草稿未保存。"
             root.planningDraft = response.success ? response.draft : null
+            if (response.success) root.refreshSnapshot()
         }
         onEvidenceRequested: root.showEvidence(projectId)
         onScopeApprovalConfirmed: function(requestId, planHash, pinRequired) {

@@ -17,12 +17,13 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
+from auto_pm import __version__
 from auto_pm.contracts.continuity import (
     EXECUTION_ACTIVE_WORK_STATES,
     CheckpointItem,
@@ -51,6 +52,7 @@ from auto_pm.contracts.execution_adapter import (
     ExecutionStartClaim,
     ExecutionStartEvidence,
 )
+from auto_pm.contracts.intake import IntakeKind
 from auto_pm.contracts.lease_reclaim import (
     GRACE_SECONDS,
     PARKED_TOKEN_PREFIX,
@@ -97,6 +99,12 @@ from auto_pm.infrastructure.ledger_binding import (
     LedgerBinding,
     LedgerBindingError,
     read_ledger_binding,
+)
+from auto_pm.infrastructure.personal_planning import microtask_repository_path
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    is_plain_personal_workspace,
+    personal_state_root,
 )
 
 
@@ -631,8 +639,16 @@ class ContinuityStore:
     ) -> None:
         root = Path(workspace_root).resolve()
         self.workspace_root = root
+        self._personal_root = self._current_personal_root()
         self._binding = self._current_binding()
-        if self._binding is not None:
+        if self._personal_root is not None:
+            self._storage_root = self._personal_root
+            selected = self._storage_root / _CANONICAL_RUNTIME_DB
+            # The facade opens the intake view of its exact ledger. A caller may
+            # name that same canonical file but cannot change the binding.
+            if db_path is not None and Path(db_path) != selected:
+                raise ContinuityStoreBindingError("工程已绑定本机个人账本，不能另选数据库文件")
+        elif self._binding is not None:
             if db_path is not None:
                 raise ContinuityStoreBindingError("工作空间已有显式账本绑定，不能另选数据库文件")
             self._storage_root = self._binding.state_root
@@ -654,6 +670,12 @@ class ContinuityStore:
         self._write_integrity_checked = False
         self.last_write_timing: dict[str, Any] = {}
 
+    def _current_personal_root(self) -> Path | None:
+        try:
+            return personal_state_root(self.workspace_root)
+        except PersonalWorkspaceError as error:
+            raise ContinuityStoreBindingError(str(error)) from error
+
     def _current_binding(self) -> LedgerBinding | None:
         try:
             return read_ledger_binding(self.workspace_root)
@@ -661,7 +683,7 @@ class ContinuityStore:
             raise ContinuityStoreBindingError(str(error)) from error
 
     def _check_binding_unchanged(self) -> None:
-        if self._current_binding() != self._binding:
+        if self._current_personal_root() != self._personal_root or self._current_binding() != self._binding:
             raise ContinuityStoreBindingError("账本绑定已变更，请重新打开驾驶舱或重新运行命令")
 
     def _utc_now(self) -> datetime:
@@ -678,6 +700,25 @@ class ContinuityStore:
             require_control_root(self.workspace_root)
         except ControlRootGuardError as error:
             raise ContinuityStoreError(str(error)) from error
+
+    def ledger_exists(self) -> bool:
+        """Tell a fresh checkout from a registered ledger whose data is missing."""
+        if self._personal_root is not None and self._new_personal_ledger():
+            return False
+        return self.db_path.is_file()
+
+    def _new_personal_ledger(self) -> bool:
+        """Distinguish an unused binding from a lost ledger. An empty view must never hide data loss."""
+        if self._personal_root is None:
+            return False
+        db = self._validated_db_path()
+        if db.exists():
+            return False
+        if os.path.lexists(self._personal_root / "ledger-established") or any(
+            os.path.lexists(f"{db}{suffix}") for suffix in _SIDECAR_SUFFIXES
+        ):
+            raise LedgerIntegrityError("已使用过的个人账本文件缺失，请先核验并恢复备份。")
+        return True
 
     def _validated_db_path(self) -> Path:
         """Validate the database path and its sidecars; a sidecar anomaly is retried briefly, the database itself never."""
@@ -825,7 +866,7 @@ class ContinuityStore:
 
         db_path = self._validated_db_path()
         try:
-            relative = db_path.relative_to(self.workspace_root).as_posix()
+            relative = db_path.relative_to(self._personal_root or self.workspace_root).as_posix()
         except ValueError as error:  # pragma: no cover - constructor already guards this
             raise ContinuityStoreError("continuity.db 必须位于工作空间内") from error
         if self._authority_path_key(relative) != self._authority_path_key(_CANONICAL_RUNTIME_DB):
@@ -1163,6 +1204,17 @@ class ContinuityStore:
             )
         return ()
 
+    @staticmethod
+    def _create_schema_tables(conn: sqlite3.Connection) -> None:
+        # executescript commits the caller's transaction first. Keep schema and
+        # version together under the same write lock when two clients first save.
+        statement = ""
+        for line in (_DDL + ";").splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+
     def initialize(self, now: str, tool_version: str) -> None:
         self._require_control_root()
         db_path = self._validated_db_path()
@@ -1173,7 +1225,7 @@ class ContinuityStore:
             if versions and not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
                 rendered = ", ".join(sorted(versions))
                 raise ContinuityStoreSchemaError(f"未知或未来 Continuity Store schema: {rendered}")
-            conn.executescript(_DDL)
+            self._create_schema_tables(conn)
             if not versions:
                 conn.execute(
                     "INSERT INTO schema_meta VALUES (?, ?, ?)",
@@ -1252,6 +1304,14 @@ class ContinuityStore:
                 migrated = True
         if migrated:
             self._checkpoint_completed_migration()
+        self._mark_ledger_established()
+
+    def _mark_ledger_established(self) -> None:
+        if self._personal_root is not None:
+            try:
+                (self._personal_root / "ledger-established").open("xb").close()
+            except FileExistsError:
+                pass
 
     def _checkpoint_completed_migration(self) -> None:
         """Make a completed migration visible to strict immutable readers before return."""
@@ -1285,10 +1345,16 @@ class ContinuityStore:
             raise ContinuityStoreError("Continuity Store schema_meta 为空，拒绝推断迁移")
         return versions
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self) -> AbstractContextManager[sqlite3.Connection]:
         self._require_control_root()
+        return self._validated_transaction()
+
+    @contextmanager
+    def _validated_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire the validated bound DB lock after the caller has checked write authority."""
         db_path = self._validated_db_path()
+        if not db_path.exists():
+            self._new_personal_ledger()
         conn = sqlite3.connect(db_path, timeout=_WRITE_LOCK_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         caller = sys._getframe(2).f_code.co_name  # the method that wrote ``with self._transaction()``
@@ -1650,11 +1716,63 @@ class ContinuityStore:
             )
             return self._get_work(conn, values["work_id"])
 
-    def create_planning_draft(self, draft: PlanningDraft) -> PlanningDraft:
+    @staticmethod
+    def _draft_kind_hint(conn: sqlite3.Connection, request_id: str) -> IntakeKind | None:
+        row = conn.execute(
+            "SELECT payload_json FROM events WHERE idempotency_key=? AND aggregate_type='planning_draft' "
+            "AND aggregate_id=? AND event_type='PLANNING_DRAFT_KIND_RECORDED'",
+            (f"draft-kind:{request_id}", request_id),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return IntakeKind(json.loads(row["payload_json"])["kind"])
+        except (ValueError, KeyError, TypeError) as error:
+            raise ContinuityStoreError("无法读取草稿的需求类型") from error
+
+    @contextmanager
+    def _pre_auth_draft_transaction(self, now: str) -> Iterator[sqlite3.Connection]:
+        """Allow only the creation/replay of a PRE_AUTH draft in an unversioned personal folder."""
+        if self._personal_root is None or not is_plain_personal_workspace(self.workspace_root):
+            if self._personal_root is not None and not (self._personal_root / "ledger-established").exists():
+                self.initialize(now, __version__)
+            with self._transaction() as conn:
+                yield conn
+            return
+
+        self._check_binding_unchanged()
+        db = self._validated_db_path()
+        self._new_personal_ledger()
+        db.parent.mkdir(parents=True, exist_ok=True)
+        with self._validated_transaction() as conn:
+            versions = self._schema_versions(conn)
+            if not versions and not (self._personal_root / "ledger-established").exists():
+                self._create_schema_tables(conn)
+                conn.execute("INSERT INTO schema_meta VALUES (?, ?, ?)", (_CURRENT_SCHEMA_VERSION, now, __version__))
+            elif versions != {_CURRENT_SCHEMA_VERSION}:
+                raise ContinuityStoreSchemaError("个人草稿账本版本无法确认，保留原记录。")
+            yield conn
+            if not is_plain_personal_workspace(self.workspace_root):
+                raise ContinuityStoreBindingError("工程的 Git 边界已改变，草稿未写入。")
+        self._mark_ledger_established()
+
+    def create_planning_draft(
+        self, draft: PlanningDraft, *, pending_kind: IntakeKind | None = None
+    ) -> PlanningDraft:
         """Persist one pre-authorization draft with request-keyed replay protection."""
 
         now = self._utc_now().isoformat()
-        with self._transaction() as conn:
+        with self._pre_auth_draft_transaction(now) as conn:
+            if pending_kind is not None:
+                previous_kind = self._draft_kind_hint(conn, draft.request_id)
+                if previous_kind is None:
+                    self._append_event(
+                        conn, draft.request_id, "PLANNING_DRAFT_KIND_RECORDED",
+                        {"kind": pending_kind.value}, f"draft-kind:{draft.request_id}", now,
+                        aggregate_type="planning_draft",
+                    )
+                elif previous_kind != pending_kind:
+                    raise ContinuityStoreError("该需求已保存为其他类型")
             existing = conn.execute(
                 "SELECT * FROM planning_drafts WHERE request_id=?", (draft.request_id,)
             ).fetchone()
@@ -1881,6 +1999,15 @@ class ContinuityStore:
             for row in rows
         )
 
+    def is_personal_planning_decision(self, decision_id: str) -> bool:
+        """Distinguish a private planning authority from a named formal team Decision."""
+        if self._personal_root is None or self._new_personal_ledger():
+            return False
+        with self._read_connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
+            ).fetchone() is not None
+
     def get_planning_draft_decision_id(
         self, request_id: str, change_id: str, plan_hash: str
     ) -> str:
@@ -2032,6 +2159,8 @@ class ContinuityStore:
 
     def list_planning_workflow(self, subject_project_id: str) -> tuple[PlanningWorkflowItem, ...]:
         """Read both pre-approval stages from the same immutable ledger snapshot."""
+        if self._new_personal_ledger():
+            return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "planning_drafts"):
                 return ()
@@ -2040,6 +2169,7 @@ class ContinuityStore:
             unsubmitted_only = (
                 "AND NOT EXISTS (SELECT 1 FROM planning_scope_cards c WHERE c.request_id=d.request_id)"
             ) if has_cards else ""
+            has_filings = self._table_exists(conn, "planning_draft_intake_bindings")
             rows = conn.execute(
                 f"""SELECT d.* FROM planning_drafts d
                 WHERE d.subject_project_id=? AND NOT EXISTS (
@@ -2047,14 +2177,21 @@ class ContinuityStore:
                 ) {unsubmitted_only} ORDER BY d.created_at, d.request_id""",
                 (subject_project_id,),
             ).fetchall()
-            drafts = (
-                PlanningWorkflowItem(
+            drafts = []
+            plain = bool(rows) and is_plain_personal_workspace(self.workspace_root)
+            for row in rows:
+                draft = self._planning_draft_from_row(row)
+                bound = has_filings and conn.execute(
+                    "SELECT 1 FROM planning_draft_intake_bindings WHERE request_id=?", (draft.request_id,)
+                ).fetchone() is not None
+                hint = None if bound else self._draft_kind_hint(conn, draft.request_id)
+                drafts.append(PlanningWorkflowItem(
                     project_id=draft.subject_project_id, request_id=draft.request_id, objective=draft.objective,
-                    revision=0, plan_hash="", next_action="PREPARE_SCOPE",
-                    actor="agent", command_help=("pm", "plan"),
-                )
-                for draft in (self._planning_draft_from_row(row) for row in rows)
-            )
+                    acceptance_criteria=draft.acceptance_criteria, filing_bound=bound,
+                    saved_kind=hint.value if hint else "", revision=0, plan_hash="",
+                    next_action="LOCAL_DRAFT_ONLY" if plain else "PREPARE_SCOPE",
+                    actor="human" if plain else "agent", command_help=() if plain else ("pm", "plan"),
+                ))
             reviews = (
                 PlanningWorkflowItem(
                     project_id=subject_project_id, request_id=item.card.request_id, objective=item.objective,
@@ -2069,6 +2206,8 @@ class ContinuityStore:
         self, subject_project_id: str
     ) -> tuple[SubmittedPlanningScopeCard, ...]:
         """List the newest scope card of every not yet approved request of one project."""
+        if self._new_personal_ledger():
+            return ()
         with self._read_connection() as conn:
             return self._pending_planning_cards(conn, subject_project_id)
 
@@ -2116,6 +2255,8 @@ class ContinuityStore:
 
     def list_planning_drafts(self, subject_project_id: str) -> tuple[PlanningDraftOverview, ...]:
         """List every planning draft of one project with the stage its scope card has reached."""
+        if self._new_personal_ledger():
+            return ()
 
         with self._read_connection() as conn:
             has_cards = self._table_exists(conn, "planning_scope_cards")
@@ -3257,13 +3398,12 @@ class ContinuityStore:
                         raise ContinuityStoreError("microtask operation_id 已绑定不同载荷")
                     return existing, False
                 target = Path(plan.repository_path).resolve()
-                allowed_roots = (
-                    self.workspace_root,
-                    Path(receipt.worktree_path),
-                )
-                if not any(
+                if self._personal_root is not None:
+                    if target != microtask_repository_path(self.workspace_root, plan.operation_id):
+                        raise ContinuityStoreError("个人微任务仓库与当前任务及个人账本不匹配")
+                elif not any(
                     target.is_relative_to((base / ".auto-pm" / "microtasks").resolve())
-                    for base in allowed_roots
+                    for base in (self.workspace_root, Path(receipt.worktree_path))
                 ):
                     raise ContinuityStoreError("MicrotaskPlan repository_path 越界")
                 self._append_event(
@@ -8437,8 +8577,6 @@ class ContinuityStore:
     # ---- TD-071: park / unpark (one ACTIVE Mission per project, the others put down with a checkpoint) ----
 
     _PARKABLE_MISSION_STATES = frozenset({MissionState.ACTIVE, MissionState.BLOCKED})
-    # VERIFYING is parkable (D5): a card stuck in verification must be able to put the key down; the Run goes
-    # to BLOCKED and ``unpark`` brings it back as RUNNING, so it is verified afresh.
     _PARKABLE_RUN_STATES = frozenset({RunState.RUNNING, RunState.BLOCKED, RunState.VERIFYING})
 
     def _validated_park_paths(self, raw: object, *, label: str) -> tuple[str, ...]:
@@ -8573,7 +8711,7 @@ class ContinuityStore:
 
         Checks the caller still holds the Run's lease, writes a park checkpoint (where it got to and
         what is next), fences the lease with ``PARKED:`` (row kept, expiry untouched), moves the Run
-        RUNNING -> BLOCKED and the Mission to PARKED, and records one open ``run_parks`` row.  Any
+        to BLOCKED and the Mission to the requested stop state, and records one open ``run_parks`` row.  Any
         failure writes nothing.
         """
 
@@ -8782,6 +8920,32 @@ class ContinuityStore:
             # Built inside the transaction, so a bad row rolls the whole park back.
             return self._get_mission_park(conn, park_id)
 
+    @classmethod
+    def _state_after_unpark(
+        cls, conn: sqlite3.Connection, *, run_id: str, run_version: int, park_id: str,
+    ) -> RunState:
+        row = conn.execute(
+            """SELECT * FROM events WHERE aggregate_type='run' AND aggregate_id=?
+            AND event_type='RUN_PARKED' ORDER BY rowid DESC LIMIT 1""",
+            (run_id,),
+        ).fetchone()
+        if row is None:
+            raise ContinuityStoreError("缺少 Run 的搁着事件，无法恢复原阶段")
+        payload = cls._validated_event_payload(row, label="Run 搁着")
+        previous = payload.get("from_state")
+        if (
+            payload.get("schema_version") != "run-parked.v1"
+            or payload.get("run_id") != run_id
+            or payload.get("park_id") != park_id
+            or payload.get("new_state") != RunState.BLOCKED.value
+            or type(payload.get("result_version")) is not int
+            or payload["result_version"] != run_version
+            or not isinstance(previous, str)
+            or previous not in cls._PARKABLE_RUN_STATES
+        ):
+            raise ContinuityStoreError("Run 搁着事件与当前断点、版本或阶段不一致")
+        return RunState.VERIFYING if previous == RunState.VERIFYING.value else RunState.RUNNING
+
     def unpark_mission(
         self,
         *,
@@ -8800,8 +8964,8 @@ class ContinuityStore:
         Refuses unless the project has no other ACTIVE Mission and no other held lease, the
         Mission's authority is still current, and the worktree is exactly as the park checkpoint left
         it (same HEAD, same changed files).  Grants a new lease (a new epoch) to ``new_owner_id``,
-        who may differ from the one who parked it, moves Run BLOCKED -> RUNNING and Mission
-        PARKED -> ACTIVE, and closes the park record.  ``approval_evidence_ref`` points at the
+        who may differ from the one who parked it. A Run parked in VERIFYING resumes verification;
+        other Runs return to RUNNING. The Mission becomes ACTIVE and the park closes. ``approval_evidence_ref`` points at the
         user's own words and is recorded in the event.
         """
 
@@ -8870,6 +9034,9 @@ class ContinuityStore:
             run = self._get_run(conn, park.run_id)
             if run.state is not RunState.BLOCKED:
                 raise ContinuityStoreError(f"搁着的 Run 应为 BLOCKED（当前 {run.state.value}）")
+            restored_state = self._state_after_unpark(
+                conn, run_id=run.run_id, run_version=run.version, park_id=park.park_id,
+            )
             lease = self._get_lease(conn, run.run_id)
             if not lease.lease_token.startswith(PARKED_TOKEN_PREFIX):
                 raise ContinuityStoreError("搁着的 Run 租约没有处于摘牌状态（数据不一致）")
@@ -8931,7 +9098,7 @@ class ContinuityStore:
             cursor = conn.execute(
                 """UPDATE run_items SET state=?, version=version+1, updated_at=?
                 WHERE run_id=? AND version=?""",
-                (RunState.RUNNING.value, event_time, run.run_id, run.version),
+                (restored_state.value, event_time, run.run_id, run.version),
             )
             if cursor.rowcount != 1:
                 raise ContinuityStoreError("Run 不存在或版本冲突")
@@ -8945,7 +9112,7 @@ class ContinuityStore:
                     "park_id": park.park_id,
                     "from_owner": lease.owner_id,
                     "to_owner": new_owner_id,
-                    "new_state": RunState.RUNNING.value,
+                    "new_state": restored_state.value,
                     "result_version": run.version + 1,
                     "expires_at": new_expires,
                     # The lease version this grant produces: the new epoch (see _grant_epoch).

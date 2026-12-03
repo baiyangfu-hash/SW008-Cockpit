@@ -35,10 +35,11 @@ from auto_pm.contracts.intake import NOTE_ACTOR_NO_MARKER, NOTE_ACTOR_UNKNOWN
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     clean_git_environment,
+    managed_worktree_path,
     require_control_root,
-    require_safe_workspace_path,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 # WS-001 station and branch prefix table: the five agents built in.  Any other AI is registered by the user on this machine
 # (CHG-SCPT-2026-712, the board's "登记新 AI" button or ``main.py agent register <名字>``) and lives in the ledger table
@@ -291,7 +292,7 @@ def ensure_session_id(control_root: str | Path) -> None:
     if fixed:
         os.environ["AUTO_PM_SESSION_ID"] = fixed
         return
-    folder = Path(control_root) / ".auto-pm" / "session-ids"
+    folder = runtime_data_root(control_root) / "session-ids"
     parent = os.getppid()
     path = folder / f"{parent}.txt"
     marker = _process_start_marker(parent)
@@ -503,7 +504,7 @@ def _ledger_run_state(root: Path) -> RunStateLookup:
 
         store = ContinuityStore(root)
         try:
-            if not store.db_path.is_file():
+            if not store.ledger_exists():
                 return None
             run = store.find_run(run_id)
             return None if run is None else str(run.state.value)
@@ -529,7 +530,7 @@ def _ledger_lease_probe(root: Path) -> LeaseProbe:
         from auto_pm.infrastructure.continuity_store import ContinuityStore
 
         store = ContinuityStore(root)
-        if not store.db_path.is_file():
+        if not store.ledger_exists():
             return ""
         wanted = _same_path_key(station)
         now = datetime.now(UTC)
@@ -580,7 +581,7 @@ class AgentWorktreeService:
             raise AgentWorktreeError(
                 f"工位命令只能在控制根执行（本机唯一那份仓库克隆的根目录）: {error}"
             ) from error
-        self._stations_dir = self._root / ".auto-pm" / "worktrees"
+        self._stations_dir = managed_worktree_path(self._root)
         # CHG-SCPT-2026-712: the roster of this control root includes the AIs the user registered in its ledger.
         from auto_pm.application.core.agent_registry import use_ledger_roster
 
@@ -607,7 +608,7 @@ class AgentWorktreeService:
         持有进程崩溃或被杀时由系统自动释放；等不到就报错而不是死等。
         """
 
-        lock_path = self._root / ".auto-pm" / "stations.lock"
+        lock_path = runtime_data_root(self._root) / "stations.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + _STATIONS_LOCK_SECONDS
         handle = os.open(lock_path, os.O_RDWR | os.O_CREAT)
@@ -742,7 +743,7 @@ class AgentWorktreeService:
 
     @property
     def _notes_dir(self) -> Path:
-        return self._root / ".auto-pm" / "station-holders"
+        return runtime_data_root(self._root) / "station-holders"
 
     def _write_holder_note(self, agent: str) -> None:
         """记下谁开的这个别名工位（会话 ID、进程号、对话标题），兜底回收靠它判断持有者还在不在。只给别名工位记。"""
@@ -824,7 +825,7 @@ class AgentWorktreeService:
         """追加一行回收记录；写不进去只丢记录，不能让回收本身失败或留下半截。"""
 
         line = {"at": datetime.now(UTC).isoformat(), **record}
-        folder = self._root / ".auto-pm" / "logs"
+        folder = runtime_data_root(self._root) / "logs"
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with (folder / "station-reclaim.jsonl").open("a", encoding="utf-8") as handle:
@@ -876,7 +877,7 @@ class AgentWorktreeService:
             return ""
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         ref = f"refs/rescue/{agent}/{stamp}"
-        temp_index = self._root / ".auto-pm" / "tmp" / f"rescue-{agent}-{stamp}.index"
+        temp_index = runtime_data_root(self._root) / "tmp" / f"rescue-{agent}-{stamp}.index"
         temp_index.parent.mkdir(parents=True, exist_ok=True)
         env = {
             **os.environ,
@@ -1892,10 +1893,10 @@ class AgentWorktreeService:
         """A station must really live under the control root: no symlink or junction on the way."""
 
         try:
-            require_safe_workspace_path(self._root, path, label="工位目录")
+            managed_worktree_path(self._root, path)
         except ControlRootGuardError as error:
             raise AgentWorktreeError(
-                f"{error}；工位必须真在控制根的 .auto-pm/worktrees 下"
+                f"{error}；工位必须位于当前工程的受管目录内"
             ) from error
 
     def _prefix(self, agent: str) -> str:
@@ -2136,7 +2137,7 @@ def _long_run_using(root: Path, path: Path) -> str:
     directory.  A record that cannot be read cannot prove anything, so it holds the directory too.
     """
 
-    base = root / ".auto-pm" / "long-run"
+    base = runtime_data_root(root) / "long-run"
     if not base.is_dir():
         return ""
     target = path.resolve()

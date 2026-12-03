@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import importlib.metadata as md
+import json
+import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -11,7 +15,10 @@ from PySide6.QtTest import QTest
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 
-def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") -> None:
+def exercise(
+    root: Path, pin: str, pid: str, action: str, mission_id: str = "", *, objective: str = "", acceptance: str = "",
+    trace: Callable[[str], None] | None = None,
+) -> None:
     app = QGuiApplication(["synthetic installed Qt"])
     entry = next(e for e in md.distribution("auto-pm").entry_points if e.name == "auto-pm")
     store = ContinuityStore(root)
@@ -31,13 +38,18 @@ def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") 
                     return None
                 return walk(window.contentItem())
 
-            def until(predicate):
-                for _ in range(225):
+            def until(predicate, attempts=225):
+                for _ in range(attempts):
+                    if action == "scope-run-accept" and (alert := window.property("actionAlert")):
+                        raise AssertionError(f"Installed cockpit refused the synthetic workflow: {alert}")
                     value = predicate()
                     if value:
                         return value
                     QTest.qWait(40)
-                raise AssertionError("Timed out while waiting for the GUI proof action")
+                    # The Python callback owns the GUI thread here. Let the snapshot
+                    # and execution workers acquire the GIL as in the normal event loop.
+                    time.sleep(0.02)
+                raise AssertionError(f"Timed out waiting for the GUI action: {window.property('statusMessage')}")
 
             def click(item):
                 assert item.isEnabled()
@@ -54,31 +66,79 @@ def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") 
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                                  QPoint(round(pos.x()), round(pos.y())))
 
-            name = "approveScopeButton" if action == "scope" else "acceptMissionButton"
-            click(until(lambda: find(name)))
-            field = until(lambda: find("humanProofInput"))
-            assert field.property("displayText") == ""
-            assert not until(lambda: find("humanProofSubmit")).isEnabled()
-            field.setProperty("text", pin)
-            assert field.property("displayText") != pin
-            QTest.keyClick(window, Qt.Key.Key_Escape)
-            until(lambda: not find("humanProofInput"))
-            if action == "scope":
-                assert store.list_pending_planning_scope_cards(pid)
+            if action == "draft":
+                # Fill the installed window, then use the same button that a user clicks.
+                until(lambda: (project := find("planningProject")) and project.property("currentValue") == pid)
+                kind = until(lambda: find("planningKind"))
+                kind.setProperty("currentIndex", 0)
+                assert kind.property("currentValue") == "iteration"
+                until(lambda: find("planningObjective")).setProperty("text", objective)
+                until(lambda: find("planningAcceptance")).setProperty("text", acceptance)
+                click(until(lambda: find("savePlanningDraft")))
+                receipt = window.property("planningDraft")
+                if hasattr(receipt, "toVariant"):
+                    receipt = receipt.toVariant()
+                assert isinstance(receipt, dict), window.property("statusMessage")
+                assert receipt["project_id"] == pid and receipt["objective"] == objective
+                assert receipt["acceptance_criteria"] == [acceptance]
+                assert "已保存" in window.property("statusMessage")
+                click(until(lambda: find("copyPlanningHandoff")))
+                handoff = app.clipboard().text()
+                draft, = store.list_planning_drafts(pid)
+                assert draft.draft.request_id in handoff
+                argv = json.loads(handoff.splitlines()[-1])
+                assert argv[-4:] == ["pm", "orient", pid, "--json"]
+                assert Path(argv[argv.index("--workspace") + 1]).resolve() == root.resolve()
+                assert Path(argv[argv.index("--control-root") + 1]).resolve() == root.resolve()
+                print("GUI_ORIENT_ARGV=" + json.dumps(argv, ensure_ascii=False), flush=True)
+                assert window.close()
+                return
+
+            def submit_proof(step: str, mission: str) -> None:
+                name = "approveScopeButton" if step == "scope" else "acceptMissionButton"
+                click(until(lambda: button if (button := find(name)) and button.isEnabled() else None))
+                field = until(lambda: find("humanProofInput"))
+                assert field.property("displayText") == ""
+                assert not until(lambda: find("humanProofSubmit")).isEnabled()
+                field.setProperty("text", pin)
+                assert field.property("displayText") != pin
+                QTest.keyClick(window, Qt.Key.Key_Escape)
+                until(lambda: not find("humanProofInput"))
+                if step == "scope":
+                    assert store.list_pending_planning_scope_cards(pid)
+                else:
+                    assert store.get_mission(mission).state.value == "ACCEPTANCE_PENDING"
+                click(until(lambda: button if (button := find(name)) and button.isEnabled() else None))
+                field = until(lambda: find("humanProofInput"))
+                assert field.property("text") == ""
+                field.setProperty("text", pin)
+                click(until(lambda: find("humanProofSubmit")))
+                until(lambda: not find("humanProofInput"))
+                assert field.property("text") == ""
+                if step == "scope":
+                    until(lambda: not store.list_pending_planning_scope_cards(pid))
+                else:
+                    until(lambda: store.get_mission(mission).state.value == "CLOSED")
+
+            if action == "scope-run-accept":
+                assert trace is not None
+                submit_proof("scope", "")
+                trace("GUI scope accepted; awaiting native verification")
+
+                def ready_for_acceptance():
+                    missions = store.list_missions(pid)
+                    if len(missions) == 1 and missions[0].state.value == "ACCEPTANCE_PENDING":
+                        return missions[0]
+                    return None
+
+                # The same GUI worker starts the isolated process and verifies it. Only
+                # observe the ledger while waiting; the harness cannot advance the Mission.
+                ready = until(ready_for_acceptance, attempts=9000)
+                trace("native verification reached final review")
+                submit_proof("accept", ready.mission_id)
+                trace("GUI submitted final proof and observed the closed Mission")
             else:
-                assert store.get_mission(mission_id).state.value == "ACCEPTANCE_PENDING"
-            click(until(lambda: find(name)))
-            field = until(lambda: find("humanProofInput"))
-            assert field.property("text") == ""
-            field.setProperty("text", pin)
-            click(until(lambda: find("humanProofSubmit")))
-            until(lambda: not find("humanProofInput"))
-            assert field.property("text") == ""
-            if action == "scope":
-                until(lambda: not store.list_pending_planning_scope_cards(pid))
-            else:
-                until(lambda: store.get_mission(mission_id).state.value in {"ACCEPTED","CLOSED"})
-                until(lambda: store.get_mission(mission_id).state.value == "CLOSED")
+                submit_proof(action, mission_id)
             assert pin not in str(window.property("snapshot"))
             assert window.close()
         except BaseException as exc:
@@ -89,3 +149,10 @@ def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") 
     entry.load().main(args=["-w", str(root), "gui"], standalone_mode=False)
     if errors:
         raise errors[0]
+
+
+if __name__ == "__main__":
+    # A fresh process owns this first window; the final acceptance opens a new GUI.
+    root_arg, pid_arg, objective_arg, acceptance_arg = sys.argv[1:]
+    exercise(Path(root_arg), "", pid_arg, "draft", objective=objective_arg, acceptance=acceptance_arg)
+    print("GUI_DRAFT_SAVED")

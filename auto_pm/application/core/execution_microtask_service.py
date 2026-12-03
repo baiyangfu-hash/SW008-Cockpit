@@ -24,6 +24,8 @@ from auto_pm.infrastructure.control_root_guard import (
     is_link_like,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.personal_planning import microtask_repository_path, planning_record_path
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 
 class ExecutionMicrotaskError(RuntimeError):
@@ -44,6 +46,9 @@ class ExecutionMicrotaskService:
     ) -> None:
         self._root = Path(workspace_root).resolve()
         self._store = store or ContinuityStore(self._root)
+        self._record_workspace = (
+            self._store.workspace_root if personal_state_root(self._store.workspace_root) is not None else self._root
+        )
 
     def prepare(self, operation_id: str) -> ExecutionMicrotaskMaterialization:
         """Reserve the exact plan, then create or strictly validate its repository."""
@@ -222,10 +227,7 @@ class ExecutionMicrotaskService:
         mission: Mission,
         created_at: datetime,
     ) -> ExecutionMicrotaskPlan:
-        operation_digest = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
-        repository = (
-            self._root / ".auto-pm" / "microtasks" / operation_digest[:24]
-        ).resolve()
+        repository = microtask_repository_path(self._record_workspace, operation_id)
         manifest_payload = [
             item.model_dump(mode="json", exclude_defaults=True) for item in manifest
         ]
@@ -373,13 +375,13 @@ class ExecutionMicrotaskService:
         return self._git_text(target, "rev-parse", "HEAD")
 
     def _require_safe_target(self, target: Path) -> None:
-        root = (self._root / ".auto-pm" / "microtasks").resolve()
+        root = planning_record_path(self._record_workspace, ".auto-pm", "microtasks")
         try:
             target.resolve().relative_to(root)
         except ValueError as error:
             raise ExecutionMicrotaskError("microtask repository path 越界") from error
-        current = self._root
-        for part in target.relative_to(self._root).parts:
+        current = root.parent.parent
+        for part in target.relative_to(current).parts:
             current = current / part
             if current.exists() and current.is_symlink():
                 raise ExecutionMicrotaskError("microtask repository path 含符号链接")

@@ -42,6 +42,8 @@ from auto_pm.application.core.release_deploy_check import (
     exact_tree_ok,
 )
 from auto_pm.application.core.release_ledger import PROJECT_ID, DeployPlan, LedgerError, pick_change
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import managed_worktree_path
 
 COMMAND_TIMEOUT_SECONDS = 300
 HELP_COMMANDS = (
@@ -214,7 +216,7 @@ class CockpitLedgerPort:
 
     def _remove_deploy_worktree(self, path: Path) -> str:
         """Remove a clean detached ``deploy-*`` worktree under ``.auto-pm/worktrees`` whose HEAD is on ``main``."""
-        worktrees_root = (self._root / ".auto-pm" / "worktrees").resolve()
+        worktrees_root = managed_worktree_path(self._root)
         try:
             resolved = path.resolve()
         except OSError:
@@ -366,15 +368,19 @@ def build_self_checks(
         return code == 0, f"exit={code}" if code == 0 else f"exit={code} {output.strip()[-120:]}"
 
     def event_chain_drill() -> tuple[bool, str]:
-        db = Path(root) / ".auto-pm" / "continuity.db"
-        if not db.is_file():
-            return False, "没有 continuity.db"
+        try:
+            store = ContinuityStore(root)
+            if not store.ledger_exists():
+                return False, "没有 continuity.db"
+        except ContinuityStoreError as error:
+            return False, str(error)
+        db = store.db_path
         scratch = Path(tempfile.mkdtemp(prefix="pmf-drill-"))
         try:
             (scratch / ".auto-pm").mkdir()
             if (Path(root) / ".auto-pm" / "decisions").is_dir():
                 shutil.copytree(Path(root) / ".auto-pm" / "decisions", scratch / ".auto-pm" / "decisions")
-            source = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            source = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
             target = sqlite3.connect(scratch / ".auto-pm" / "continuity.db")
             try:
                 source.backup(target)  # online copy; the live database is only read
@@ -477,7 +483,7 @@ def plan_for(
     )
     plan = DeployPlan(
         release_id=report.release_id, old_release=old, commit=report.commit, confirm_ref=confirm_ref, approver=approver, paths=paths,
-        station=base / ".auto-pm" / "worktrees" / f"deploy-{report.release_id}", evidence_dir=evidence, card_file=card_file,
+        station=managed_worktree_path(base) / f"deploy-{report.release_id}", evidence_dir=evidence, card_file=card_file,
     )
     backup = Path(report.resume_backup) if getattr(report, "resume_after_switch", False) else evidence / f"pointer_backup_{stamp}"
     return plan, backup
