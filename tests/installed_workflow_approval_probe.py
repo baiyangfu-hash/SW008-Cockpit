@@ -93,8 +93,11 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             # This is committed outside the authorized files. It must fail on the initial
             # project and pass on the candidate that the cockpit actually verifies.
             put("verify_result.py", "from pathlib import Path\nimport runpy\n"
-                f"value = runpy.run_path(str(Path(__file__).parent / {PROJECT!r} / 'sample.py'))['RESULT']\n"
-                "print(f'RESULT={value}')\n" + f"raise SystemExit(0 if value == {target} else 1)\n")
+                f"project = Path(__file__).parent / {PROJECT!r}\n"
+                "value = runpy.run_path(str(project / 'sample.py'))['RESULT']\n"
+                "assertions = (project / 'test_sample.py').read_text(encoding='utf-8').splitlines()\n"
+                f"matched = value == {target} and '    assert RESULT == {target}' in assertions\n"
+                "print(f'RESULT={value}')\nraise SystemExit(0 if matched else 1)\n")
             baseline = subprocess.run([sys.executable, "-I", "-B", "verify_result.py"], cwd=root,
                                       capture_output=True, text=True)
             assert baseline.returncode == 1 and baseline.stdout.strip() == "RESULT=42"
@@ -156,7 +159,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                 "--risk": ["synthetic process uncertainty"], "--non-goal": ["no devices"],
                 "--adapter": ["codex"], "--approved-model": ["gpt-6-luna"],
                 "--safety-circuit": ["否"], "--rollback": ["discard only the synthetic worktree"],
-                "--check": ["git -C {worktree} diff --check => 0", "python -I -B {worktree}/verify_result.py => 0"],
+                "--check": ["python -I -B {worktree}/verify_result.py => 0"],
             }
             plan_argv = list(handoff["argv_prefix"])
             assert "plan" in plan_argv and request_id in plan_argv and objective in plan_argv
@@ -234,9 +237,10 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             assert len(reports) == 1, reports
             report = json.loads(reports[0].read_text(encoding="utf-8"))
             assert report["run_id"] == run_item.run_id and report["all_passed"]
-            assert len(report["checks"]) == 2 and all(check["exit_code"] == 0 for check in report["checks"])
-            assert report["checks"][1]["output_tail"].strip() == f"RESULT={target}"
+            check, = report["checks"]
+            assert check["exit_code"] == 0 and check["output_tail"].strip() == f"RESULT={target}"
             assert set(git("diff", "--name-only").stdout.decode().splitlines()) == {scope, test_path}
+            git("diff", "--check")
             final_hashes = {}
             for name, original in before_files.items():
                 expected = original.replace("42", str(target))
@@ -265,7 +269,8 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                 "scope_origin": "installed CLI plan", "native_worker_launches": 1,
                 "gui_actions": ["save requirement", "approve scope and start", "final accept"],
                 "approvals": "disposable synthetic reviewer only", "agent_steps": ["GUI-provided orient argv", "orient-provided plan argv and input schema"],
-                "baseline_value": 42, "verified_value": target, "approved_check_exit_codes": [0, 0],
+                "baseline_value": 42, "verified_value": target, "approved_check_exit_codes": [check["exit_code"]],
+                "additional_checkout_check": {"command": "git diff --check", "exit_code": 0},
                 "accepted_files_sha256_utf8_lf": final_hashes,
             }
             (evidence_dir / "luna-mission.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

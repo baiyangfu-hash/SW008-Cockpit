@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import traceback
 from collections.abc import Callable
 from pathlib import Path
 
@@ -101,7 +102,8 @@ def project_context(f: Fixture) -> dict:
     by_id = f.data("context", "resolve", "--project-id", PID)
     assert by_path["resolution_source"] == "directory" and by_id["resolution_source"] == "explicit"
     assert by_path["subject"] == by_id["subject"] and by_path["subject_project_id"] == PID
-    assert Path(by_path["execution_root"]) == f.root and by_path["development_root"] == PROJECT
+    assert f.root.samefile(by_path["execution_root"]), (f.root, by_path["execution_root"])
+    assert by_path["development_root"] == PROJECT, by_path["development_root"]
     assert by_path["evidence_id"] == by_id["evidence_id"] and not by_path["conflicts"]
     for item in by_path["read_set"]:
         assert hashlib.sha256((f.root / item["path"]).read_bytes()).hexdigest() == item["sha256"]
@@ -216,7 +218,8 @@ def file_workflow(f: Fixture) -> dict:
     team_row, = json.loads((team_records / "workflow_runs.json").read_text(encoding="utf-8"))
     snapshot, = json.loads((team_records / "guard_snapshots.json").read_text(encoding="utf-8"))
     assert team.data("workflow", "history", "--json") == [team_row]
-    assert team_row["status"] == "success" and Path(snapshot["file_path"]) == team_input
+    assert team_row["status"] == "success", team_row
+    assert team_input.samefile(snapshot["file_path"]), (team_input, snapshot["file_path"])
     return {"run_id": row["run_id"], "steps": row["step_logs"], "checkout_history_absent": True,
             "legacy_team_history_and_snapshot_read_back": True}
 
@@ -231,7 +234,8 @@ def file_guard(f: Fixture) -> dict:
     assert "hash_changed: True" in refused
     assert not (f.root / ".auto-pm" / "constraint").exists(), "guard snapshot remained in the checkout"
     rows = json.loads((f.records / ".auto-pm" / "constraint" / "guard_snapshots.json").read_text(encoding="utf-8"))
-    assert len(rows) == 1 and Path(rows[0]["file_path"]) == target
+    snapshot, = rows
+    assert target.samefile(snapshot["file_path"]), (target, snapshot["file_path"])
     return {"unchanged_hash_accepted": True, "changed_hash_refused": True, "checkout_snapshot_absent": True}
 
 
@@ -309,7 +313,9 @@ def main() -> int:
                 row["observed"] = check(Fixture(Path(tmp) / name))
                 row["status"] = "PASS"
             except (OSError, ValueError, KeyError, TypeError, AssertionError, subprocess.SubprocessError) as error:
-                row.update(status="FAIL", error=f"{type(error).__name__}: {error}")
+                failure = traceback.extract_tb(error.__traceback__)[-1]
+                row.update(status="FAIL", error=f"{type(error).__name__}: {error}",
+                           source=f"{Path(failure.filename).name}:{failure.lineno} {failure.line}")
             rows.append(row)
     passed = all(row["status"] == "PASS" for row in rows)
     report = {"schema": "installed-feature-checks.v1", "package": str(package), "synthetic": True,
