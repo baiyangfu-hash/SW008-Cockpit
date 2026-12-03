@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from auto_pm.application.core.ai_handoff_service import ENTRY_SKILL
+from auto_pm.infrastructure.personal_planning import planning_record_path
 
 log = logging.getLogger(__name__)
 
@@ -81,9 +82,8 @@ def write_ai_context(
     }
 
     try:
-        ai_dir = Path(workspace_root) / ".auto-pm"
-        ai_dir.mkdir(parents=True, exist_ok=True)
-        ctx_file = ai_dir / "ai_context.json"
+        ctx_file = planning_record_path(workspace_root, ".auto-pm", "ai_context.json")
+        ctx_file.parent.mkdir(parents=True, exist_ok=True)
         ctx_file.write_text(
             json.dumps(context, ensure_ascii=False, indent=2),
             encoding="utf-8",

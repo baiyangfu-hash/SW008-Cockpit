@@ -86,7 +86,7 @@ _LISTED_ENTRIES = 8
 def entries(control_root: str | Path) -> list[tuple[str, str]]:
     """(run_id, owner_id) of every readable wallet file under the control root, never the token; broken files are skipped (diagnostics only)."""
 
-    directory = Path(control_root).resolve() / WALLET_DIR
+    directory = planning_record_path(Path(control_root).resolve(), *WALLET_DIR.parts)
     if not directory.is_dir():
         return []
     found: list[tuple[str, str]] = []

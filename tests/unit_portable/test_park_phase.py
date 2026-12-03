@@ -1,12 +1,12 @@
 """Resume the phase recorded by the same Run's last park event."""
 
-from contextlib import closing
 import sqlite3
+from contextlib import closing
 
 import pytest
 
 from auto_pm.contracts.continuity import RunState
-from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError, _DDL
+from auto_pm.infrastructure.continuity_store import _DDL, ContinuityStore, ContinuityStoreError
 
 
 @pytest.mark.parametrize(

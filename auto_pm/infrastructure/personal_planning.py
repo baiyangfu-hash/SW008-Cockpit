@@ -1,5 +1,6 @@
 """Local paths for a personal project's change documents, independent of approval policy."""
 
+import hashlib
 from pathlib import Path
 
 from auto_pm.contracts.project_id import is_project_id
@@ -19,3 +20,8 @@ def planning_record_path(workspace: str | Path, *relative: str) -> Path:
     if state is None:
         return Path(workspace).joinpath(*relative)
     return require_safe_workspace_path(state, state.joinpath(*relative), label="个人任务记录")
+
+
+def microtask_repository_path(workspace: str | Path, operation_id: str) -> Path:
+    directory = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()[:24]
+    return planning_record_path(workspace, ".auto-pm", "microtasks", directory)

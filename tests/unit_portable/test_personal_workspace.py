@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
+from auto_pm.infrastructure import lease_wallet
 from auto_pm.infrastructure.continuity_backup import ContinuityBackupService
 from auto_pm.infrastructure.continuity_store import (
     ContinuityStore,
@@ -80,6 +81,13 @@ class PersonalLedgerTests(unittest.TestCase):
             self.assertIsNone(personal_state_root(self.project))
             self.assertNotEqual(private, register_personal_workspace(self.project))
             self.assertFalse(ContinuityStore(self.project).db_path.exists())
+
+    def test_wallet_readback_and_listing_use_current_personal_checkout(self):
+        private = register_personal_workspace(self.project)
+        wallet = lease_wallet.save(self.project, run_id="RUN-FIXTURE", owner_id="fixture", lease_token="fixture", epoch=2)
+        self.assertTrue(wallet.is_relative_to(private))
+        self.assertEqual(lease_wallet.entries(self.project), [("RUN-FIXTURE", "fixture")])
+        self.assertFalse((self.project / lease_wallet.WALLET_DIR).exists())
 
     def test_managed_linked_station_reads_original_but_cannot_become_control_root(self):
         private = register_personal_workspace(self.project)

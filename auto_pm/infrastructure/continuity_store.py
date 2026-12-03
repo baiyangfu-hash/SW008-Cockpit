@@ -99,6 +99,7 @@ from auto_pm.infrastructure.ledger_binding import (
     LedgerBindingError,
     read_ledger_binding,
 )
+from auto_pm.infrastructure.personal_planning import microtask_repository_path
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
 
@@ -3343,13 +3344,12 @@ class ContinuityStore:
                         raise ContinuityStoreError("microtask operation_id 已绑定不同载荷")
                     return existing, False
                 target = Path(plan.repository_path).resolve()
-                allowed_roots = (
-                    self.workspace_root,
-                    Path(receipt.worktree_path),
-                )
-                if not any(
+                if self._personal_root is not None:
+                    if target != microtask_repository_path(self.workspace_root, plan.operation_id):
+                        raise ContinuityStoreError("个人微任务仓库与当前任务及个人账本不匹配")
+                elif not any(
                     target.is_relative_to((base / ".auto-pm" / "microtasks").resolve())
-                    for base in allowed_roots
+                    for base in (self.workspace_root, Path(receipt.worktree_path))
                 ):
                     raise ContinuityStoreError("MicrotaskPlan repository_path 越界")
                 self._append_event(

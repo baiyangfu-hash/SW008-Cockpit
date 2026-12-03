@@ -21,6 +21,8 @@ from typing import Any
 from PySide6.QtCore import QObject, Slot
 
 from auto_pm.application.core.ai_handoff_service import ENTRY_SKILL, AiHandoffService
+from auto_pm.infrastructure.personal_planning import planning_record_path
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +168,7 @@ class AiContextBridge(QObject):
         """写入 AI 上下文文件
 
         QML 端点击"AI 辅助"按钮时调用，将 cockpit 当前状态序列化到
-        <workspace_root>/.auto-pm/ai_context.json。
+        当前工作区运行目录内的 ai_context.json。
 
         Args:
             project_id: 当前选中项目 ID（如 "DJ-2099-901"）
@@ -210,9 +212,8 @@ class AiContextBridge(QObject):
         }
 
         try:
-            ai_dir = self._workspace_root / ".auto-pm"
-            ai_dir.mkdir(parents=True, exist_ok=True)
-            ctx_file = ai_dir / "ai_context.json"
+            ctx_file = planning_record_path(self._workspace_root, ".auto-pm", "ai_context.json")
+            ctx_file.parent.mkdir(parents=True, exist_ok=True)
             ctx_file.write_text(
                 json.dumps(context, ensure_ascii=False, indent=2),
                 encoding="utf-8",
@@ -234,8 +235,8 @@ class AiContextBridge(QObject):
         Returns:
             {"success": True/False, "message": str}
         """
-        ctx_file = self._workspace_root / ".auto-pm" / "ai_context.json"
         try:
+            ctx_file = planning_record_path(self._workspace_root, ".auto-pm", "ai_context.json")
             if ctx_file.exists():
                 ctx_file.unlink()
                 return {"success": True, "message": "上下文已清除"}
@@ -300,12 +301,11 @@ class AiContextBridge(QObject):
             or self._build_product_context(project_id or str(handoff.get("project_id", "")), change_number_value),
         }
         try:
-            ai_dir = self._workspace_root / ".auto-pm"
-            ai_dir.mkdir(parents=True, exist_ok=True)
-            ctx_file = ai_dir / "ai_context.json"
+            ctx_file = planning_record_path(self._workspace_root, ".auto-pm", "ai_context.json")
+            ctx_file.parent.mkdir(parents=True, exist_ok=True)
             ctx_file.write_text(json.dumps(context, ensure_ascii=False, indent=2), encoding="utf-8")
             return {"success": True, "file": str(ctx_file), "message": "已准备 PM 收口上下文"}
-        except OSError as exc:
+        except (OSError, PersonalWorkspaceError) as exc:
             return {"success": False, "message": str(exc)}
 
     @Slot(result="QVariant")
@@ -332,8 +332,8 @@ class AiContextBridge(QObject):
                 "summary": "一句话摘要"
             }
         """
-        fb_file = self._workspace_root / ".auto-pm" / "ai_feedback.json"
         try:
+            fb_file = planning_record_path(self._workspace_root, ".auto-pm", "ai_feedback.json")
             if not fb_file.exists():
                 return {
                     "success": False,
