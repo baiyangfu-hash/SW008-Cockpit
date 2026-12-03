@@ -5,6 +5,12 @@ on:
       product_commit:
         type: string
         required: true
+      test_commit:
+        type: string
+        required: false
+      wheel_run_id:
+        type: string
+        required: false
       wheel_artifact_id:
         type: string
         required: true
@@ -23,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.product_commit }}
+          ref: ${{ inputs.test_commit || inputs.product_commit }}
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -31,6 +37,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           artifact-ids: ${{ inputs.wheel_artifact_id }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.wheel_run_id || github.run_id }}
           path: ${{ runner.temp }}/accepted
           merge-multiple: true
       - name: Install the accepted wheel and verify its provenance
@@ -52,51 +60,19 @@ jobs:
           "TRIAL_PYTHON=$py" >> $env:GITHUB_ENV
           "FEATURE_EVIDENCE=$reports" >> $env:GITHUB_ENV
           "SW008_LUNA_EXCHANGE=$exchange" >> $env:GITHUB_ENV
-          @{product_commit=$env:PRODUCT_COMMIT; wheel_sha256=$receipt.wheel_sha256; github_run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT} |
+          @{product_commit=$env:PRODUCT_COMMIT; test_commit=(git rev-parse HEAD); wheel_sha256=$receipt.wheel_sha256; github_run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT} |
             ConvertTo-Json | Set-Content -Encoding utf8 "$reports/provenance.json"
-      - name: Start the installed GUI and wait for its approved synthetic task to reach Luna
+      - name: Prepare the official GitHub artifact client for this trial
         shell: pwsh
-        run: |
-          $probe = (Resolve-Path tests/installed_workflow_approval_probe.py).Path
-          $scratch = New-Item -ItemType Directory -Path "$env:TRIAL_DIR/work"
-          $out = "$env:TRIAL_DIR/mission-stdout.txt"
-          $err = "$env:TRIAL_DIR/mission-stderr.txt"
-          $argsToPass = "-I -X utf8 `"$probe`" `"$scratch`" luna-live `"$env:FEATURE_EVIDENCE`""
-          $process = Start-Process -FilePath $env:TRIAL_PYTHON -ArgumentList $argsToPass -WorkingDirectory $scratch -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-          "MISSION_PID=$($process.Id)" >> $env:GITHUB_ENV
-          $deadline = [DateTime]::UtcNow.AddMinutes(3)
-          while (-not (Test-Path "$env:SW008_LUNA_EXCHANGE/request.json")) {
-            if ($process.HasExited -or [DateTime]::UtcNow -ge $deadline) {
-              Get-Content $err -Tail 35
-              throw 'The installed workflow did not issue its task'
-            }
-            Start-Sleep 1
-          }
-          $request = Get-Content -Raw "$env:SW008_LUNA_EXCHANGE/request.json" | ConvertFrom-Json
-          if ($request.schema -ne 'sw008-luna-request.v1' -or $request.github_run_id -ne $env:GITHUB_RUN_ID) { throw 'Wrong task identity' }
-          Write-Output ("::notice title=SW008 live synthetic task::" + ($request | ConvertTo-Json -Compress -Depth 5))
-      - name: Deliver the live synthetic request
-        uses: actions/upload-artifact@v4
+        run: npm install --prefix "$env:TRIAL_DIR/transport" --no-audit --no-fund --ignore-scripts @actions/artifact@2.3.2
+      - name: Run the installed GUI, relay its live task and wait for its own final acceptance
+        uses: actions/github-script@v7
         with:
-          name: luna-request-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/customer-trial/exchange/request.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Return Luna's answer to the same waiting operation
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python -I tests/receive_luna_response.py
-      - name: Verify the original GUI task reached final acceptance
-        shell: pwsh
-        run: |
-          $p = Get-Process -Id $env:MISSION_PID -ErrorAction SilentlyContinue
-          if ($p -and -not $p.WaitForExit(150000)) { throw 'The original task is still running' }
-          Get-Content "$env:TRIAL_DIR/mission-stdout.txt" -Tail 8
-          Get-Content "$env:TRIAL_DIR/mission-stderr.txt" -Tail 35
-          if (-not (Test-Path "$env:FEATURE_EVIDENCE/luna-mission.json")) { throw 'Missing Mission acceptance evidence' }
-          $result = Get-Content -Raw "$env:FEATURE_EVIDENCE/luna-mission.json" | ConvertFrom-Json
-          if ($result.result -ne 'PASS') { throw 'The live Mission did not pass' }
+          script: |
+            const path = require('path');
+            const { DefaultArtifactClient } = require(path.join(process.env.TRIAL_DIR, 'transport/node_modules/@actions/artifact'));
+            const trial = require(path.resolve('tests/windows_luna_journey.cjs'));
+            await trial(new DefaultArtifactClient(), core.getInput('github-token', { required: true }));
       - name: Create and reopen a project using the installed product
         if: ${{ !cancelled() && env.TRIAL_PYTHON != '' }}
         shell: pwsh

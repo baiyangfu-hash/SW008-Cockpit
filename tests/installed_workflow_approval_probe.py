@@ -39,6 +39,10 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
 
     def stage(name: str) -> None:
         if luna:
+            assert evidence_dir is not None
+            evidence_dir.mkdir(parents=True, exist_ok=True)
+            with (evidence_dir / "luna-progress.txt").open("a", encoding="utf-8") as stream:
+                print(name, file=stream)
             print(f"Luna qualification: {name}", file=sys.stderr, flush=True)
 
     before_files = {
@@ -202,7 +206,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             os.environ["QT_QPA_PLATFORM"] = "offscreen"
             os.environ["QML_DISABLE_DISK_CACHE"] = "1"
             os.environ["AUTO_PM_COCKPIT_APPROVER"] = ""
-            mod.exercise(root, pin, PID, action, mission_id)
+            mod.exercise(root, pin, PID, action, mission_id, trace=stage)
 
         if luna:
             assert evidence_dir is not None
@@ -219,6 +223,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             # quality checks, closure and projection run through the installed product.
             with patch("auto_pm.application.core.local_execution_orchestrator.LocalCodexExecutor", return_value=executor):
                 gui_proof("scope-run-accept")
+            stage("GUI final acceptance completed; reading native records")
             (mission,) = store.list_missions(PID, include_terminal=True)
             assert mission.state.value == "CLOSED"
             card = PmFacadeService(root).recover_planning_scope_card(mission.mission_id)
@@ -227,6 +232,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             (run_item,) = store.list_runs(mission.root_work_id, include_terminal=True)
             assert run_item.state.value == "SUCCEEDED" and Path(run_item.worktree_path).is_relative_to(state)
             state_checks.extend(mission_state.check_existing(root, PID, mission.mission_id, mission.root_work_id, run_item.run_id))
+            stage("closed Mission and successful Run recovered by ID")
             checkpoint = store.latest_checkpoint(run_item.run_id)
             assert checkpoint is not None and checkpoint.evidence
             launches = json.loads(journal.read_text(encoding="utf-8"))

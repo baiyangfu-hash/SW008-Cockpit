@@ -5,6 +5,7 @@ import importlib.metadata as md
 import json
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -16,6 +17,7 @@ from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 def exercise(
     root: Path, pin: str, pid: str, action: str, mission_id: str = "", *, objective: str = "", acceptance: str = "",
+    trace: Callable[[str], None] | None = None,
 ) -> None:
     app = QGuiApplication(["synthetic installed Qt"])
     entry = next(e for e in md.distribution("auto-pm").entry_points if e.name == "auto-pm")
@@ -119,7 +121,9 @@ def exercise(
                     until(lambda: store.get_mission(mission).state.value == "CLOSED")
 
             if action == "scope-run-accept":
+                assert trace is not None
                 submit_proof("scope", "")
+                trace("GUI scope accepted; awaiting native verification")
 
                 def ready_for_acceptance():
                     missions = store.list_missions(pid)
@@ -130,7 +134,9 @@ def exercise(
                 # The same GUI worker starts the isolated process and verifies it. Only
                 # observe the ledger while waiting; the harness cannot advance the Mission.
                 ready = until(ready_for_acceptance, attempts=9000)
+                trace("native verification reached final review")
                 submit_proof("accept", ready.mission_id)
+                trace("GUI submitted final proof and observed the closed Mission")
             else:
                 submit_proof(action, mission_id)
             assert pin not in str(window.property("snapshot"))
