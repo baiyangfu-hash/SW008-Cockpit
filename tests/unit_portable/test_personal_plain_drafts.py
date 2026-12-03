@@ -47,6 +47,8 @@ def test_unversioned_personal_folder_saves_only_a_private_draft(tmp_path: Path, 
     assert len(saved) == 1
     draft = saved[0].draft
     assert draft.objective == "private plain draft" and draft.state.value == "PRE_AUTH"
+    stage, = store.list_planning_workflow(project)
+    assert stage.next_action == "LOCAL_DRAFT_ONLY" and not stage.command_help
     cli = subprocess.run(
         [sys.executable, "-X", "utf8", "-m", "auto_pm", "-w", str(root), "pm", "drafts", "--project-id", project],
         capture_output=True, encoding="utf-8", timeout=30,

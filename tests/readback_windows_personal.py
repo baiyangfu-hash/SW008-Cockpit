@@ -30,12 +30,25 @@ def readback(directory: Path, expected_commit: str) -> None:
     assert checks["first-A"]["request_id"] != checks["first-B"]["request_id"]
     for tag in "AB":
         assert checks["first-" + tag]["request_id"] == checks["reopen-" + tag]["request_id"]
+    if desktop.get("schema_version") == "windows-personal-desktop.v2":
+        created = desktop["created_project"]
+        assert created["template"] == "python-starter" and created["starter_output"].endswith(" ready")
+        assert created["visible"].startswith("reopen-New-")
+        assert (directory / "acceptance" / created["visible"]).is_file()
+        first, reopened = created["checks"]
+        assert (first["stage"], reopened["stage"]) == ("first-New", "reopen-New")
+        assert first["request_id"] == reopened["request_id"] and first["request_id"] not in {
+            row["request_id"] for row in checks.values()
+        }
+        assert first["project"] == reopened["project"] and first["objective"] == reopened["objective"] == "Copper garden"
+        checks.update({row["stage"]: row for row in created["checks"]})
     assert all(row["after_close"]["remaining"] == 0 and row["exit_code"] == 0 for row in checks.values())
     assert desktop["offline"]["Probes"] and all(p["before"] == 0 and p["during"] != 0 for p in desktop["offline"]["Probes"])
     assert desktop["shared_file"] == "Shared drawing.md"
     assert sharing["result"] == sharing["explicit_public_claim"] == "PASS"
     assert sharing["private_scope_survived_reopen"] and sharing["colleague_drafts"] == 0
     assert sharing["private_markers_in_remote_objects"] == 0
+    assert sharing["explicit_change_private_after_pull"].startswith("CHG-SCPT-")
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
         prefix = "SW008-Cockpit-Trial/"

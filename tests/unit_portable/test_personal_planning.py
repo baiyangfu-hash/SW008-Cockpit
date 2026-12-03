@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from click.testing import CliRunner
+
 from auto_pm.application.core.acceptance_runner import write_report
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
 from auto_pm.application.core.personal_project import personal_project_mapping
@@ -23,6 +25,7 @@ from auto_pm.domain.change.change_service import ChangeService
 from auto_pm.domain.change.decision_service import DecisionNotFoundError, DecisionService
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
+from auto_pm.ui.cli.__main__ import cli
 
 
 class PersonalPlanningTests(unittest.TestCase):
@@ -157,6 +160,25 @@ class PersonalPlanningTests(unittest.TestCase):
                 approval_pin="",
             )
         self.assertFalse(list(private.rglob("DEC-*.json")))
+
+    def test_agent_receives_only_the_decisions_missing_from_a_saved_draft(self):
+        self.commit()
+        register_personal_workspace(self.root)
+        project = personal_project_mapping(self.root).project_id
+        intent = PmIntent(request_id="REQ-PERSONAL-GUIDE", subject_project_id=project,
+                          objective="Inspect the local drawing", acceptance_criteria=("drawing checked",))
+        PmFacadeService(self.root).create_classified_planning_draft(intent, IntakeKind.ITERATION)
+        result = CliRunner().invoke(cli, ["-w", str(self.root), "pm", "orient", project, "--json"])
+        self.assertEqual(result.exit_code, 0, result.output)
+        handoff = json.loads(result.stdout)["agent_handoffs"][intent.request_id]
+        flags = {item["flag"]: item for item in handoff["required_inputs"]}
+        self.assertEqual(handoff["acceptance_criteria"], ["drawing checked"])
+        self.assertEqual(handoff["argv_prefix"][-4:], ["--request-id", intent.request_id, "--original-request", intent.objective])
+        self.assertIn("DOCU", flags["--domain"]["choices"])
+        self.assertNotIn("--kind", flags)
+        self.assertNotIn("--acceptance", flags)
+        self.assertEqual(handoff["conditional_inputs"], [])
+        self.assertTrue(flags["--check"]["repeatable"])
 
     def test_verified_synthetic_approval_and_private_work_survive_reopen(self):
         private, intent, card = self.prepare_card()

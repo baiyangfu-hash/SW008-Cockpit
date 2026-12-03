@@ -22,6 +22,7 @@ Item {
     // A failed action (start, approval, acceptance, closure) stays on screen until the user dismisses it;
     // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
     property string actionAlert: ""
+    signal copyHandoffRequested(string projectId, string requestId)
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
     signal recheckRequested()
     signal draftInputChanged()
@@ -251,15 +252,26 @@ Item {
 
             Repeater {
                 model: root.planningWorkflow.filter(function(item) { return item.revision === 0 })
-                delegate: Text {
-                    objectName: "savedPlanningDraftRow"
+                delegate: ColumnLayout {
+                    required property var modelData
                     Layout.fillWidth: true
-                    color: Theme.textPrimary
-                    font.pixelSize: Theme.fontSizeSm
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
-                    text: modelData.project_id + " · " + modelData.objective
-                          + "\n待 Agent 编制范围 · " + modelData.request_id
+                    Text {
+                        objectName: "savedPlanningDraftRow"
+                        Layout.fillWidth: true
+                        color: Theme.textPrimary
+                        font.pixelSize: Theme.fontSizeSm
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: modelData.project_id + " · " + modelData.objective + "\n"
+                              + (modelData.next_action === "LOCAL_DRAFT_ONLY" ? "本地草稿 · " : "待 Agent 编制范围 · ")
+                              + modelData.request_id
+                    }
+                    Button {
+                        objectName: "copyPlanningHandoff"
+                        visible: modelData.next_action === "PREPARE_SCOPE"
+                        text: "复制给 Agent"
+                        onClicked: root.copyHandoffRequested(modelData.project_id, modelData.request_id)
+                    }
                 }
             }
 

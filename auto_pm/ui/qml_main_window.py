@@ -39,7 +39,7 @@ from PySide6.QtGui import QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
-from auto_pm.change.change_service import ChangeService
+from auto_pm.application.core.planning_change_service import planning_changes
 from auto_pm.core.project_service import ProjectService
 from auto_pm.ui.factories import (
     make_asset_summary_service,
@@ -97,7 +97,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
     # 2. 初始化后端 Service（后端零改动约束：直接复用现有 Service）
     project_service = ProjectService(workspace_root=workspace_root, db=db)
-    change_service = ChangeService(workspace_root=workspace_root, db=db)
+    change_service = planning_changes(Path(workspace_root), db=db)
 
     # 2.1 自动执行增量索引同步（自愈机制，解决文件变更后 GUI 缓存状态不符问题）
     try:
@@ -142,6 +142,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # M1 阶段：初始化 FacadeRegistry
     registry = FacadeRegistry()
     registry.initialize({
+        "workspace_root": workspace_root,
         "project_service": project_service,
         "change_service": change_service,
         "spec_check_service": spec_check_service,
@@ -207,7 +208,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
             # 2. 重新创建所有 Services
             new_project_service = ProjectService(workspace_root=new_path, db=new_db)
-            new_change_service = ChangeService(workspace_root=new_path, db=new_db)
+            new_change_service = planning_changes(Path(new_path), db=new_db)
             # 项目列表使用索引。同步失败时继续使用原工作空间。
             sync_result = new_project_service.sync_to_cache()
             if sync_result.get("status") == "failed":
@@ -244,6 +245,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
 
             new_registry = FacadeRegistry()
             new_registry.initialize({
+                "workspace_root": new_path,
                 "project_service": new_project_service,
                 "change_service": new_change_service,
                 "spec_check_service": new_spec_check_service,

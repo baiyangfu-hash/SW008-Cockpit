@@ -42,6 +42,7 @@ if ($LASTEXITCODE -ne 0) { throw "MinGit extraction failed ($LASTEXITCODE)." }
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Git failed its version check.' }
 
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'trial_gui.py') -Destination $bundle
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'trial_cli.py') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $bundle
 $compiler = [IO.Path]::Combine($env:WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
 # Framework csc expects native Windows filenames; pass independently resolved, absolute paths.

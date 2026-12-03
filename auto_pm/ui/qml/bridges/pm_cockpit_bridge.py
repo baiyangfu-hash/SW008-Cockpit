@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any, cast
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
@@ -23,6 +25,7 @@ from auto_pm.contracts.pm_cockpit import (
     PmCockpitSnapshot,
 )
 from auto_pm.contracts.pm_facade import PmIntent
+from auto_pm.ui.agent_handoff import installed_cli_argv
 
 log = logging.getLogger(__name__)
 
@@ -211,6 +214,7 @@ class PmCockpitBridge(QObject):
         if type(snapshot_interval_ms) is not int or not 1_000 <= snapshot_interval_ms <= 60_000:
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
+        self._cli_argv = installed_cli_argv(workspace_root, control_root or workspace_root)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
         self._facade = facade or (
             PmFacadeService(control_root, execution_root=workspace_root)
@@ -331,6 +335,22 @@ class PmCockpitBridge(QObject):
         except PmCockpitError as error:
             return {"success": False, "message": str(error), "evidence": {}}
         return {"success": True, "evidence": evidence.model_dump(mode="json")}
+
+    @Slot(str, str, result=str)
+    def copyPlanningHandoff(self, project_id: str, request_id: str) -> str:
+        """Copy a read-only entry point; the agent discovers the live stage after opening it."""
+        query = [*self._cli_argv, "pm", "orient", project_id, "--json"]
+        message = (
+            f"请在本机接手已有需求 {request_id}。按下面的参数数组运行一次只读查询。"
+            "在 agent_handoffs 中只处理此任务号，按 required_inputs 和 conditional_inputs 准备并提交范围，"
+            "之后交我在驾驶舱审阅。如果当前没有该任务的交接项，请报告最新状态。\n"
+            + json.dumps(query, ensure_ascii=False)
+        )
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return "本机剪贴板不可用。"
+        clipboard.setText(message)
+        return "已复制。粘贴到本机 Agent 对话即可继续这张卡。"
 
     @Slot(str, str, str, str, result="QVariant")
     def createPlanningDraft(

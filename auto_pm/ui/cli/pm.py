@@ -61,7 +61,7 @@ from auto_pm.contracts.plan_checklist import (
 )
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PlanningScopeCard, PmIntent
 from auto_pm.domain.change.change_service import ChangeService
-from auto_pm.domain.change.constants import TransitionGuardError
+from auto_pm.domain.change.constants import DOMAINS, TransitionGuardError
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure import memory_gate_status
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
@@ -70,6 +70,7 @@ from auto_pm.infrastructure.personal_workspace import (
     personal_state_root,
 )
 from auto_pm.infrastructure.state_backup import read_state_backup_status
+from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.cli.approval_pin import (
     approval_pin_enforced,
     read_approval_pin,
@@ -1638,6 +1639,55 @@ def resume_pm(
     _emit_query(payload, as_json)
 
 
+def _agent_handoffs(resume: ContinuityResume) -> dict[str, dict[str, Any]]:
+    """Fill the saved part of a scope submission; leave every judgement to the agent."""
+    if resume.conflicts:
+        return {}
+    context = resume.context
+    command = installed_cli_argv(context.execution_root or context.workspace_root, context.control_root or context.workspace_root)
+    handoffs = {}
+    for item in resume.planning_workflow:
+        if item.next_action != "PREPARE_SCOPE":
+            continue
+        missing_domain = not item.filing_bound and not PmIntakeService.domain_for_stack(context.subject.stack)
+        missing_kind = not (item.filing_bound or item.saved_kind)
+        required = []
+        conditional = []
+        for param in plan_pm.params:
+            if not isinstance(param, click.Option):
+                continue
+            flag = param.opts[0]
+            if flag in {"--request-id", "--original-request"}:
+                continue
+            when = ""
+            if flag == "--change-action" and missing_kind:
+                when = "--kind change"
+            elif not (
+                _PLAN_REQUIRED in (param.help or "")
+                or (flag == "--domain" and missing_domain)
+                or (flag == "--kind" and missing_kind)
+            ):
+                continue
+            choices = list(param.type.choices) if isinstance(param.type, click.Choice) else []
+            if flag == "--domain":
+                choices = list(DOMAINS)
+            elif flag == "--safety-circuit":
+                choices = sorted(SAFETY_CIRCUIT_CHOICES)
+            description = {"flag": flag, "help": param.help or "", "repeatable": param.multiple, "choices": choices}
+            if when:
+                conditional.append({**description, "when": when})
+            else:
+                required.append(description)
+        handoffs[item.request_id] = {
+            "actor": item.actor, "next_action": item.next_action,
+            "argv_prefix": [*command, *item.command_help, "--request-id", item.request_id, "--original-request", item.objective],
+            "required_inputs": required, "conditional_inputs": conditional,
+            "acceptance_criteria": list(item.acceptance_criteria),
+            "after_submission": "回到驾驶舱，由本人审阅范围卡。",
+        }
+    return handoffs
+
+
 def _emit_query(payload: ContinuityResume, as_json: bool) -> None:
     """Check the answer once more at this consumer (a replaced facade must not slip through), then print it; nothing is printed when the check fails."""
     try:
@@ -1645,7 +1695,9 @@ def _emit_query(payload: ContinuityResume, as_json: bool) -> None:
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     if as_json:
-        click.echo(checked.model_dump_json(indent=2))
+        result = checked.model_dump(mode="json")
+        result["agent_handoffs"] = _agent_handoffs(checked)
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
     _echo_resume_text(checked)
 
@@ -1674,7 +1726,7 @@ def _echo_resume_text(payload: ContinuityResume) -> None:
             f"修订 {item.revision} | {item.plan_hash or '-'}"
         )
         if item.command_help:
-            click.echo(f"命令发现: auto-pm {' '.join(item.command_help)} --help")
+            click.echo("同一定位查询加 --json 可取得已填任务号的命令参数和待编制项。")
     for conflict in payload.conflicts:
         click.echo(f"冲突: {conflict}")
     for hint in payload.exit_hints:

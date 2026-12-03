@@ -17,6 +17,7 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.domain.change.change_service import ChangeService
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.ui.cli.guard_refusal import GuardClickRefusal
 
@@ -144,7 +145,9 @@ def project_of_handoff(ctx: click.Context, handoff_id: str) -> str:
         raise click.ClickException(str(error)) from error
 
 
-def require_runtime_identity_for_change(ctx: click.Context, change_number: str, project_id: str | None) -> None:
+def require_runtime_identity_for_change(
+    ctx: click.Context, change_number: str, project_id: str | None, *, change_service: ChangeService | None = None,
+) -> None:
     """Guard a command that is given a change number and maybe a project.
 
     The project comes from ``--pid``, else from the change order itself, else from the folder the order lives in.  A change order
@@ -153,15 +156,14 @@ def require_runtime_identity_for_change(ctx: click.Context, change_number: str, 
     from its folder, and when even that fails the command is refused with a hint to give ``--pid``.
     """
 
-    from auto_pm.domain.change.change_service import ChangeService
-
     resolved = (project_id or "").strip()
     if resolved:
         require_runtime_identity(ctx, resolved)
         return
     app_ctx: AppContext = ctx.find_root().obj
     try:
-        change = ChangeService(app_ctx.workspace_root).get_change_request(change_number)
+        service = change_service if change_service is not None else ChangeService(app_ctx.workspace_root)
+        change = service.get_change_request(change_number)
     except Exception:  # ambiguous or unreadable: the command itself reports it, and it writes nothing
         return
     if change is None:

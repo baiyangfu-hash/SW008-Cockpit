@@ -2169,6 +2169,7 @@ class ContinuityStore:
             unsubmitted_only = (
                 "AND NOT EXISTS (SELECT 1 FROM planning_scope_cards c WHERE c.request_id=d.request_id)"
             ) if has_cards else ""
+            has_filings = self._table_exists(conn, "planning_draft_intake_bindings")
             rows = conn.execute(
                 f"""SELECT d.* FROM planning_drafts d
                 WHERE d.subject_project_id=? AND NOT EXISTS (
@@ -2176,14 +2177,21 @@ class ContinuityStore:
                 ) {unsubmitted_only} ORDER BY d.created_at, d.request_id""",
                 (subject_project_id,),
             ).fetchall()
-            drafts = (
-                PlanningWorkflowItem(
+            drafts = []
+            plain = bool(rows) and is_plain_personal_workspace(self.workspace_root)
+            for row in rows:
+                draft = self._planning_draft_from_row(row)
+                bound = has_filings and conn.execute(
+                    "SELECT 1 FROM planning_draft_intake_bindings WHERE request_id=?", (draft.request_id,)
+                ).fetchone() is not None
+                hint = None if bound else self._draft_kind_hint(conn, draft.request_id)
+                drafts.append(PlanningWorkflowItem(
                     project_id=draft.subject_project_id, request_id=draft.request_id, objective=draft.objective,
-                    revision=0, plan_hash="", next_action="PREPARE_SCOPE",
-                    actor="agent", command_help=("pm", "plan"),
-                )
-                for draft in (self._planning_draft_from_row(row) for row in rows)
-            )
+                    acceptance_criteria=draft.acceptance_criteria, filing_bound=bound,
+                    saved_kind=hint.value if hint else "", revision=0, plan_hash="",
+                    next_action="LOCAL_DRAFT_ONLY" if plain else "PREPARE_SCOPE",
+                    actor="human" if plain else "agent", command_help=() if plain else ("pm", "plan"),
+                ))
             reviews = (
                 PlanningWorkflowItem(
                     project_id=subject_project_id, request_id=item.card.request_id, objective=item.objective,

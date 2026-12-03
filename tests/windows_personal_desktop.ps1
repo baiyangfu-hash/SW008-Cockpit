@@ -15,8 +15,9 @@ $observers = Join-Path $tests 'windows_trial_observations.py'
 $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP ('desktop-' + [guid]::NewGuid().ToString('N')))).FullName
 $client = Join-Path $scratch 'desktop.exe'
 $report = [ordered]@{
-    passed=$false; offline=$null; checks=@()
-    profiles='Two fresh user data profiles under one disposable Windows runner account'
+    schema_version='windows-personal-desktop.v2'; passed=$false; offline=$null; checks=@()
+    created_project=[ordered]@{ template='python-starter'; checks=@() }
+    profiles='Two clone profiles and a third new-project profile under one disposable Windows runner account'
     desktop='ShellExecute Open, native folder picker and Qt window; independent installed CLI observer'
 }
 
@@ -59,7 +60,7 @@ function Wait-Window($Launcher, [string]$Title) {
     throw "Missing native window '$Title'"
 }
 
-function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen) {
+function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProjectName='') {
     $stage = if ($Reopen) { "reopen-$Tag" } else { "first-$Tag" }
     $profile = Join-Path $scratch "profile-$Tag"
     $env:USERPROFILE = [IO.Directory]::CreateDirectory($profile).FullName
@@ -67,6 +68,12 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen) {
     $env:LOCALAPPDATA = [IO.Directory]::CreateDirectory((Join-Path $profile 'AppData/Local')).FullName
     $env:APPDATA = [IO.Directory]::CreateDirectory((Join-Path $profile 'AppData/Roaming')).FullName
     $root = Join-Path $scratch "$Tag/同名 工程"
+    if ($NewProjectName) {
+        $parent = [IO.Directory]::CreateDirectory((Join-Path $scratch 'Created projects')).FullName
+        if (-not $Reopen -and @(Get-ChildItem -Force -LiteralPath $parent).Count -ne 0) {
+            throw 'New project requires an empty test destination'
+        }
+    }
     $exe = Join-Path $Bundle 'SW008-Cockpit-Trial.exe'
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $true
@@ -77,10 +84,29 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen) {
     try {
         if (-not $Reopen) {
             $picker = Wait-Window $launcher '选择工程'
-            & $client $picker.Id open-project $root
-            if ($LASTEXITCODE -ne 0) { throw "Could not select the existing checkout: $stage" }
+            if ($NewProjectName) {
+                & $client $picker.Id create-project $parent $NewProjectName
+            } else {
+                & $client $picker.Id open-project $root
+            }
+            if ($LASTEXITCODE -ne 0) { throw "Could not select the project: $stage" }
         }
         $gui = Wait-Window $launcher '我的驾驶舱'
+        if ($NewProjectName) {
+            $created = @(Get-ChildItem -Directory -LiteralPath $parent)
+            if ($created.Count -ne 1 -or -not $created[0].Name.EndsWith("_$NewProjectName")) {
+                throw 'The new-project form did not create exactly one named project'
+            }
+            $root = $created[0].FullName
+            if (-not (Test-Path -LiteralPath (Join-Path $root '.copier-answers.yml') -PathType Leaf)) {
+                throw 'Generated project metadata missing'
+            }
+            $starter = & $bundledPython -I -B -X utf8 (Join-Path $root 'main.py')
+            if ($LASTEXITCODE -ne 0 -or $starter -notmatch '^SW-\d{4}-\d{3,} ready$') {
+                throw 'Generated starter failed to run'
+            }
+            $report.created_project.starter_output = $starter
+        }
         if (-not $Reopen) {
             $null = Read-Drafts $root ''
             & $client $gui.Id save $Goal
@@ -100,10 +126,15 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen) {
         if (-not $gui.CloseMainWindow()) { throw 'Normal window close refused' }
         if (-not $launcher.WaitForExit(15000) -or $launcher.ExitCode -ne 0) { throw 'Launcher did not exit cleanly' }
         if (-not $gui.WaitForExit(1500)) { throw 'GUI process survived normal close' }
-        $report.checks += [pscustomobject]@{
+        $check = [pscustomobject]@{
             stage=$stage; request_id=$requestId; objective=$Goal; project=$root
             executable_sha256=(Get-FileHash -LiteralPath $exe).Hash; gui_pid=$gui.Id
             exit_code=$launcher.ExitCode; after_close=(Assert-TrialStopped -Bundle $Bundle)
+        }
+        if ($NewProjectName) {
+            $report.created_project.checks += $check
+        } else {
+            $report.checks += $check
         }
         Save-Report
         return $requestId
@@ -119,7 +150,7 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen) {
 }
 
 function Check-Visibility {
-    $results = foreach ($goals in @(@('A','Silver maple','Blue ocean'),@('B','Blue ocean','Silver maple'))) {
+    $results = foreach ($goals in @(@('A','Silver maple','Blue ocean'),@('B','Blue ocean','Silver maple'),@('New','Copper garden','Silver maple'))) {
         $result = & $hostPython -I -B -X utf8 $observers visible $Evidence @goals
         if ($LASTEXITCODE -ne 0) { return }
         $result
@@ -167,6 +198,11 @@ try {
     }
     & $hostPython -I -B -X utf8 $fixture verify $scratch
     if ($LASTEXITCODE -ne 0) { throw 'Shared file or checkout isolation check failed' }
+    $newId = Open-Trial New 'Copper garden' $false 'Greenhouse'
+    $reopenedId = Open-Trial New 'Copper garden' $true 'Greenhouse'
+    if (-not $newId -or $newId -ne $reopenedId -or $newId -in @($a, $b)) {
+        throw 'New project did not retain its own draft after restart'
+    }
     if ($isolation.Controller.HasExited) { throw 'Outbound isolation ended before desktop checks completed' }
     $report.shared_file = 'Shared drawing.md'
     Disable-TrialFirewall $isolation
@@ -174,12 +210,12 @@ try {
     foreach ($name in $savedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name,$savedEnvironment[$name]) }
 
     $visible = @(Check-Visibility)
-    if ($visible.Count -ne 2) {
+    if ($visible.Count -ne 3) {
         $winps = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
         & $winps -NoProfile -NonInteractive -File (Join-Path $tests 'windows_trial_ocr.ps1') -Directory $Evidence
         $visible = @(Check-Visibility)
     }
-    if ($visible.Count -ne 2) {
+    if ($visible.Count -ne 3) {
         $venv = Join-Path $scratch 'ocr-env'
         & $hostPython -I -m venv $venv
         if ($LASTEXITCODE -ne 0) { throw 'Fallback OCR environment creation failed' }
@@ -190,8 +226,9 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Fallback OCR failed' }
         $visible = @(Check-Visibility)
     }
-    if ($visible.Count -ne 2) { throw 'Saved rows absent on reopened desktops' }
-    $report.visible = $visible
+    if ($visible.Count -ne 3) { throw 'Saved rows absent on reopened desktops' }
+    $report.visible = @($visible[0], $visible[1])
+    $report.created_project.visible = $visible[2]
     $report.passed = $true
 } catch {
     $report.error = $_.Exception.Message

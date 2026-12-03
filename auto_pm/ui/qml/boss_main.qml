@@ -201,6 +201,9 @@ ApplicationWindow {
         actionAlert: root.actionAlert
         onActionAlertDismissed: root.clearActionAlert(root.actionAlertKey)
         onRecheckRequested: root.refreshSnapshot()
+        onCopyHandoffRequested: function(projectId, requestId) {
+            root.statusMessage = pmCockpitBridge.copyPlanningHandoff(projectId, requestId)
+        }
         onDraftInputChanged: root.planningDraft = null
         onPlanningDraftRequested: function(projectId, objective, acceptanceText, kind) {
             var response = pmCockpitBridge.createPlanningDraft(
@@ -208,6 +211,7 @@ ApplicationWindow {
             )
             root.statusMessage = response.message || "草稿未保存。"
             root.planningDraft = response.success ? response.draft : null
+            if (response.success) root.refreshSnapshot()
         }
         onEvidenceRequested: root.showEvidence(projectId)
         onScopeApprovalConfirmed: function(requestId, planHash, pinRequired) {

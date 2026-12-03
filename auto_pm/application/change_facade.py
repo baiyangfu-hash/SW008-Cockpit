@@ -10,8 +10,11 @@ Change Facade 接口层"""
 from typing import Any
 
 from auto_pm.application.core.protocols import ChangeServiceProtocol, ProjectServiceProtocol
+from auto_pm.domain.change.constants import APPROVING_STATUSES
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
 from auto_pm.domain.models import ChangeRequest, ChangeSummary
+from auto_pm.infrastructure.personal_planning import personal_project_cabinet
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.ui.contracts.commands.change_commands import (
     CreateChangeCommand,
     TransitionChangeCommand,
@@ -34,7 +37,9 @@ class ChangeFacade:
         change_service: ChangeServiceProtocol | None = None,
         project_service: ProjectServiceProtocol | None = None,
         ledger_reconciler: LedgerReconciler | None = None,
+        *, workspace_root: str | None = None,
     ):
+        self._workspace_root = workspace_root
         self._change_service = change_service
         self._project_service = project_service
         self._ledger_reconciler = ledger_reconciler
@@ -132,6 +137,10 @@ class ChangeFacade:
         try:
             if not self._change_service:
                 return CommandResult(success=False, message="No change_service", payload=None)
+            if (command.target_status in APPROVING_STATUSES or command.target_status == "completed") and (
+                self._workspace_root and personal_state_root(self._workspace_root) is not None
+            ):
+                return CommandResult(success=False, message="此处只办理变更。请由本人通过驾驶舱的人审入口或 change transition 完成审批。", payload=None)
             self._change_service.transition_status(
                 change_number=command.change_id,
                 new_status=command.target_status,
@@ -265,6 +274,9 @@ class ChangeFacade:
                     success=False, message=f"项目不存在: {project_id}", payload=None
                 )
 
+            state = personal_state_root(self._workspace_root) if self._workspace_root else None
+            if state is not None:
+                project_path = str(personal_project_cabinet(state, project_id))
             if auto_fix:
                 diff: ReconcileDiff = self._ledger_reconciler.auto_fix(project_path)
             else:

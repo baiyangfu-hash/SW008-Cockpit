@@ -119,11 +119,10 @@ def make_template_service(workspace_root: str) -> Any | None:
         TemplateService 实例或 None（无 templates/ 目录时）
     """
     try:
+        from auto_pm.application.core.paths import installed_templates_dir
         from auto_pm.application.core.template_service import TemplateService
 
-        root_templates = Path(__file__).parent.parent.parent / "templates"
-        pkg_templates = Path(__file__).parent.parent / "templates"
-        templates_dir = root_templates if root_templates.is_dir() else pkg_templates
+        templates_dir = installed_templates_dir()
 
         if not templates_dir.is_dir():
             return None

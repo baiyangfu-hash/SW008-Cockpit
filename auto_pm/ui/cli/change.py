@@ -26,6 +26,7 @@ from rich.console import Console
 from rich.table import Table
 
 from auto_pm.app_context import AppContext
+from auto_pm.application.core.planning_change_service import planning_changes
 from auto_pm.change.change_service import ChangeService, missing_process_scope
 from auto_pm.change.constants import (
     ALL_STATUSES,
@@ -37,6 +38,7 @@ from auto_pm.change.constants import (
     URGENCY_LEVELS,
 )
 from auto_pm.change.track_classifier import ChangeTrack, ChangeTrackClassifier
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.models import ChangeRequest
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval, require_approval_pin
 from auto_pm.ui.cli.caller_path import CallerPath
@@ -306,9 +308,18 @@ def _display_section_10(cr: ChangeRequest) -> None:
 
 
 @click.group(name="change")
+@click.option("--shared", is_flag=True, help="在个人工作区明确选择工程内已有的共享变更单。")
 @click.pass_context
-def change_group(ctx: click.Context) -> None:
-    """变更管理 - 变更单创建/查询/状态流转"""
+def change_group(ctx: click.Context, shared: bool) -> None:
+    """变更管理。个人工作区新建和办理的变更默认保存在本机，团队工作区仍使用工程变更台账。"""
+    ctx.meta["shared_changes"] = shared
+
+
+def _changes(ctx: click.Context) -> ChangeService:
+    workspace = Path(ctx.obj.workspace_root)
+    if ctx.meta.get("shared_changes"):
+        return ChangeService(str(workspace))
+    return planning_changes(workspace)
 
 
 @change_group.command(name="list")
@@ -329,8 +340,7 @@ def cmd_list(
     默认紧凑模式：关键短列（编号/领域/性质/范围/状态/申请人/日期）不换行，
     标题列单行省略号截断。--full 模式下标题列自动换行完整显示。
     """
-    app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
     summaries = svc.list_change_requests(project_id, status=status, domain=domain)
 
     if not summaries:
@@ -376,8 +386,7 @@ def cmd_list(
 @click.pass_context
 def cmd_show(ctx: click.Context, change_number: str, pid: str | None) -> None:
     """查看变更单详情"""
-    app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
     cr = svc.get_change_request(change_number, project_id=pid)
 
     if cr is None:
@@ -445,7 +454,10 @@ def cmd_create(
     """创建变更单（生成 CHG-*.md 文件并更新台帐）"""
     require_runtime_identity(ctx, project_id)
     app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    personal = personal_state_root(app_ctx.workspace_root) is not None
+    if personal and ctx.meta.get("shared_changes"):
+        raise click.ClickException("个人工作区的新建变更默认保存在本机。请使用 change create，--shared 用于办理已有共享变更。")
+    svc = _changes(ctx)
 
     try:
         cr = svc.create_change_request(
@@ -466,6 +478,8 @@ def cmd_create(
             scope=impact_scope,
         )
         console.print(f"[green]变更单创建成功: {cr.change_number}[/green]")
+        if personal:
+            console.print("  保存位置: 本机个人变更台账")
         if track == ChangeTrack.QUICK:
             console.print("  [cyan]通道: Quick Track (轻量通道) ⚡ - 局部改动，推荐简化审批[/cyan]")
         else:
@@ -629,8 +643,8 @@ def cmd_transition(
         # evidence and the deploy bookkeeping brings the user's switch consent; an agent session with neither is refused here.
         refuse_agent_approval(f"把变更单 {change_number} 推到完成", approval_evidence_ref)
     # After the approval PIN (audit 72): a PIN refusal comes first, as it always did; no write happens before this check.
-    require_runtime_identity_for_change(ctx, change_number, pid)
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
+    require_runtime_identity_for_change(ctx, change_number, pid, change_service=svc)
 
     try:
         cr = svc.transition_status(
@@ -744,9 +758,9 @@ def cmd_edit(
     constraint_impacts/domain_impacts 两个 dict 字段因 CLI 输入繁琐，
     留给 GUI EditChangeDialog 编辑（见 spec.md M3.5-8 说明）。
     """
-    require_runtime_identity_for_change(ctx, change_number, pid)
     app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
+    require_runtime_identity_for_change(ctx, change_number, pid, change_service=svc)
 
     # 收集实际要更新的字段（跳过 None）
     updates: dict[str, Any] = {}

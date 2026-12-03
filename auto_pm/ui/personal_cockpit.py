@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -22,11 +23,14 @@ from PySide6.QtWidgets import (
 )
 
 from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
+from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.infrastructure.personal_workspace import (
     personal_state_root,
     register_personal_workspace,
 )
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
+from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 
 
@@ -95,6 +99,67 @@ class PersonalCockpit(QObject):
             self._choosing = True
             QTimer.singleShot(0, self.choose_folder)
 
+    def _new_python_project(self, parent: QDialog, initial_parent: str) -> Path | None:
+        dialog = QDialog(parent)
+        dialog.setWindowTitle("新建 Python 工程")
+        dialog.setMinimumWidth(480)
+        form = QFormLayout(dialog)
+        name = QLineEdit()
+        name.setAccessibleName("工程名称")
+        form.addRow("工程名称", name)
+        location = QLineEdit(initial_parent)
+        location.setAccessibleName("存放目录")
+        row = QHBoxLayout()
+        row.addWidget(location)
+        browse = QPushButton("选择目录…")
+        row.addWidget(browse)
+        form.addRow("存放目录", row)
+        message = QLabel()
+        message.setWordWrap(True)
+        form.addRow(message)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(dialog.reject)
+        buttons.addWidget(cancel)
+        create = QPushButton("创建并打开")
+        create.setDefault(True)
+        buttons.addWidget(create)
+        form.addRow(buttons)
+        created = None
+
+        def browse_parent() -> None:
+            chosen = QFileDialog.getExistingDirectory(dialog, "选择工程存放目录", location.text())
+            if chosen:
+                location.setText(chosen)
+
+        def create_project() -> None:
+            nonlocal created
+            directory = Path(location.text().strip())
+            project_name = name.text().strip()
+            if not project_name or not directory.is_absolute() or not directory.is_dir():
+                message.setText("请输入工程名称并选择已存在的存放目录。")
+                return
+            try:
+                projects = ProjectService(str(directory))
+                use_cases = WorkbenchUseCases(projects, template_service=make_template_service(str(directory)))
+                code = projects.generate_project_code("SW")
+                outcome = use_cases.create_project(code, project_name, "python", "", "SW", str(directory))
+            except (OSError, ValueError, RuntimeError) as error:
+                message.setText(str(error))
+                return
+            if not outcome.success or not outcome.payload:
+                message.setText(outcome.message)
+                return
+            created = Path(outcome.payload["path"])
+            dialog.accept()
+
+        browse.clicked.connect(browse_parent)
+        create.clicked.connect(create_project)
+        name.setFocus()
+        dialog.exec()
+        return created
+
     def choose_folder(self, previous: Path | None = None, problem: str = "") -> bool:
         self._choosing = True
         try:
@@ -122,6 +187,9 @@ class PersonalCockpit(QObject):
             actions = QHBoxLayout()
             demo = QPushButton("体验示例")
             actions.addWidget(demo)
+            create = QPushButton("新建 Python 工程…")
+            create.setObjectName("createPythonProject")
+            actions.addWidget(create)
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
@@ -147,7 +215,17 @@ class PersonalCockpit(QObject):
                     return
                 dialog.accept()
 
+            def new_project() -> None:
+                parent = entry.text().strip()
+                if initial is not None and parent == str(initial):
+                    parent = str(initial.parent)
+                created = self._new_python_project(dialog, parent)
+                if created is not None:
+                    entry.setText(str(created))
+                    submit_folder()
+
             browse.clicked.connect(select_directory)
+            create.clicked.connect(new_project)
             submit.clicked.connect(lambda: submit_folder())
             demo.clicked.connect(lambda: submit_folder(True))
             cancel.clicked.connect(dialog.reject)

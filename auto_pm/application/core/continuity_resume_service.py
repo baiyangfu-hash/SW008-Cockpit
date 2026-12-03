@@ -219,6 +219,14 @@ class ContinuityResumeService:
             except ContinuityStoreError as error:
                 raise ContinuityResumeError(f"收件箱无法读取: {error}") from error
 
+        # A draft may be prepared while a different Mission is running. Keep the
+        # active Run's legal action independent from the selected draft's handoff.
+        if db_exists:
+            try:
+                planning = self._store.list_planning_workflow(context.subject_project_id)
+            except (ContinuityStoreError, ValueError) as error:
+                raise ContinuityResumeError(f"无法安全读取规划进度: {error}") from error
+
         next_action = self._next_action(
             mission.state if mission else None,
             work.state if work else None,
@@ -240,11 +248,6 @@ class ContinuityResumeService:
             # nothing here opens or creates the store.
             # D-357: raw notes take over this one state only (somebody already said what they want; triage it first).
             # Every other state keeps its own next action; the ``notes`` block is reported in all of them.
-            if db_exists:
-                try:
-                    planning = self._store.list_planning_workflow(context.subject_project_id)
-                except (ContinuityStoreError, ValueError) as error:
-                    raise ContinuityResumeError(f"无法安全读取规划进度: {error}") from error
             if planning:
                 next_action = planning[0].next_action if len(planning) == 1 else "CHOOSE_PLANNING_REQUEST"
             else:

@@ -63,6 +63,10 @@ class PmIntakeService:
         self._store = store or IntakeStore(self._root)
         self._changes = change_service or planning_changes(self._root)
 
+    @staticmethod
+    def domain_for_stack(stack: str) -> str | None:
+        return _STACK_DOMAINS.get(stack.lower())
+
     def resolve_domain(self, project_id: str, explicit: str = "") -> str:
         """Return the technical domain: the explicit one, else the one the project stack implies."""
 
@@ -79,7 +83,7 @@ class PmIntakeService:
             stack = context.subject.stack
         except WorkspaceContextError:
             stack = "unknown"
-        domain = _STACK_DOMAINS.get(stack.lower())
+        domain = self.domain_for_stack(stack)
         if domain is None:
             raise PlanningDomainRequiredError(
                 f"无法从项目技术栈推断技术领域（栈: {stack}），请显式给出 --domain"

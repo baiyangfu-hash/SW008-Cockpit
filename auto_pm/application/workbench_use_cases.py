@@ -297,24 +297,24 @@ class WorkbenchUseCases:
             from auto_pm.application.core.constants import get_template_name
             from auto_pm.application.core.paths import (
                 ProjectDestinationError,
+                project_folder_name,
                 resolve_project_destination,
             )
 
             try:
                 dest_root = resolve_project_destination(self.project_service.workspace_root, stack, dest_dir or None)
+                project_dir = project_folder_name(project_id, project_name)
             except ProjectDestinationError as error:
                 return CommandOutcome(False, str(error))
-            project_dir = f"{project_id}_{project_name}"
             dest_path = os.path.abspath(os.path.join(dest_root, project_dir))
             if os.path.exists(dest_path):
                 return CommandOutcome(False, f"目标路径已存在: {dest_path}")
 
-            template_name = get_template_name(stack, mode if stack == "plc" else "")
+            template_name = get_template_name(stack, mode, available=self.template_service.list_templates())
             try:
                 business_line, _ = resolve_business_line(project_id, business_line or None)
             except InvalidBusinessLineError as error:
                 return CommandOutcome(False, str(error))
-            os.makedirs(dest_root, exist_ok=True)
             self.template_service.copy_template(
                 template_name,
                 dest_path,
@@ -333,7 +333,8 @@ class WorkbenchUseCases:
                     self.project_service.retrofit_project_by_path(dest_path)
                 except Exception:
                     pass
-            self.project_service.sync_to_cache(force_full=True)
+            if self.project_service.is_cache_available():
+                self.project_service.sync_to_cache(force_full=True)
             try:
                 from auto_pm.infrastructure.logging.audit import audit_log
 

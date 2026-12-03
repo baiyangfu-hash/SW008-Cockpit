@@ -1,0 +1,162 @@
+name: Qualify the Windows cockpit with a live Luna task
+on:
+  workflow_call:
+    inputs:
+      product_commit:
+        type: string
+        required: true
+      wheel_artifact_id:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-user-journey:
+    runs-on: windows-2025
+    timeout-minutes: 22
+    env:
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+      QT_QPA_PLATFORM: offscreen
+      PRODUCT_COMMIT: ${{ inputs.product_commit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.product_commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.wheel_artifact_id }}
+          path: ${{ runner.temp }}/accepted
+          merge-multiple: true
+      - name: Install the accepted wheel and verify its provenance
+        shell: pwsh
+        run: |
+          $base = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/customer-trial"
+          $reports = New-Item -ItemType Directory -Path "$base/acceptance/feature-trial"
+          $exchange = New-Item -ItemType Directory -Path "$base/exchange"
+          $wheel = @(Get-ChildItem "$env:RUNNER_TEMP/accepted/product-wheel/*.whl")
+          if ($wheel.Count -ne 1) { throw 'Expected one accepted wheel' }
+          $receipt = Get-Content -Raw "$env:RUNNER_TEMP/accepted/installed-product-report/summary.json" | ConvertFrom-Json
+          if (-not $receipt.steps.Count -or $receipt.wheel_sha256 -ne (Get-FileHash $wheel[0] -Algorithm SHA256).Hash -or @($receipt.steps | Where-Object result -ne PASS).Count) { throw 'Accepted wheel mismatch' }
+          python -m venv "$base/env"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $py = (Get-Item "$base/env/Scripts/python.exe").FullName
+          & $py -I -m pip install --disable-pip-version-check -c requirements/windows-py312.txt $wheel[0].FullName pytest mypy ruff
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "TRIAL_DIR=$base" >> $env:GITHUB_ENV
+          "TRIAL_PYTHON=$py" >> $env:GITHUB_ENV
+          "FEATURE_EVIDENCE=$reports" >> $env:GITHUB_ENV
+          "SW008_LUNA_EXCHANGE=$exchange" >> $env:GITHUB_ENV
+          @{product_commit=$env:PRODUCT_COMMIT; wheel_sha256=$receipt.wheel_sha256; github_run_id=$env:GITHUB_RUN_ID; run_attempt=$env:GITHUB_RUN_ATTEMPT} |
+            ConvertTo-Json | Set-Content -Encoding utf8 "$reports/provenance.json"
+      - name: Start the installed GUI and wait for its approved synthetic task to reach Luna
+        shell: pwsh
+        run: |
+          $probe = (Resolve-Path tests/installed_workflow_approval_probe.py).Path
+          $scratch = New-Item -ItemType Directory -Path "$env:TRIAL_DIR/work"
+          $out = "$env:TRIAL_DIR/mission-stdout.txt"
+          $err = "$env:TRIAL_DIR/mission-stderr.txt"
+          $argsToPass = "-I -X utf8 `"$probe`" `"$scratch`" luna-live `"$env:FEATURE_EVIDENCE`""
+          $process = Start-Process -FilePath $env:TRIAL_PYTHON -ArgumentList $argsToPass -WorkingDirectory $scratch -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+          "MISSION_PID=$($process.Id)" >> $env:GITHUB_ENV
+          $deadline = [DateTime]::UtcNow.AddMinutes(3)
+          while (-not (Test-Path "$env:SW008_LUNA_EXCHANGE/request.json")) {
+            if ($process.HasExited -or [DateTime]::UtcNow -ge $deadline) {
+              Get-Content $err -Tail 35
+              throw 'The installed workflow did not issue its task'
+            }
+            Start-Sleep 1
+          }
+          $request = Get-Content -Raw "$env:SW008_LUNA_EXCHANGE/request.json" | ConvertFrom-Json
+          if ($request.schema -ne 'sw008-luna-request.v1' -or $request.github_run_id -ne $env:GITHUB_RUN_ID) { throw 'Wrong task identity' }
+          Write-Output ("::notice title=SW008 live synthetic task::" + ($request | ConvertTo-Json -Compress -Depth 5))
+      - name: Deliver the live synthetic request
+        uses: actions/upload-artifact@v4
+        with:
+          name: luna-request-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/customer-trial/exchange/request.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Return Luna's answer to the same waiting operation
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I tests/receive_luna_response.py
+      - name: Verify the original GUI task reached final acceptance
+        shell: pwsh
+        run: |
+          $p = Get-Process -Id $env:MISSION_PID -ErrorAction SilentlyContinue
+          if ($p -and -not $p.WaitForExit(150000)) { throw 'The original task is still running' }
+          Get-Content "$env:TRIAL_DIR/mission-stdout.txt" -Tail 8
+          Get-Content "$env:TRIAL_DIR/mission-stderr.txt" -Tail 35
+          if (-not (Test-Path "$env:FEATURE_EVIDENCE/luna-mission.json")) { throw 'Missing Mission acceptance evidence' }
+          $result = Get-Content -Raw "$env:FEATURE_EVIDENCE/luna-mission.json" | ConvertFrom-Json
+          if ($result.result -ne 'PASS') { throw 'The live Mission did not pass' }
+      - name: Create and reopen a project using the installed product
+        if: ${{ !cancelled() && env.TRIAL_PYTHON != '' }}
+        shell: pwsh
+        run: '& $env:TRIAL_PYTHON -I -X utf8 tests/installed_project_journey.py --evidence-dir $env:FEATURE_EVIDENCE'
+      - name: Exercise independent capabilities in isolated fixtures
+        if: ${{ !cancelled() && env.TRIAL_PYTHON != '' }}
+        shell: pwsh
+        run: '& $env:TRIAL_PYTHON -I -X utf8 tests/installed_feature_checks.py --evidence-dir $env:FEATURE_EVIDENCE'
+      - name: Index installed functions and preserve test coverage
+        if: ${{ !cancelled() && env.TRIAL_PYTHON != '' }}
+        shell: pwsh
+        run: |
+          Copy-Item docs/feature-assets.md "$env:FEATURE_EVIDENCE/功能资产清单.md"
+          & $env:TRIAL_PYTHON -I -X utf8 tests/installed_asset_inventory.py --evidence-dir $env:FEATURE_EVIDENCE
+      - name: Preserve the synthetic receipts even if a feature failed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SW008-feature-trial-${{ inputs.product_commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/customer-trial/acceptance/
+          if-no-files-found: warn
+          retention-days: 90
+
+  read-live-request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      # Expose the live inputs to the external operator using a completed, read-only
+      # GitHub job. Neither the product process nor Luna receives a repository token.
+      - name: Wait for the installed cockpit to issue its request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          artifact="luna-request-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          for attempt in $(seq 1 80); do
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$artifact" --jq '.total_count') || exit 1
+            if [ "$count" = 1 ]; then exit 0; fi
+            if (( attempt % 4 == 0 )); then
+              finished=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+                --jq '[.jobs[] | select((.name | endswith("windows-user-journey")) and .status == "completed")] | length') || exit 1
+              if [ "$finished" != 0 ]; then
+                echo "Windows finished before publishing a live request. See the Windows job for its diagnosis."
+                exit 1
+              fi
+            fi
+            sleep 4
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: luna-request-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/request
+      - name: Read the actual, synthetic model input
+        env:
+          REQUEST_PATH: ${{ runner.temp }}/request/request.json
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          request = json.loads(Path(os.environ['REQUEST_PATH']).read_text(encoding='utf-8-sig'))
+          assert request['schema'] == 'sw008-luna-request.v1' and request['github_run_id'] == os.environ['GITHUB_RUN_ID']
+          print('SW008_LUNA_REQUEST=' + json.dumps(request, ensure_ascii=True, separators=(',', ':')))
+          PY

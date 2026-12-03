@@ -101,6 +101,7 @@ def test_same_scope_card_recovers_after_parent_policy_becomes_readable(tmp_path:
         outage.setattr(ApprovalProofService, "_git", temporarily_unreadable)
         answer = json.loads(invoke("orient", project, "--json"))
         assert answer["next_legal_action"] == "RESTORE_APPROVAL_POLICY"
+        assert answer["agent_handoffs"] == {}
         assert answer["human_proof"]["issue"] == "ENCLOSING_POLICY"
         assert not answer["mission"] and not answer["run"]
         snapshot = cockpit.snapshot()
@@ -118,5 +119,6 @@ def test_same_scope_card_recovers_after_parent_policy_becomes_readable(tmp_path:
     assert restored == before
     answer = json.loads(invoke("orient", project, "--json"))
     assert answer["next_legal_action"] == "AWAIT_HUMAN_SCOPE_REVIEW"
+    assert answer["agent_handoffs"] == {}
     assert answer["human_proof"]["status"] == "PIN_REQUIRED"
     assert not answer["mission"] and not answer["run"]

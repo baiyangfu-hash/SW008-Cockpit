@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 import auto_pm
+from auto_pm.ui.agent_handoff import installed_cli_argv
 
 PID = "SW-2099-902"
 PROJECT = PID + "_SharedDrawing"
 FILE = PROJECT + "/drawing.md"
 REQUEST = "REQ-SYNTHETIC-ALICE-902"
 PRIVATE = "PRIVATE-ALICE-UNSHARED-902"
+PRIVATE_CHANGE = "PRIVATE-UNSUBMITTED-CHANGE-902"
 PUBLIC = "Shared drawing revision 2"
 SPECS = "00_Obsidian_Base全局规范文件仓库"
 
@@ -136,6 +140,7 @@ def verify_shared_objects(remote: Path, env: dict[str, str]) -> None:
     objects = git(remote, env, "cat-file", "--batch-all-objects", "--batch")
     assert PUBLIC.encode() in objects
     assert PRIVATE.encode() not in objects
+    assert PRIVATE_CHANGE.encode() not in objects
     assert REQUEST.encode() not in objects
 
 
@@ -203,6 +208,28 @@ def verify(base: Path) -> dict[str, object]:
     a_drafts = json.loads(cli(a, alice, "pm", "drafts", "--project-id", PID))["drafts"]
     assert len(a_drafts) == 1 and a_drafts[0]["draft"]["request_id"] == REQUEST
     assert PRIVATE in json.dumps(a_drafts)
+    created = cli(a, alice, "change", "create", "--pid", PID, "--domain", "SCPT", "--nature", "OPT",
+                  "--scope", "MODULE", "--applicant", "Synthetic Alice", "--necessity", "Review one drawing",
+                  "--background", PRIVATE_CHANGE)
+    number = re.search(r"CHG-SCPT-\d{4}-\d+", created)
+    assert number, created
+    change_id = number.group()
+    assert PRIVATE_CHANGE in cli(a, alice, "change", "show", change_id, "--pid", PID)
+    portable_handoff = None
+    if sys.platform == "win32" and (Path(sys.executable).parent / "python312._pth").is_file():
+        # Simulate an Agent launched independently of the GUI on a PC with
+        # neither a system Git nor the GUI's bundled Git on its PATH.
+        shell_env = {**alice, "PATH": str(Path(os.environ["SystemRoot"]) / "System32")}
+        assert shutil.which("git", path=shell_env["PATH"]) is None
+        handoff = installed_cli_argv(str(a), str(a))
+        assert str(Path(sys.executable).parent.parent / "trial_cli.py") in handoff
+        status = json.loads(run([*handoff, "pm", "orient", PID, "--json"], base, shell_env))
+        submitted, = status["planning_workflow"]
+        assert submitted["request_id"] == REQUEST and submitted["revision"] == 1 and submitted["plan_hash"]
+        assert submitted["next_action"] == "AWAIT_HUMAN_SCOPE_REVIEW"
+        assert status["human_proof"]["status"] == "LEGACY_CONFIRMATION"
+        assert status["agent_handoffs"] == {}
+        portable_handoff = "PASS"
     assert git(remote, alice, "show-ref") == baseline, "Planning updated remote refs"
     changed = git(a, alice, "status", "--porcelain", "--ignored", "--untracked-files=all")
     assert not changed, f"Private files in checkout: {changed!r}"
@@ -220,6 +247,8 @@ def verify(base: Path) -> dict[str, object]:
     ]
     git(b, bob, "pull", "--ff-only")
     assert (b / FILE).read_text(encoding="utf-8").strip() == PUBLIC
+    assert change_id not in cli(b, bob, "change", "list", PID)
+    assert PRIVATE_CHANGE in cli(a, alice, "change", "show", change_id, "--pid", PID)
     assert not json.loads(cli(b, bob, "pm", "drafts", "--project-id", PID))["drafts"]
     assert a_drafts == json.loads(cli(a, alice, "pm", "drafts", "--project-id", PID))["drafts"]
     verify_shared_objects(remote, alice)
@@ -250,9 +279,11 @@ def verify(base: Path) -> dict[str, object]:
         "clones": 2,
         "private_scope_survived_reopen": True,
         "colleague_drafts": 0,
+        "explicit_change_private_after_pull": change_id,
         "private_markers_in_remote_objects": 0,
         "shared_paths": [FILE],
         "explicit_public_claim": "PASS",
+        "portable_agent_handoff_without_system_git": portable_handoff,
     }
 
 

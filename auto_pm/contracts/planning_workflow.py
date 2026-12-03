@@ -39,7 +39,10 @@ class PlanningWorkflowItem(BaseModel):
     objective: str
     revision: int
     plan_hash: str
-    next_action: Literal["PREPARE_SCOPE", "AWAIT_HUMAN_SCOPE_REVIEW", "RESTORE_APPROVAL_POLICY"]
+    acceptance_criteria: tuple[str, ...] = ()
+    filing_bound: bool = False
+    saved_kind: str = ""
+    next_action: Literal["PREPARE_SCOPE", "AWAIT_HUMAN_SCOPE_REVIEW", "RESTORE_APPROVAL_POLICY", "LOCAL_DRAFT_ONLY"]
     actor: Literal["agent", "human", "maintainer"]
     # An entry point for discovery, not a runnable command or an authorization.
     command_help: tuple[str, ...] = ()

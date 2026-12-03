@@ -37,7 +37,11 @@ from rich.table import Table
 from yaml import dump as yaml_dump
 
 from auto_pm.app_context import AppContext
-from auto_pm.application.core.paths import ProjectDestinationError, resolve_project_destination
+from auto_pm.application.core.paths import (
+    ProjectDestinationError,
+    project_folder_name,
+    resolve_project_destination,
+)
 from auto_pm.application.core.project_scanner import unfindable_project_folder
 from auto_pm.contracts.workspace_context import (
     KIND_LABELS,
@@ -446,21 +450,18 @@ def cmd_create(
         project_type = default_project_types.get(mode, "single_machine")
 
     # 根据技术栈选择模板（M3-Iter7: 统一从 core.constants 读取；H-2: 支持 mode 参数）
-    template_name = get_template_name(stack, mode if stack == "plc" else "")
+    tpl_svc = TemplateService(app_ctx.templates_dir)
+    template_name = get_template_name(stack, mode, available=tpl_svc.list_templates())
 
     # 默认项目存放目录：优先使用工作区下的分类目录，废除写死在 auto-pm 源码包的逻辑
     try:
         dest_root = resolve_project_destination(app_ctx.workspace_root, stack, dest_dir)
+        project_dir = project_folder_name(project_id, project_name)
     except ProjectDestinationError as error:
         console.print(f"[red]错误: {error}[/red]")
         ctx.exit(1)
 
     # 目标路径
-    project_dir = f"{project_id}_{project_name}"
-    unfindable = unfindable_project_folder(project_dir)  # TD-SW008-619：扫描器跳过的名字建出来也找不到
-    if unfindable:
-        console.print(f"[red]错误: {unfindable}[/red]")
-        ctx.exit(1)
     dest_path = os.path.join(dest_root, project_dir)
 
     if os.path.exists(dest_path):
@@ -514,7 +515,6 @@ def cmd_create(
             ctx.exit(1)
 
     # 调用 Copier 模板
-    tpl_svc = TemplateService(app_ctx.templates_dir)
     # V0.2.1-P1-3: data 字典增加 stack/mode/business_line 字段
     # V0.2.1-P1-4: shared-library 模式增加 library_name 字段
     data: dict[str, Any] = {
@@ -543,8 +543,6 @@ def cmd_create(
         data["station_instances"] = list(stations)
 
     try:
-        # 确保目标根目录存在
-        os.makedirs(dest_root, exist_ok=True)
         tpl_svc.copy_template(template_name, dest_path, data)
         # 不再往 PM_SESSION 里写 Spec Snapshot（TD-SW008-583）：PM_SESSION 已退役，读快照的检查也已退役（TD-561）；
         # 以前按 PM_SESSION_<项目号>.md 找文件，共享库模式生成的是 PM_SESSION_<库名>.md，找不到就让建项目退出码 1。

@@ -261,6 +261,29 @@ class ProjectDestinationError(ValueError):
     """The place a new project was asked to go is not acceptable; nothing was created."""
 
 
+def installed_templates_dir() -> Path:
+    """Use the full product's existing templates, or the standalone wheel's resources."""
+    package = Path(__file__).resolve().parents[2]
+    full = package.parent / "templates"
+    if full.is_dir() and (package.parent / "main.py").is_file() and (package.parent / "pyproject.toml").is_file():
+        return full
+    return package / "templates"
+
+
+def project_folder_name(project_id: str, project_name: str) -> str:
+    """A project must be a single portable directory name, visible to the scanner."""
+    from auto_pm.application.core.project_scanner import unfindable_project_folder
+
+    for value in (project_id, project_name):
+        if (not value.strip() or value.endswith((" ", ".")) or
+                any(ord(c) < 32 or c in '<>:"/\\|?*' for c in value)):
+            raise ProjectDestinationError("请输入可作为文件夹名的项目编号和名称。")
+    folder = f"{project_id}_{project_name}"
+    if reason := unfindable_project_folder(folder):
+        raise ProjectDestinationError(reason)
+    return folder
+
+
 def _inside_releases(path: str) -> bool:
     parts = [part.lower() for part in os.path.normpath(os.path.realpath(path)).replace("\\", "/").split("/") if part]
     wanted = [part.lower() for part in RELEASES_RELATIVE_PARTS]
