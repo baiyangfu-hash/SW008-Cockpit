@@ -1,0 +1,177 @@
+"""Open the portable cockpit on a user-selected local workspace."""
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QTimer, QUrl, Slot
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QVBoxLayout,
+)
+
+from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
+from auto_pm.infrastructure.personal_workspace import (
+    personal_state_root,
+    register_personal_workspace,
+)
+from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
+from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+
+
+class PersonalCockpit(QObject):
+    """Keep the previous window and selection until its replacement opens successfully."""
+
+    def __init__(self, demo: Path, prepare_demo: Callable[[], None]) -> None:
+        super().__init__()
+        self.demo = demo.resolve()
+        self.prepare_demo = prepare_demo
+        self.workspace: Path | None = None
+        self.engine: QQmlApplicationEngine | None = None
+        self.bridge: PmCockpitBridge | None = None
+        self._choosing = False
+
+    def open_folder(self, folder: Path, *, restore: bool = False) -> None:
+        if not folder.is_absolute() or not folder.is_dir():
+            raise ValueError(f"请选择存在的工程目录：{folder}")
+        folder = folder.resolve()
+        if self.workspace == folder:
+            return
+        if self.bridge and self.bridge.pending_tasks():
+            raise RuntimeError("当前工程正在处理任务，请稍后再打开另一个工程。")
+        # Confirm directory access before registering it or replacing the remembered path.
+        with os.scandir(folder) as entries:
+            next(entries, None)
+        if folder != self.demo:
+            if restore:
+                if personal_state_root(folder) is None:
+                    raise ValueError("请确认要打开的本地工程目录。")
+            else:
+                register_personal_workspace(folder)
+
+        engine = QQmlApplicationEngine()
+        bridge = build_cockpit_bridge(str(folder), control_root=str(folder))
+        try:
+            snapshot = bridge.loadSnapshot()["snapshot"]
+            if not snapshot["projects"]:
+                notices = snapshot.get("notices") or ["无法读取该工程。"]
+                raise ValueError(str(notices[0]))
+            engine.rootContext().setContextProperty("pmCockpitBridge", bridge)
+            engine.rootContext().setContextProperty("personalWorkspacePicker", self)
+            engine.rootContext().setContextProperty("personalWorkspacePath", str(folder))
+            qml = Path(__file__).with_name("qml") / "boss_main.qml"
+            engine.load(QUrl.fromLocalFile(str(qml)))
+            if not engine.rootObjects():
+                raise RuntimeError("驾驶舱界面未能打开。")
+        except Exception:
+            shutdown_cockpit(engine, bridge)
+            raise
+        if self.engine is not None and self.bridge is not None:
+            # No GUI events were dispatched between the pending-work check and this handoff.
+            if not shutdown_cockpit(self.engine, self.bridge):
+                shutdown_cockpit(engine, bridge)
+                raise RuntimeError("原工程仍有任务在结束，请稍后重试。")
+        self.engine, self.bridge, self.workspace = engine, bridge, folder
+        try:
+            write_workspace_preference(str(folder))
+        except (OSError, UnicodeError) as error:
+            engine.rootObjects()[0].setProperty("actionAlert", f"工程已打开，但下次启动的位置未能保存：{error}")
+
+    @Slot()
+    def chooseWorkspace(self) -> None:
+        # Leave the QML button's call stack before its window can be replaced.
+        if not self._choosing:
+            self._choosing = True
+            QTimer.singleShot(0, self.choose_folder)
+
+    def choose_folder(self, previous: Path | None = None, problem: str = "") -> bool:
+        self._choosing = True
+        try:
+            dialog = QDialog()
+            dialog.setWindowTitle("选择工程")
+            dialog.setMinimumWidth(520)
+            layout = QVBoxLayout(dialog)
+            path_label = QLabel("工程目录")
+            layout.addWidget(path_label)
+            row = QHBoxLayout()
+            entry = QLineEdit()
+            entry.setAccessibleName("工程目录")
+            path_label.setBuddy(entry)
+            initial = previous or self.workspace
+            if initial is not None:
+                entry.setText(str(initial))
+                entry.selectAll()
+            row.addWidget(entry)
+            browse = QPushButton("选择目录…")
+            row.addWidget(browse)
+            layout.addLayout(row)
+            status = QLabel(problem)
+            status.setWordWrap(True)
+            layout.addWidget(status)
+            actions = QHBoxLayout()
+            demo = QPushButton("体验示例")
+            actions.addWidget(demo)
+            actions.addStretch()
+            cancel = QPushButton("取消")
+            actions.addWidget(cancel)
+            submit = QPushButton("打开工程")
+            submit.setDefault(True)
+            actions.addWidget(submit)
+            layout.addLayout(actions)
+
+            def select_directory() -> None:
+                folder = QFileDialog.getExistingDirectory(dialog, "选择工程目录", entry.text())
+                if folder:
+                    entry.setText(folder)
+
+            def submit_folder(example: bool = False) -> None:
+                try:
+                    if example:
+                        self.prepare_demo()
+                        self.open_folder(self.demo)
+                    else:
+                        self.open_folder(Path(entry.text()))
+                except Exception as error:
+                    status.setText(f"打开失败：{error}")
+                    return
+                dialog.accept()
+
+            browse.clicked.connect(select_directory)
+            submit.clicked.connect(lambda: submit_folder())
+            demo.clicked.connect(lambda: submit_folder(True))
+            cancel.clicked.connect(dialog.reject)
+            entry.setFocus()
+            return dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._choosing = False
+
+
+def run_personal_cockpit(demo: Path, prepare_demo: Callable[[], None]) -> int:
+    app = QApplication.instance() or QApplication(sys.argv)
+    QQuickStyle.setStyle("Basic")
+    session = PersonalCockpit(demo, prepare_demo)
+    previous = read_workspace_preference()
+    problem = ""
+    if previous is not None:
+        try:
+            session.open_folder(previous, restore=True)
+        except Exception as error:
+            problem = f"上次工程未能打开：{error}"
+    if session.engine is None and not session.choose_folder(previous, problem):
+        return 0
+    status = app.exec()
+    if session.engine is not None and session.bridge is not None:
+        if not shutdown_cockpit(session.engine, session.bridge):
+            return status or 3
+    return status

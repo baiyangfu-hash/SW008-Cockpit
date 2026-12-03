@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from auto_pm.application.core.planning_change_service import planning_changes
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -44,6 +45,10 @@ class PmIntakeError(RuntimeError):
     """Raised when an inbox action is not legally available."""
 
 
+class PlanningDomainRequiredError(PmIntakeError):
+    """The project has no declared stack from which to select a filing domain."""
+
+
 class PmIntakeService:
     """Validate and persist inbox items; recording never changes Mission, Work, Run or lease."""
 
@@ -56,7 +61,7 @@ class PmIntakeService:
     ) -> None:
         self._root = Path(workspace_root).resolve()
         self._store = store or IntakeStore(self._root)
-        self._changes = change_service or ChangeService(str(self._root))
+        self._changes = change_service or planning_changes(self._root)
 
     def resolve_domain(self, project_id: str, explicit: str = "") -> str:
         """Return the technical domain: the explicit one, else the one the project stack implies."""
@@ -76,7 +81,7 @@ class PmIntakeService:
             stack = "unknown"
         domain = _STACK_DOMAINS.get(stack.lower())
         if domain is None:
-            raise PmIntakeError(
+            raise PlanningDomainRequiredError(
                 f"无法从项目技术栈推断技术领域（栈: {stack}），请显式给出 --domain"
             )
         return domain
@@ -267,6 +272,14 @@ class PmIntakeService:
                     else "PlanningDraft 已绑定的分类与命令行分类不一致"
                 )
             return filed, resolved_item_id
+        try:
+            hint = self._store.planning_kind_hint(request_id)
+        except ContinuityStoreError as error:
+            raise PmIntakeError(str(error)) from error
+        if hint is not None:
+            if kind is not None and kind is not hint:
+                raise PmIntakeError("计划类型与用户保存的草稿类型不同")
+            kind = hint
         if kind is None:
             return None, ""
         return (

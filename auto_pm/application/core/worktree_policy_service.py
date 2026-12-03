@@ -12,10 +12,10 @@ from auto_pm.contracts.execution_adapter import WorktreeMode
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     clean_git_environment,
+    managed_worktree_path,
     require_control_root,
     require_git_worktree_root,
     require_governed_worktree,
-    require_safe_workspace_path,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 
@@ -224,24 +224,18 @@ class WorktreePolicyService:
 
     def _worktree_root(self) -> Path:
         try:
-            return require_safe_workspace_path(
-                self._root,
-                self._root / ".auto-pm" / "worktrees",
-                label="Git worktree 目录",
-            )
+            return managed_worktree_path(self._root)
         except ControlRootGuardError as error:
             raise WorktreePolicyError(str(error)) from error
 
     def _validate_target_path(self, target: Path) -> None:
         try:
-            safe_target = require_safe_workspace_path(
-                self._root,
-                target,
-                label="Git worktree target",
-            )
-            safe_target.relative_to(self._worktree_root())
-        except (ControlRootGuardError, ValueError) as error:
-            raise WorktreePolicyError("隔离工作树必须位于 .auto-pm/worktrees 内") from error
+            managed = self._worktree_root()
+            if target.parent != managed:
+                raise WorktreePolicyError("隔离工作树必须是此工程受管目录下的独立工位")
+            managed_worktree_path(self._root, target)
+        except ControlRootGuardError as error:
+            raise WorktreePolicyError(str(error)) from error
 
     def _branch_name(self, run_id: str) -> str:
         return f"{self._BRANCH_PREFIX}{self._slug(run_id)}"

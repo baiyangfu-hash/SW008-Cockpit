@@ -1,0 +1,56 @@
+"""Check the published Windows kit itself against the wheel and desktop acceptance records."""
+
+import argparse
+import hashlib
+import json
+import zipfile
+from pathlib import Path
+
+
+def readback(directory: Path, expected_commit: str) -> None:
+    def read(name: str) -> dict:
+        return json.loads((directory / name).read_text(encoding="utf-8-sig"))
+
+    package = read("provenance.json")
+    wheel = read("wheel-acceptance.json")
+    desktop = read("acceptance/report.json")
+    sharing = read("acceptance/sharing.json")
+    archive = directory / "SW008-Cockpit-Windows-x64.zip"
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    assert package["product_commit"] == package["packaging_commit"] == expected_commit
+    assert digest == package["portable_zip_sha256"]
+    assert archive.stat().st_size == package["portable_zip_bytes"]
+    assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
+    assert desktop["invalid_switch_rejected"]
+    checks = {row["stage"]: row for row in desktop["checks"]}
+    assert set(checks) == {"first-A", "first-B", "reopen-A", "reopen-B"}
+    assert checks["first-A"]["request_id"] != checks["first-B"]["request_id"]
+    for tag in "AB":
+        assert checks["first-" + tag]["request_id"] == checks["reopen-" + tag]["request_id"]
+    assert all(row["after_close"]["remaining"] == 0 and row["exit_code"] == 0 for row in checks.values())
+    assert desktop["offline"]["Probes"] and all(p["before"] == 0 and p["during"] != 0 for p in desktop["offline"]["Probes"])
+    assert desktop["shared_file"] == "Shared drawing.md"
+    assert sharing["result"] == sharing["explicit_public_claim"] == "PASS"
+    assert sharing["private_scope_survived_reopen"] and sharing["colleague_drafts"] == 0
+    assert sharing["private_markers_in_remote_objects"] == 0
+    with zipfile.ZipFile(archive) as z:
+        assert z.testzip() is None
+        prefix = "SW008-Cockpit-Trial/"
+        wheels = [name for name in z.namelist() if name.startswith(prefix + "wheel/") and name.endswith(".whl")]
+        assert len(wheels) == 1
+        assert hashlib.sha256(z.read(wheels[0])).hexdigest() == wheel["wheel_sha256"] == package["wheel_sha256"]
+        exe_digest = hashlib.sha256(z.read(prefix + "SW008-Cockpit-Trial.exe")).hexdigest()
+        assert all(row["executable_sha256"].lower() == exe_digest for row in checks.values())
+        assert not any(name.startswith(prefix + "TrialData/") for name in z.namelist())
+        build = json.loads(z.read(prefix + "build.json").decode("utf-8-sig"))
+        assert build["packaging_commit"] == expected_commit and build["wheel_sha256"] == wheel["wheel_sha256"]
+    print(f"Verified downloaded Windows x64 ZIP for {expected_commit}, SHA256 {digest}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kit", type=Path)
+    parser.add_argument("commit")
+    args = parser.parse_args()
+    readback(args.kit, args.commit)

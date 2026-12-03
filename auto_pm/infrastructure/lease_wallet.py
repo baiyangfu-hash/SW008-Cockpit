@@ -16,6 +16,8 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from auto_pm.infrastructure.personal_planning import planning_record_path
+
 WALLET_DIR = Path(".auto-pm") / "cache" / "lease-wallet"
 _RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
@@ -27,7 +29,7 @@ class LeaseWalletError(RuntimeError):
 def wallet_path(control_root: str | Path, run_id: str) -> Path:
     if _RUN_ID.fullmatch(run_id) is None:
         raise LeaseWalletError("run_id 不能作为钱包文件名")
-    return Path(control_root).resolve() / WALLET_DIR / f"{run_id}.json"
+    return planning_record_path(Path(control_root).resolve(), *WALLET_DIR.parts, f"{run_id}.json")
 
 
 def save(control_root: str | Path, *, run_id: str, owner_id: str, lease_token: str, epoch: int) -> Path:

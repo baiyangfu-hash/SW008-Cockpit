@@ -65,6 +65,7 @@ from auto_pm.domain.change.constants import TransitionGuardError
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure import memory_gate_status
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.infrastructure.state_backup import read_state_backup_status
 from auto_pm.ui.cli.approval_pin import (
     approval_pin_enforced,
@@ -196,7 +197,7 @@ def _live_run_owners(root: str, project_id: str) -> OwnerLookup | None:
         return None
     try:
         store = ContinuityStore(root)
-        return live_run_owner_lookup(store, project_id) if store.db_path.is_file() else None
+        return live_run_owner_lookup(store, project_id) if store.ledger_exists() else None
     except Exception:  # noqa: BLE001 - a hint must never stop the command it decorates
         return None
 
@@ -247,12 +248,14 @@ def _control_root_sync_notice(ctx: click.Context, *, project_id: str = "", scope
         service = ControlRootSyncService(root, owner_of=owners) if owners else ControlRootSyncService(root)
         scope = scope_paths or service.project_scope(project_id)
         report = service.check(scope)
+        show_team_claims = personal_state_root(root) is None
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [控制根同步] 未能核对控制根与 origin/main：{error}", err=True)
         return
     for line in report.lines():
         click.echo(f"⚠️ [控制根同步] {line}", err=True)
-    _claims_notice(root, scope)
+    if show_team_claims:
+        _claims_notice(root, scope)
 
 
 def _require_control_root(ctx: click.Context) -> None:
@@ -1821,7 +1824,10 @@ def _no_ledger_line(ctx: click.Context, as_json: bool) -> None:
 
     try:
         app_ctx: AppContext = ctx.find_root().obj
-        missing = not ContinuityStore(app_ctx.control_root).db_path.is_file()
+        missing = not ContinuityStore(app_ctx.control_root).ledger_exists()
+        if missing and personal_state_root(app_ctx.control_root) is not None:
+            click.echo("此工程还没有本人的本地任务。可以保存第一份草稿。", err=as_json)
+            return
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [无账本] 未能检查账本文件：{type(error).__name__}", err=True)
         return
@@ -1845,7 +1851,8 @@ def _state_backup_line(ctx: click.Context, as_json: bool) -> None:
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [账本异地备份] 未能读取备份记录：{type(error).__name__}", err=True)
         return
-    click.echo(status.line(), err=as_json)
+    if status.state != "local_only":
+        click.echo(status.line(), err=as_json)
 
 
 def _emit_context(ctx: click.Context, project_id: str, start_path: str | None) -> None:

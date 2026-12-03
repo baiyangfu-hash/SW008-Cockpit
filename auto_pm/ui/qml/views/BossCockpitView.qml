@@ -23,6 +23,7 @@ Item {
     // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
     property string actionAlert: ""
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
+    signal recheckRequested()
     signal draftInputChanged()
     signal evidenceRequested(string projectId)
     signal startConfirmed(string missionId)
@@ -268,6 +269,7 @@ Item {
                     Layout.fillWidth: true
                     card: modelData
                     busy: root.isApproveBusy(modelData.request_id)
+                    onRecheckRequested: root.recheckRequested()
                     onApproveRequested: root.requestScopeApproval(modelData.request_id, modelData.plan_hash, modelData.approval_pin_required === true)
                 }
             }
@@ -295,6 +297,7 @@ Item {
                         card: modelData
                         busy: root.isStartBusy(modelData.mission_id)
                         onStartConfirmed: root.requestStart(modelData.mission_id)
+                        onRecheckRequested: root.recheckRequested()
                         onAcceptanceConfirmed: root.acceptanceConfirmed(modelData.mission_id, modelData.acceptance_pin_required === true)
                     }
                     Text {

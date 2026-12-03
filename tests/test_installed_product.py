@@ -242,7 +242,15 @@ def main() -> int:
                 "--disable-pip-version-check", *constraint_args, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3",
             ], 240, category="ENVIRONMENT")
             if quality_ready:
-                for scenario in ("gui-scope", "claim-only", "gui-accept"):
+                # Execute the private, single-checkout authority regression against this installed wheel.
+                stage("08-personal-scope-identity", [
+                    str(python), "-I", "-X", "utf8", "-c",
+                    "import runpy, sys, unittest; ns = runpy.run_path(sys.argv[1]); "
+                    "suite = unittest.defaultTestLoader.loadTestsFromTestCase(ns['PersonalPlanningTests']); "
+                    "r = unittest.TextTestRunner().run(suite); sys.exit(not r.wasSuccessful() or bool(r.skipped))",
+                    str(source / "tests/unit_portable/test_personal_planning.py"),
+                ], 120)
+                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
                         str(trial), scenario,

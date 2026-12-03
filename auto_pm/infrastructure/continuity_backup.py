@@ -271,10 +271,11 @@ class ContinuityBackupService(ContinuityStore):
 
     def __init__(self, workspace_root: str | Path, backup_dir: str | Path | None = None) -> None:
         super().__init__(workspace_root)
-        selected = Path(backup_dir) if backup_dir is not None else self.workspace_root / BACKUP_RELATIVE_DIR
+        backup_root = self._personal_root or self.workspace_root
+        selected = Path(backup_dir) if backup_dir is not None else backup_root / BACKUP_RELATIVE_DIR
         try:
             self.backup_dir = require_safe_workspace_path(
-                self.workspace_root, selected, label="Continuity backup directory"
+                backup_root, selected, label="Continuity backup directory"
             )
         except ControlRootGuardError as error:
             raise ContinuityBackupError(str(error)) from error
@@ -284,7 +285,7 @@ class ContinuityBackupService(ContinuityStore):
         """Take a consistent online copy of the live ledger, verify it, then publish it atomically."""
 
         self._require_control_root()
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在，无可备份: {self.db_path}")
         if keep is not None and keep < 1:
             raise ContinuityBackupError("--keep 至少为 1")
@@ -355,7 +356,7 @@ class ContinuityBackupService(ContinuityStore):
     def verify_live(self) -> LedgerReport:
         """Verify the live ledger through the store's strict read snapshot (the live file is only read)."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在: {self.db_path}")
         with self._read_connection() as conn:
             # integrity_check inside the snapshot transaction sees the WAL-merged state.
@@ -371,6 +372,7 @@ class ContinuityBackupService(ContinuityStore):
         if not report.ok:
             raise ContinuityBackupError("备份未通过校验，拒绝恢复：" + "；".join(report.findings))
         db_path = self._validated_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         stamp = (now or self._utc_now()).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         staged = db_path.with_name(f"{db_path.name}.restoring")
         staged.unlink(missing_ok=True)
@@ -395,6 +397,7 @@ class ContinuityBackupService(ContinuityStore):
                 "恢复后复查与备份不一致；原账本保存在 "
                 f"{replaced_dir or '（原来就没有账本）'}：" + "；".join(restored.findings)
             )
+        self._mark_ledger_established()
         return RestoreResult(source, restored, replaced_dir)
 
     @staticmethod

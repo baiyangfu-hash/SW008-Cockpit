@@ -105,7 +105,7 @@ class PmTriageService:
     def _board(self, project_id: str) -> MissionBoard:
         """The project's cards; a workspace whose ledger was never created simply has none."""
 
-        if not ContinuityStore(self._root).db_path.is_file():
+        if not ContinuityStore(self._root).ledger_exists():
             return MissionBoard(subject_project_id=project_id)
         try:
             return self._switch.board(project_id)

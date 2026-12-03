@@ -174,6 +174,20 @@ def require_control_root(workspace_root: str | Path) -> Path:
     return root
 
 
+def managed_worktree_path(workspace_root: str | Path, candidate: Path | None = None) -> Path:
+    """Validate the configured station directory (or a child) before each filesystem operation."""
+    from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, runtime_data_root
+
+    try:
+        folder = runtime_data_root(workspace_root) / "worktrees"
+    except PersonalWorkspaceError as error:
+        raise ControlRootGuardError(str(error)) from error
+    target = folder if candidate is None else candidate
+    if not target.is_absolute() or not target.is_relative_to(folder):
+        raise ControlRootGuardError("Run worktree 必须位于此工程的受管工位目录")
+    return require_safe_workspace_path(Path(folder.anchor), target, label="受管工位目录")
+
+
 def require_governed_worktree(
     workspace_root: str | Path,
     worktree_path: str | Path,
@@ -187,27 +201,26 @@ def require_governed_worktree(
     raw = Path(worktree_path)
     if not raw.is_absolute() or ".." in raw.parts:
         raise ControlRootGuardError("Run worktree_path 必须是无 traversal 的绝对路径")
-    try:
-        candidate = require_safe_workspace_path(root, raw, label="Run worktree")
-    except ControlRootGuardError:
+
+    def checked_location() -> Path:
+        if raw == root:
+            return require_safe_workspace_path(root, raw, label="Run worktree")
+        managed = managed_worktree_path(root)
+        if raw != managed and raw.is_relative_to(managed):
+            return managed_worktree_path(root, raw)
         if not allow_external_linked:
-            raise
-        candidate = raw.resolve(strict=True)
+            raise ControlRootGuardError("Run worktree 必须位于此工程的受管工位目录")
+        # An explicitly permitted external Git worktree still needs the same Git
+        # identity checks below. Do not follow a link or junction on its path.
+        return require_safe_workspace_path(Path(raw.anchor), raw, label="外部 linked worktree")
+
+    candidate = checked_location()
     if not candidate.is_dir():
         raise ControlRootGuardError("Run worktree 不存在或不是目录")
 
     root_key = _canonical_key(root)
     candidate_key = _canonical_key(candidate)
     is_primary = candidate_key == root_key
-    if not is_primary and not allow_external_linked:
-        try:
-            relative = candidate.relative_to(root)
-        except ValueError as error:  # pragma: no cover - safe-path guard already rejects this
-            raise ControlRootGuardError("Run worktree 位于控制 workspace 外") from error
-        folded = tuple(part.casefold() if os.name == "nt" else part for part in relative.parts)
-        if len(folded) < 3 or folded[:2] != (".auto-pm", "worktrees"):
-            raise ControlRootGuardError("Run worktree 必须位于受管 .auto-pm/worktrees 目录")
-
     marker = candidate / ".git"
     if is_link_like(marker):
         raise ControlRootGuardError("Run worktree .git 标记不得是 symlink/junction/reparse point")
@@ -252,15 +265,17 @@ def require_governed_worktree(
             ) from error
         if not git_relative.parts:
             raise ControlRootGuardError("linked Run worktree git-dir 身份不完整")
+        backlink = require_safe_workspace_path(root, safe_git_dir / "gitdir", label="linked 工位登记")
+        try:
+            registered = (safe_git_dir / backlink.read_text(encoding="utf-8").rstrip("\r\n")).resolve(strict=True)
+            if _canonical_key(registered) != _canonical_key(marker):
+                raise ControlRootGuardError("linked 工位登记与实际 Git 工作树不一致")
+        except (OSError, UnicodeError, ValueError) as error:
+            raise ControlRootGuardError("无法核实 Git 登记的 linked 工位") from error
     if expected_head is not None and head != expected_head:
         raise ControlRootGuardError("Run git_head 与受管 worktree 当前 HEAD 不一致")
 
-    try:
-        final_candidate = require_safe_workspace_path(root, raw, label="Run worktree")
-    except ControlRootGuardError:
-        if not allow_external_linked:
-            raise
-        final_candidate = raw.resolve(strict=True)
+    final_candidate = checked_location()
     if _canonical_key(final_candidate) != candidate_key or is_link_like(final_candidate / ".git"):
         raise ControlRootGuardError("Run worktree 在验证期间发生路径或 reparse 漂移")
     return final_candidate

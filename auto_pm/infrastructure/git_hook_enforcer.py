@@ -25,6 +25,7 @@ from auto_pm.infrastructure.git_timeout import (
     run_git_bounded_strict_text,
     run_git_bounded_text,
 )
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ _VALID_CHANGE_STATUSES = change_status_guard.APPROVED_OR_LATER
 _CLOSED_CHANGE_STATUSES = frozenset({"completed", "closed"})
 _STATION_ALIAS_RE = re.compile(r"^([a-z][a-z0-9]*)-([0-9a-f]{6})$")
 _NON_AGENT_STATION_PREFIXES = ("deploy-", "run-plan-", "gate-")
-_STATION_OPS_LOG = Path(".auto-pm") / "logs" / "station-ops.jsonl"
+_STATION_OPS_LOG = Path("logs") / "station-ops.jsonl"
 _HYGIENE_TEXT_SUFFIXES = (".md", ".json", ".jsonl")
 RELEASE_TREE_PREFIX = "00_Infrastructure/auto_pm/releases/"
 # FLOW-001“要你点头”那一类的规则文件：不按后缀豁免。
@@ -926,7 +927,7 @@ def _detect_station_actor() -> tuple[str, str, str]:
 
 def _append_station_op(gov_root: Path, record: dict[str, object]) -> None:
     """Best-effort append of a station operation record to ``.auto-pm/logs/station-ops.jsonl``."""
-    log_path = gov_root / _STATION_OPS_LOG
+    log_path = runtime_data_root(gov_root) / _STATION_OPS_LOG
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as handle:
@@ -959,14 +960,15 @@ def _enforce_station_ownership(workspace_root: Path, control_root: Path | None) 
         return 0
     if cand == ctrl:
         return 0
-    worktrees_dir = (ctrl / ".auto-pm" / "worktrees").resolve()
+    runtime = runtime_data_root(ctrl)
+    worktrees_dir = (runtime / "worktrees").resolve()
     if cand.parent != worktrees_dir:
         return 0
     station = cand.name
     if station.startswith(_NON_AGENT_STATION_PREFIXES):
         return 0
 
-    holder = _read_json_dict(ctrl / ".auto-pm" / "station-holders" / f"{station}.json")
+    holder = _read_json_dict(runtime / "station-holders" / f"{station}.json")
     borrow = _read_json_dict(worktrees_dir / f".borrowed-{station}.json")
     holder_sid = str(holder.get("session_id") or "").strip()
     owner = str(holder.get("agent") or station).strip()
@@ -1104,13 +1106,17 @@ def _enforce_no_open_run(workspace_root: Path, control_root: Path | None) -> int
     except OSError as exc:
         print(f"❌ [auto-pm pre-commit] 物理拦截：解析不出工位或控制根的真实路径，分不清这是不是控制根，为防止证据作废已拒绝提交：{exc}")
         return 1
-    if not (control_root / ".auto-pm" / "continuity.db").is_file():
-        return 0
     from auto_pm.contracts.run_open_commit import run_open_commit_hint
     from auto_pm.infrastructure.continuity_store import ContinuityStore
 
     try:
-        runs = ContinuityStore(control_root).list_open_runs_in_worktree(workspace_root)
+        store = ContinuityStore(control_root)
+        if not store.ledger_exists():
+            return 0
+        try:
+            runs = store.list_open_runs_in_worktree(workspace_root)
+        finally:
+            store.close_read_snapshot()
     except Exception as exc:  # noqa: BLE001 - any read failure means "cannot tell", which refuses
         print(f"❌ [auto-pm pre-commit] 物理拦截：读不出账本里这个工位有没有开着的 Run，为防止证据作废已拒绝提交：{exc}")
         return 1

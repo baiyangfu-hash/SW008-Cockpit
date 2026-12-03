@@ -185,7 +185,14 @@ class ChangeService:
     # update_change_request 禁止修改的字段（受保护）
     _PROTECTED_FIELDS: set[str] = {"change_number", "project_id", "status"}
 
-    def __init__(self, workspace_root: str, db: DatabaseManager | None = None, journal_root: str | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: str,
+        db: DatabaseManager | None = None,
+        journal_root: str | None = None,
+        *,
+        locator: ChangeFileLocator | None = None,
+    ) -> None:
         self.workspace_root = workspace_root
         # 流转记录（status_journal）写到哪个根：默认就是工作区根——驾驶舱命令只在控制根运行，提交钩子读的也是控制根。
         # 与 DB 缓存无关：命令行、pm 命令、SDK 都不带 DB，审批历史表写不进去，提交钩子靠这份记录核对 §3.4 状态行。
@@ -204,7 +211,7 @@ class ChangeService:
             ProjectRepository(db) if db else None
         )
         # M3-Iter2: 组合职责单一的辅助类
-        self._locator = ChangeFileLocator(workspace_root, self._parser)
+        self._locator = locator or ChangeFileLocator(workspace_root, self._parser)
         self._editor = ChangeMarkdownEditor()
         self._guard = TransitionGuardChecker()
 

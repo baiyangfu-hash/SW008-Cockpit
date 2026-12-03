@@ -33,6 +33,7 @@ from auto_pm.contracts.implementation_card import ImplementationCard
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     clean_git_environment,
+    managed_worktree_path,
     require_governed_worktree,
     require_safe_workspace_path,
 )
@@ -481,7 +482,7 @@ def precheck_markdown_card(
 def _card_locations(card_file: Path, workspace_root: Path) -> tuple[Path, Path]:
     """Resolve candidate bytes separately from the control root's governance files."""
     root = workspace_root.resolve()
-    managed = root / ".auto-pm" / "worktrees"
+    managed = managed_worktree_path(root)
     requested = card_file.absolute()
     if not requested.is_relative_to(managed):
         return card_file, card_file

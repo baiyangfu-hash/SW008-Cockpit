@@ -12,7 +12,7 @@ Rectangle {
 
     readonly property var columns: [
         { key: "active", label: "在干", hint: "同一时刻只有一张" },
-        { key: "waiting", label: "等你", hint: "待批、待开工、待验收或卡住了" },
+        { key: "waiting", label: "待处理", hint: "待批准、开工、验收或处理阻塞" },
         { key: "parked", label: "搁着", hint: "断点已记，等你说拿回哪张" },
         { key: "closed", label: "已关", hint: "最近的几张" }
     ]

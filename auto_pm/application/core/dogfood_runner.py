@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from auto_pm.infrastructure.control_root_guard import managed_worktree_path
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
 
 _VENV_TIMEOUT_SECONDS = 600.0
@@ -277,7 +278,7 @@ class DogfoodRunner:
         return str(environment)
 
     def _validate_candidate_location(self, candidate: Path) -> None:
-        worktree_root = (self.workspace_root / ".auto-pm" / "worktrees").resolve()
+        worktree_root = managed_worktree_path(self.workspace_root)
         try:
             candidate.relative_to(worktree_root)
         except ValueError as exc:

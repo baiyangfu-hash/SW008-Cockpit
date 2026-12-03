@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Protocol
 
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
 
 class _Project(Protocol):
@@ -26,6 +27,14 @@ def heal_project_ledgers(workspace_root: str, projects: Iterable[_Project], reco
     skipped like one with a conflict: the window starts anyway, the ledger of that project is left alone.
     """
 
+    try:
+        if personal_state_root(workspace_root) is not None:
+            # Opening a personal workspace may refresh the private index. Repairing
+            # a tracked team ledger requires an explicit maintenance operation.
+            return
+    except PersonalWorkspaceError as error:
+        sys.stderr.write(f"[WARNING] {phase}自动对账已跳过：{error}\n")
+        return
     for project in projects:
         try:
             context = WorkspaceContextService(workspace_root).resolve(

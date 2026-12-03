@@ -18,7 +18,9 @@ import os
 import sqlite3
 from pathlib import Path
 
+from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 from auto_pm.infrastructure.db.schema import INDEX_DDL, TABLE_DDL, migrate_schema
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +40,8 @@ class DatabaseManager:
     def __init__(self, workspace_root: str) -> None:
         self.workspace_root = os.path.abspath(workspace_root)
         self._reject_db_path_as_root(self.workspace_root)
-        self.db_dir = os.path.join(self.workspace_root, self.DB_DIR)
+        self._personal_root = personal_state_root(self.workspace_root)
+        self.db_dir = os.path.join(self._personal_root or self.workspace_root, self.DB_DIR)
         self.db_path = os.path.join(self.db_dir, self.DB_FILE)
         self._conn: sqlite3.Connection | None = None
 
@@ -58,6 +61,11 @@ class DatabaseManager:
 
     def _ensure_dir(self) -> None:
         """确保 DB 目录存在"""
+        if self._personal_root is not None:
+            if personal_state_root(self.workspace_root) != self._personal_root:
+                raise ValueError("工程的个人数据位置已改变，请重新打开工作台。")
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                require_safe_workspace_path(self._personal_root, self.db_path + suffix, label="个人索引")
         Path(self.db_dir).mkdir(parents=True, exist_ok=True)
 
     def get_connection(self) -> sqlite3.Connection:

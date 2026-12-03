@@ -103,6 +103,7 @@ class PmCockpitProjectCard(BaseModel):
     next_user_action: str
     user_action: CockpitUserAction = CockpitUserAction.NONE
     acceptance_pin_required: bool = False
+    needs_policy_repair: bool = False
     completion_state: PmCockpitCompletionState = PmCockpitCompletionState.NOT_STARTED
     completion_note: str = Field(default="", max_length=200)
 
@@ -193,6 +194,7 @@ class PmCockpitPendingScopeCard(BaseModel):
     approver: str = ""
     can_approve: bool
     approval_pin_required: bool = False
+    needs_policy_repair: bool = False
     approve_blocked_reason: str = Field(default="", max_length=200)
 
     @model_validator(mode="after")

@@ -51,6 +51,7 @@ from auto_pm.contracts.execution_adapter import (
     ExecutionStartClaim,
     ExecutionStartEvidence,
 )
+from auto_pm.contracts.intake import IntakeKind
 from auto_pm.contracts.lease_reclaim import (
     GRACE_SECONDS,
     PARKED_TOKEN_PREFIX,
@@ -98,6 +99,7 @@ from auto_pm.infrastructure.ledger_binding import (
     LedgerBindingError,
     read_ledger_binding,
 )
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
 
 class ContinuityStoreError(RuntimeError):
@@ -631,8 +633,16 @@ class ContinuityStore:
     ) -> None:
         root = Path(workspace_root).resolve()
         self.workspace_root = root
+        self._personal_root = self._current_personal_root()
         self._binding = self._current_binding()
-        if self._binding is not None:
+        if self._personal_root is not None:
+            self._storage_root = self._personal_root
+            selected = self._storage_root / _CANONICAL_RUNTIME_DB
+            # The facade opens the intake view of its exact ledger. A caller may
+            # name that same canonical file but cannot change the binding.
+            if db_path is not None and Path(db_path) != selected:
+                raise ContinuityStoreBindingError("工程已绑定本机个人账本，不能另选数据库文件")
+        elif self._binding is not None:
             if db_path is not None:
                 raise ContinuityStoreBindingError("工作空间已有显式账本绑定，不能另选数据库文件")
             self._storage_root = self._binding.state_root
@@ -654,6 +664,12 @@ class ContinuityStore:
         self._write_integrity_checked = False
         self.last_write_timing: dict[str, Any] = {}
 
+    def _current_personal_root(self) -> Path | None:
+        try:
+            return personal_state_root(self.workspace_root)
+        except PersonalWorkspaceError as error:
+            raise ContinuityStoreBindingError(str(error)) from error
+
     def _current_binding(self) -> LedgerBinding | None:
         try:
             return read_ledger_binding(self.workspace_root)
@@ -661,7 +677,7 @@ class ContinuityStore:
             raise ContinuityStoreBindingError(str(error)) from error
 
     def _check_binding_unchanged(self) -> None:
-        if self._current_binding() != self._binding:
+        if self._current_personal_root() != self._personal_root or self._current_binding() != self._binding:
             raise ContinuityStoreBindingError("账本绑定已变更，请重新打开驾驶舱或重新运行命令")
 
     def _utc_now(self) -> datetime:
@@ -678,6 +694,25 @@ class ContinuityStore:
             require_control_root(self.workspace_root)
         except ControlRootGuardError as error:
             raise ContinuityStoreError(str(error)) from error
+
+    def ledger_exists(self) -> bool:
+        """Tell a fresh checkout from a registered ledger whose data is missing."""
+        if self._personal_root is not None and self._new_personal_ledger():
+            return False
+        return self.db_path.is_file()
+
+    def _new_personal_ledger(self) -> bool:
+        """Distinguish an unused binding from a lost ledger. An empty view must never hide data loss."""
+        if self._personal_root is None:
+            return False
+        db = self._validated_db_path()
+        if db.exists():
+            return False
+        if os.path.lexists(self._personal_root / "ledger-established") or any(
+            os.path.lexists(f"{db}{suffix}") for suffix in _SIDECAR_SUFFIXES
+        ):
+            raise LedgerIntegrityError("已使用过的个人账本文件缺失，请先核验并恢复备份。")
+        return True
 
     def _validated_db_path(self) -> Path:
         """Validate the database path and its sidecars; a sidecar anomaly is retried briefly, the database itself never."""
@@ -825,7 +860,7 @@ class ContinuityStore:
 
         db_path = self._validated_db_path()
         try:
-            relative = db_path.relative_to(self.workspace_root).as_posix()
+            relative = db_path.relative_to(self._personal_root or self.workspace_root).as_posix()
         except ValueError as error:  # pragma: no cover - constructor already guards this
             raise ContinuityStoreError("continuity.db 必须位于工作空间内") from error
         if self._authority_path_key(relative) != self._authority_path_key(_CANONICAL_RUNTIME_DB):
@@ -1252,6 +1287,14 @@ class ContinuityStore:
                 migrated = True
         if migrated:
             self._checkpoint_completed_migration()
+        self._mark_ledger_established()
+
+    def _mark_ledger_established(self) -> None:
+        if self._personal_root is not None:
+            try:
+                (self._personal_root / "ledger-established").open("xb").close()
+            except FileExistsError:
+                pass
 
     def _checkpoint_completed_migration(self) -> None:
         """Make a completed migration visible to strict immutable readers before return."""
@@ -1289,6 +1332,8 @@ class ContinuityStore:
     def _transaction(self) -> Iterator[sqlite3.Connection]:
         self._require_control_root()
         db_path = self._validated_db_path()
+        if not db_path.exists():
+            self._new_personal_ledger()
         conn = sqlite3.connect(db_path, timeout=_WRITE_LOCK_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         caller = sys._getframe(2).f_code.co_name  # the method that wrote ``with self._transaction()``
@@ -1650,11 +1695,37 @@ class ContinuityStore:
             )
             return self._get_work(conn, values["work_id"])
 
-    def create_planning_draft(self, draft: PlanningDraft) -> PlanningDraft:
+    @staticmethod
+    def _draft_kind_hint(conn: sqlite3.Connection, request_id: str) -> IntakeKind | None:
+        row = conn.execute(
+            "SELECT payload_json FROM events WHERE idempotency_key=? AND aggregate_type='planning_draft' "
+            "AND aggregate_id=? AND event_type='PLANNING_DRAFT_KIND_RECORDED'",
+            (f"draft-kind:{request_id}", request_id),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            return IntakeKind(json.loads(row["payload_json"])["kind"])
+        except (ValueError, KeyError, TypeError) as error:
+            raise ContinuityStoreError("无法读取草稿的需求类型") from error
+
+    def create_planning_draft(
+        self, draft: PlanningDraft, *, pending_kind: IntakeKind | None = None
+    ) -> PlanningDraft:
         """Persist one pre-authorization draft with request-keyed replay protection."""
 
         now = self._utc_now().isoformat()
         with self._transaction() as conn:
+            if pending_kind is not None:
+                previous_kind = self._draft_kind_hint(conn, draft.request_id)
+                if previous_kind is None:
+                    self._append_event(
+                        conn, draft.request_id, "PLANNING_DRAFT_KIND_RECORDED",
+                        {"kind": pending_kind.value}, f"draft-kind:{draft.request_id}", now,
+                        aggregate_type="planning_draft",
+                    )
+                elif previous_kind != pending_kind:
+                    raise ContinuityStoreError("该需求已保存为其他类型")
             existing = conn.execute(
                 "SELECT * FROM planning_drafts WHERE request_id=?", (draft.request_id,)
             ).fetchone()
@@ -1881,6 +1952,15 @@ class ContinuityStore:
             for row in rows
         )
 
+    def is_personal_planning_decision(self, decision_id: str) -> bool:
+        """Distinguish a private planning authority from a named formal team Decision."""
+        if self._personal_root is None or self._new_personal_ledger():
+            return False
+        with self._read_connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
+            ).fetchone() is not None
+
     def get_planning_draft_decision_id(
         self, request_id: str, change_id: str, plan_hash: str
     ) -> str:
@@ -2032,6 +2112,8 @@ class ContinuityStore:
 
     def list_planning_workflow(self, subject_project_id: str) -> tuple[PlanningWorkflowItem, ...]:
         """Read both pre-approval stages from the same immutable ledger snapshot."""
+        if self._new_personal_ledger():
+            return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "planning_drafts"):
                 return ()
@@ -2069,6 +2151,8 @@ class ContinuityStore:
         self, subject_project_id: str
     ) -> tuple[SubmittedPlanningScopeCard, ...]:
         """List the newest scope card of every not yet approved request of one project."""
+        if self._new_personal_ledger():
+            return ()
         with self._read_connection() as conn:
             return self._pending_planning_cards(conn, subject_project_id)
 
@@ -2116,6 +2200,8 @@ class ContinuityStore:
 
     def list_planning_drafts(self, subject_project_id: str) -> tuple[PlanningDraftOverview, ...]:
         """List every planning draft of one project with the stage its scope card has reached."""
+        if self._new_personal_ledger():
+            return ()
 
         with self._read_connection() as conn:
             has_cards = self._table_exists(conn, "planning_scope_cards")

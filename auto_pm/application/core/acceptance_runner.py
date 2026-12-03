@@ -28,6 +28,7 @@ from auto_pm.contracts.acceptance_command import (
 )
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
+from auto_pm.infrastructure.personal_planning import planning_record_path
 
 __all__ = [
     "CONTROL_ROOT_ENV",
@@ -297,7 +298,7 @@ def mismatch_lines(runs: Sequence[CheckRun]) -> tuple[str, ...]:
 def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]) -> Path:
     """Persist what was executed; the file name carries the Run and the UTC second."""
 
-    directory = Path(control_root).joinpath(*REPORT_DIRECTORY)
+    directory = planning_record_path(control_root, *REPORT_DIRECTORY)
     directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     path = directory / f"{run_id}-{stamp}.json"

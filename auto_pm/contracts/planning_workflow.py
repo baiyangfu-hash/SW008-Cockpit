@@ -14,6 +14,7 @@ class HumanProofReadiness(BaseModel):
 
     status: Literal["LEGACY_CONFIRMATION", "PIN_REQUIRED", "BLOCKED"]
     reason: str = ""
+    issue: Literal["ENCLOSING_POLICY", "LOCAL_POLICY"] | None = None
 
 
 class StartClaimReview(BaseModel):
@@ -38,7 +39,13 @@ class PlanningWorkflowItem(BaseModel):
     objective: str
     revision: int
     plan_hash: str
-    next_action: Literal["PREPARE_SCOPE", "AWAIT_HUMAN_SCOPE_REVIEW"]
-    actor: Literal["agent", "human"]
+    next_action: Literal["PREPARE_SCOPE", "AWAIT_HUMAN_SCOPE_REVIEW", "RESTORE_APPROVAL_POLICY"]
+    actor: Literal["agent", "human", "maintainer"]
     # An entry point for discovery, not a runnable command or an authorization.
     command_help: tuple[str, ...] = ()
+
+    def with_readiness(self, proof: HumanProofReadiness) -> PlanningWorkflowItem:
+        """The saved revision stays intact while its approval environment is unavailable."""
+        if proof.status == "BLOCKED" and self.next_action == "AWAIT_HUMAN_SCOPE_REVIEW":
+            return self.model_copy(update={"next_action": "RESTORE_APPROVAL_POLICY", "actor": "maintainer"})
+        return self

@@ -14,11 +14,14 @@ from pathlib import Path
 
 import auto_pm
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.lease_handover_service import LeaseHandoverService
 from auto_pm.application.core.local_execution_orchestrator import LocalExecutionOrchestrator
+from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.local_executor import LocalCodexExecutor
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace
 
 PID = "SW-2099-901"
 REQUEST = "REQ-SYNTHETIC-ONLY-901"
@@ -30,6 +33,14 @@ def run(base: Path, scenario: str = "approve") -> None:
     assert not any((p / ".git").exists() for p in (base, *base.parents))
     with tempfile.TemporaryDirectory(prefix="sw008-scope-rehearsal-", dir=base) as temp:
         root = Path(temp).resolve()
+
+        personal = scenario == "personal-resume"
+        if personal:
+            # The synthetic profile is outside the engineering checkout for this test only.
+            profile = base / "personal-resume-profile"
+            profile.mkdir(exist_ok=True)
+            for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "APPDATA", "HOME", "USERPROFILE"):
+                os.environ[key] = str(profile)
 
         def git(*args):
             return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True)
@@ -62,6 +73,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         git("add", ".")
         git("commit", "--quiet", "-m", "Synthetic test fixture only")
         assert proof.cockpit_readiness().status == "PIN_REQUIRED"
+        state = register_personal_workspace(root) if personal else root / ".auto-pm"
 
         cmd = [sys.executable, "-I", "-m", "auto_pm.ui.cli", "-w", str(root), "pm"]
         def invoke(*args):
@@ -150,15 +162,15 @@ def run(base: Path, scenario: str = "approve") -> None:
         facade.approve(approved.mission_id, approved.work_id)
         facade.execute(approved.mission_id)
         assert store.get_work(approved.work_id).state.value == "IN_PROGRESS"
-        put(".auto-pm/synthetic_worker.py", "\n".join((
+        put(str(state / "synthetic_worker.py"), "\n".join((
             "import json, pathlib, sys",
-            f"counter = pathlib.Path({str(root / '.auto-pm' / 'synthetic-launch-count')!r})",
+            f"counter = pathlib.Path({str(state / 'synthetic-launch-count')!r})",
             "counter.write_text(str(int(counter.read_text()) + 1) if counter.exists() else '1')",
             "print(json.dumps({'type': 'thread.started', 'thread_id': 'synthetic-local-worker'}), flush=True)",
             f"pathlib.Path({scope!r}).write_text('RESULT = 43\\n', encoding='utf-8')",
             f"p = pathlib.Path({test_path!r}); p.write_text(p.read_text().replace('42', '43'), encoding='utf-8')",
         )))
-        worker_script = root / ".auto-pm" / "synthetic_worker.py"
+        worker_script = state / "synthetic_worker.py"
         clean_executor = LocalCodexExecutor(command_prefix=(sys.executable, "-I", str(worker_script)))
         lease_token = secrets.token_urlsafe(40)
         options = dict(expected_plan_hash=card.plan_hash, lease_token=lease_token,
@@ -193,7 +205,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         else:
             receipt = resumed.execute_planning_foreground(card, **options)
             summary.update(run_id=receipt.run_id, operation_id=receipt.operation_id)
-        launch_count = root / ".auto-pm" / "synthetic-launch-count"
+        launch_count = state / "synthetic-launch-count"
         progress = json.loads(invoke("resume", PID, "--json"))
         assert progress["work"]["work_id"] == approved.work_id
         assert progress["run"]["run_id"] == summary["run_id"]
@@ -209,6 +221,27 @@ def run(base: Path, scenario: str = "approve") -> None:
         assert launch_count.read_text() == "1"
         # Re-open the installer-facing service after the actual process/dispatch ended.
         fresh = PmFacadeService(root, local_orchestrator=LocalExecutionOrchestrator(root, executor=clean_executor))
+        if personal:
+            assert Path(store.get_run(receipt.run_id).worktree_path).is_relative_to(state)
+            assert store.db_path.is_relative_to(state)
+            owner = store.get_lease(receipt.run_id).owner_id
+            pause = MissionSwitchService(root).park(
+                mission_id=approved.mission_id, reason="synthetic offline interruption",
+                summary="one local edit is ready for verification", approval_pin=pin, lease_token=lease_token,
+            )
+            assert pause.mission.state.value == "PARKED"
+            assert pause.park.run_id == receipt.run_id
+            restored = MissionSwitchService(root).unpark(
+                mission_id=approved.mission_id, as_owner=owner, approval_pin=pin, approval_evidence_ref="",
+            )
+            assert restored.park.run_id == receipt.run_id and restored.park.checkpoint_id == pause.checkpoint_id
+            assert restored.checkpoint_summary == "one local edit is ready for verification"
+            lease_token = LeaseHandoverService(root).token_for(receipt.run_id, owner)
+            progress = json.loads(invoke("resume", PID, "--json"))
+            assert progress["run"]["run_id"] == receipt.run_id
+            assert progress["mission"]["mission_id"] == approved.mission_id
+            assert len(store.list_runs(work.work_id, include_terminal=True)) == 1
+            summary["parked_and_resumed_same_run"] = True
         assert progress["next_legal_action"] == "VERIFY_RUN"
         assert launch_count.read_text() == "1"
         out, reason = fresh.verify_for_acceptance_with_reason(approved.mission_id, lease_token=lease_token)
@@ -222,12 +255,15 @@ def run(base: Path, scenario: str = "approve") -> None:
             assert "口令" in str(err)
         else:
             raise AssertionError("Empty final-acceptance proof did not refuse")
-        if scenario == "gui-accept":
+        if scenario in {"gui-accept", "personal-resume"}:
             gui_proof("accept", approved.mission_id)
         else:
             fresh.accept(approved.mission_id, approval_pin=pin)
         final_state = store.get_mission(approved.mission_id).state.value
-        assert final_state == ("CLOSED" if scenario == "gui-accept" else "ACCEPTED")
+        assert final_state == ("CLOSED" if scenario in {"gui-accept", "personal-resume"} else "ACCEPTED")
+        if personal:
+            assert not (root / ".auto-pm" / "continuity.db").exists()
+            assert REQUEST.encode() not in git("diff", "HEAD").stdout
         print(json.dumps(summary | {"final_mission_state": final_state} | {"no_run_launched": False, "native_worker_launches": 1,
                                     "verified_real_check": True, "verified_final_proof": True,
                                     "checkpoint_id": out.checkpoint_id}))

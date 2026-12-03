@@ -50,7 +50,12 @@ from auto_pm.application.core.mission_admission import (
     release_problem,
 )
 from auto_pm.application.core.mission_service import MissionService, MissionServiceError
-from auto_pm.application.core.pm_intake_service import PmIntakeError, PmIntakeService
+from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.application.core.pm_intake_service import (
+    PlanningDomainRequiredError,
+    PmIntakeError,
+    PmIntakeService,
+)
 from auto_pm.application.core.work_registry_service import WorkRegistryError, WorkRegistryService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
@@ -105,6 +110,7 @@ from auto_pm.domain.change.decision_service import (
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
 
@@ -158,8 +164,8 @@ class PmFacadeService:
         self._store = store or ContinuityStore(self._workspace_root)
         self._missions = MissionService(self._workspace_root, store=self._store)
         self._works = WorkRegistryService(self._workspace_root, store=self._store)
-        self._changes = change_service or ChangeService(str(self._workspace_root))
-        self._decisions = decision_service or DecisionService(self._workspace_root)
+        self._changes = change_service or planning_changes(self._workspace_root)
+        self._decisions = decision_service or DecisionService(self._workspace_root, planning=True)
         self._execution = execution_service or ExecutionDispatchService(
             self._workspace_root,
             execution_root=self._execution_root,
@@ -217,6 +223,15 @@ class PmFacadeService:
                 domain="",
                 impact_scope=(),
             )
+        except PlanningDomainRequiredError as error:
+            if kind is IntakeKind.CHANGE or personal_state_root(self._workspace_root) is None:
+                raise PmFacadeError(str(error)) from error
+            # A personal checkout may have no declared technical stack. Keep the user's
+            # choice intact; the agent must supply a domain before a scope may be filed.
+            try:
+                return self._store.create_planning_draft(PlanningDraft.from_intent(intent), pending_kind=kind)
+            except ContinuityStoreError as store_error:
+                raise PmFacadeError(str(store_error)) from store_error
         except PmIntakeError as error:
             raise PmFacadeError(str(error)) from error
         draft = self.create_planning_draft(intent)

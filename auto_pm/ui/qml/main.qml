@@ -82,6 +82,16 @@ ApplicationWindow {
         else if (pageKey === "settings") settingsView.loadData()
     }
 
+    function applyWorkspaceChange(result) {
+        settingsView.resultMessage = result ? result.message : "工作空间切换失败：未知错误"
+        if (result && result.runtime_reloaded) {
+            mainWindow.currentProjectId = ""
+            mainWindow.currentProjectName = ""
+            projectModel.setProjects(workbenchBridge.listProjects())
+            settingsView.loadData()
+        }
+    }
+
     // ── 背景光晕
     Item {
         id: ambientLayer
@@ -102,7 +112,7 @@ ApplicationWindow {
         id: appHeader
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         appVersion: "V1.1.0"
-        workspaceRoot: typeof workspace_root !== "undefined" ? workspace_root : ""
+        workspaceRoot: settingsView.settingsData.workspace_root || ""
         onRefreshRequested: {
             if (typeof workbenchBridge !== "undefined" && workbenchBridge !== null) {
                 workbenchBridge.refreshProjects()
@@ -224,6 +234,7 @@ ApplicationWindow {
                 onRequestArchivePmSession: dialogLayer.openPmSessionArchive()
                 onRequestShowAbout: dialogLayer.openAbout()
                 onRequestShowGlobalSettings: dialogLayer.openGlobalSettings(settingsView.settingsData.workspace_root || "")
+                onRequestChangeWorkspaceFolder: (folder) => mainWindow.applyWorkspaceChange(workbenchBridge.saveWorkspaceFolder(folder))
             }
 
             // 7. 平台驾驶舱大盘页
@@ -311,20 +322,7 @@ ApplicationWindow {
         onSpecIndexGenerated:     { console.log("[QML main] 规范索引生成完成"); specCenterView.loadEntries() }
         onSpecReportGenerated:    console.log("[QML main] 规范报告生成完成")
         onSpecFrontmatterChecked: console.log("[QML main] 规范 Frontmatter 检查完成")
-        onGlobalSettingsSaved: (wsRoot) => {
-            console.log("[QML main] 全局配置保存成功, workspaceRoot: " + wsRoot)
-            var res = workbenchBridge.saveWorkspaceRoot(wsRoot)
-            if (res && res.config_saved) {
-                settingsView.resultMessage = res.message || "配置已保存"
-                settingsView.loadData()
-                if (res.runtime_reloaded) {
-                    workbenchBridge.refreshProjects()
-                    projectModel.setProjects(workbenchBridge.listProjects())
-                }
-            } else {
-                settingsView.resultMessage = "保存失败: " + (res ? res.message : "未知错误")
-            }
-        }
+        onGlobalSettingsSaved: (wsRoot) => mainWindow.applyWorkspaceChange(workbenchBridge.saveWorkspaceRoot(wsRoot))
     }
 
     // ── 状态栏
