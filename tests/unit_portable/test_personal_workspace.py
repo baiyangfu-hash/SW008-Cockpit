@@ -50,7 +50,8 @@ class PersonalLedgerTests(unittest.TestCase):
         self.assertFalse(self.user_a.exists())
         private = register_personal_workspace(self.project)
         store = ContinuityStore(self.project)
-        store.initialize(datetime.now(UTC).isoformat(), "unit")
+        self.assertEqual(store.list_planning_drafts("SW-2099-001"), ())
+        self.assertFalse(store.db_path.exists())
         draft = PlanningDraft.from_intent(PmIntent(
             request_id="REQ-LOCAL-ALPHA", subject_project_id="SW-2099-001",
             objective="甲的个人草稿", acceptance_criteria=("仅甲可见",),
@@ -115,6 +116,24 @@ class PersonalLedgerTests(unittest.TestCase):
         store.db_path.unlink()
         with patch("builtins.print"):
             self.assertEqual(_enforce_no_open_run(station, self.project), 1)
+
+    def test_concurrent_first_drafts_share_initialized_schema(self):
+        register_personal_workspace(self.project)
+
+        def save(number):
+            store = ContinuityStore(self.project)
+            draft = PlanningDraft.from_intent(PmIntent(
+                request_id=f"REQ-LOCAL-{number}", subject_project_id="SW-2099-001",
+                objective=f"本地草稿 {number}", acceptance_criteria=("已保存",),
+            ))
+            return store.create_planning_draft(draft).request_id
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            saved = set(pool.map(save, [1, 2]))
+        reopened = ContinuityStore(self.project)
+        self.addCleanup(reopened.close_read_snapshot)
+        self.assertEqual({row.draft.request_id for row in reopened.list_planning_drafts("SW-2099-001")}, saved)
+        self.assertFalse((self.project / ".auto-pm").exists())
 
     def test_reused_path_does_not_select_previous_ledger(self):
         original = register_personal_workspace(self.project)

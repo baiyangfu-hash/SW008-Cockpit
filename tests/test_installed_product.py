@@ -242,6 +242,17 @@ def main() -> int:
                 "--disable-pip-version-check", *constraint_args, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3",
             ], 240, category="ENVIRONMENT")
             if quality_ready:
+                plain_folder_probe = trial / "test_personal_plain_drafts.py"
+                plain_folder_probe.write_bytes(
+                    (source / "tests/unit_portable" / plain_folder_probe.name).read_bytes()
+                )
+                stage("08-personal-plain-drafts", [
+                    str(python), "-I", "-X", "utf8", "-c",
+                    "import pytest, sys, xml.etree.ElementTree as ET; "
+                    "status = pytest.main(['-q', '--import-mode=importlib', '--junitxml', sys.argv[2], sys.argv[1]]); "
+                    "sys.exit(status or int(next(ET.parse(sys.argv[2]).iter('skipped'), None) is not None))",
+                    str(plain_folder_probe), str(reports / "plain-draft-checks.xml"),
+                ], 120)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",

@@ -65,7 +65,10 @@ from auto_pm.domain.change.constants import TransitionGuardError
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure import memory_gate_status
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
-from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.personal_workspace import (
+    is_plain_personal_workspace,
+    personal_state_root,
+)
 from auto_pm.infrastructure.state_backup import read_state_backup_status
 from auto_pm.ui.cli.approval_pin import (
     approval_pin_enforced,
@@ -835,7 +838,8 @@ def plan_pm(
 def drafts_pm(ctx: click.Context, project_id: str) -> None:
     """列出项目的全部规划草稿（含驾驶舱保存的草稿）及其范围卡阶段。"""
     try:
-        _require_control_root(ctx)
+        if not is_plain_personal_workspace(_control_root_path(ctx)):
+            _require_control_root(ctx)
         overview = _facade(ctx).list_planning_drafts(project_id)
     except (PmFacadeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error

@@ -204,3 +204,19 @@ def runtime_data_root(workspace_root: str | Path) -> Path:
     """Directory for checkout-owned runtime files; existing team roots retain their layout."""
     root = Path(workspace_root).resolve()
     return (personal_state_root(root) or root) / ".auto-pm"
+
+
+def is_plain_personal_workspace(workspace_root: str | Path) -> bool:
+    """True only for an explicitly bound, standalone folder without any enclosing Git marker."""
+    root = Path(workspace_root).resolve()
+    if personal_state_root(root) is None:
+        return False
+    for directory in (root, *root.parents):
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise PersonalWorkspaceError("无法核验工程的 Git 边界，个人草稿未改动。") from error
+        return False
+    return True

@@ -17,12 +17,13 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
+from auto_pm import __version__
 from auto_pm.contracts.continuity import (
     EXECUTION_ACTIVE_WORK_STATES,
     CheckpointItem,
@@ -100,7 +101,11 @@ from auto_pm.infrastructure.ledger_binding import (
     read_ledger_binding,
 )
 from auto_pm.infrastructure.personal_planning import microtask_repository_path
-from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    is_plain_personal_workspace,
+    personal_state_root,
+)
 
 
 class ContinuityStoreError(RuntimeError):
@@ -1199,6 +1204,17 @@ class ContinuityStore:
             )
         return ()
 
+    @staticmethod
+    def _create_schema_tables(conn: sqlite3.Connection) -> None:
+        # executescript commits the caller's transaction first. Keep schema and
+        # version together under the same write lock when two clients first save.
+        statement = ""
+        for line in (_DDL + ";").splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                conn.execute(statement)
+                statement = ""
+
     def initialize(self, now: str, tool_version: str) -> None:
         self._require_control_root()
         db_path = self._validated_db_path()
@@ -1209,7 +1225,7 @@ class ContinuityStore:
             if versions and not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
                 rendered = ", ".join(sorted(versions))
                 raise ContinuityStoreSchemaError(f"未知或未来 Continuity Store schema: {rendered}")
-            conn.executescript(_DDL)
+            self._create_schema_tables(conn)
             if not versions:
                 conn.execute(
                     "INSERT INTO schema_meta VALUES (?, ?, ?)",
@@ -1329,9 +1345,13 @@ class ContinuityStore:
             raise ContinuityStoreError("Continuity Store schema_meta 为空，拒绝推断迁移")
         return versions
 
-    @contextmanager
-    def _transaction(self) -> Iterator[sqlite3.Connection]:
+    def _transaction(self) -> AbstractContextManager[sqlite3.Connection]:
         self._require_control_root()
+        return self._validated_transaction()
+
+    @contextmanager
+    def _validated_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Acquire the validated bound DB lock after the caller has checked write authority."""
         db_path = self._validated_db_path()
         if not db_path.exists():
             self._new_personal_ledger()
@@ -1710,13 +1730,39 @@ class ContinuityStore:
         except (ValueError, KeyError, TypeError) as error:
             raise ContinuityStoreError("无法读取草稿的需求类型") from error
 
+    @contextmanager
+    def _pre_auth_draft_transaction(self, now: str) -> Iterator[sqlite3.Connection]:
+        """Allow only the creation/replay of a PRE_AUTH draft in an unversioned personal folder."""
+        if self._personal_root is None or not is_plain_personal_workspace(self.workspace_root):
+            if self._personal_root is not None and not (self._personal_root / "ledger-established").exists():
+                self.initialize(now, __version__)
+            with self._transaction() as conn:
+                yield conn
+            return
+
+        self._check_binding_unchanged()
+        db = self._validated_db_path()
+        self._new_personal_ledger()
+        db.parent.mkdir(parents=True, exist_ok=True)
+        with self._validated_transaction() as conn:
+            versions = self._schema_versions(conn)
+            if not versions and not (self._personal_root / "ledger-established").exists():
+                self._create_schema_tables(conn)
+                conn.execute("INSERT INTO schema_meta VALUES (?, ?, ?)", (_CURRENT_SCHEMA_VERSION, now, __version__))
+            elif versions != {_CURRENT_SCHEMA_VERSION}:
+                raise ContinuityStoreSchemaError("个人草稿账本版本无法确认，保留原记录。")
+            yield conn
+            if not is_plain_personal_workspace(self.workspace_root):
+                raise ContinuityStoreBindingError("工程的 Git 边界已改变，草稿未写入。")
+        self._mark_ledger_established()
+
     def create_planning_draft(
         self, draft: PlanningDraft, *, pending_kind: IntakeKind | None = None
     ) -> PlanningDraft:
         """Persist one pre-authorization draft with request-keyed replay protection."""
 
         now = self._utc_now().isoformat()
-        with self._transaction() as conn:
+        with self._pre_auth_draft_transaction(now) as conn:
             if pending_kind is not None:
                 previous_kind = self._draft_kind_hint(conn, draft.request_id)
                 if previous_kind is None:

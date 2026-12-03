@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.metadata as md
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, Qt, QTimer
@@ -11,7 +12,9 @@ from PySide6.QtTest import QTest
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 
-def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") -> None:
+def exercise(
+    root: Path, pin: str, pid: str, action: str, mission_id: str = "", *, objective: str = "", acceptance: str = "",
+) -> None:
     app = QGuiApplication(["synthetic installed Qt"])
     entry = next(e for e in md.distribution("auto-pm").entry_points if e.name == "auto-pm")
     store = ContinuityStore(root)
@@ -54,6 +57,25 @@ def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") 
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                                  QPoint(round(pos.x()), round(pos.y())))
 
+            if action == "draft":
+                # Fill the installed window, then use the same button that a user clicks.
+                until(lambda: (project := find("planningProject")) and project.property("currentValue") == pid)
+                kind = until(lambda: find("planningKind"))
+                kind.setProperty("currentIndex", 0)
+                assert kind.property("currentValue") == "iteration"
+                until(lambda: find("planningObjective")).setProperty("text", objective)
+                until(lambda: find("planningAcceptance")).setProperty("text", acceptance)
+                click(until(lambda: find("savePlanningDraft")))
+                receipt = window.property("planningDraft")
+                if hasattr(receipt, "toVariant"):
+                    receipt = receipt.toVariant()
+                assert isinstance(receipt, dict), window.property("statusMessage")
+                assert receipt["project_id"] == pid and receipt["objective"] == objective
+                assert receipt["acceptance_criteria"] == [acceptance]
+                assert "已保存" in window.property("statusMessage")
+                assert window.close()
+                return
+
             name = "approveScopeButton" if action == "scope" else "acceptMissionButton"
             click(until(lambda: find(name)))
             field = until(lambda: find("humanProofInput"))
@@ -89,3 +111,10 @@ def exercise(root: Path, pin: str, pid: str, action: str, mission_id: str = "") 
     entry.load().main(args=["-w", str(root), "gui"], standalone_mode=False)
     if errors:
         raise errors[0]
+
+
+if __name__ == "__main__":
+    # A fresh process owns this first window; the final acceptance opens a new GUI.
+    root_arg, pid_arg, objective_arg, acceptance_arg = sys.argv[1:]
+    exercise(Path(root_arg), "", pid_arg, "draft", objective=objective_arg, acceptance=acceptance_arg)
+    print("GUI_DRAFT_SAVED")

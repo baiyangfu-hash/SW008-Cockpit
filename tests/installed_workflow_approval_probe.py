@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -86,8 +87,25 @@ def run(base: Path, scenario: str = "approve") -> None:
         scope = f"{PROJECT}/sample.py"
         test_path = f"{PROJECT}/test_sample.py"
         objective = "Synthetic count-change test"
-        common = ["plan", "--project-id", PID, "--request-id", REQUEST, "--objective", objective,
-                  "--acceptance", "the sample is well-formed", "--kind", "iteration", "--scope", scope,
+        criterion = "the sample is well-formed"
+        request_id = REQUEST
+        if personal:
+            gui = subprocess.run(
+                [sys.executable, "-I", str(Path(__file__).with_name("installed_workflow_qt_probe.py").resolve()),
+                 str(root), PID, objective, criterion],
+                cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=90,
+                env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QML_DISABLE_DISK_CACHE": "1"},
+            )
+            assert gui.returncode == 0, gui.stdout + gui.stderr
+            assert "GUI_DRAFT_SAVED" in gui.stdout.splitlines()
+            discovery = json.loads(invoke("orient", PID, "--json"))
+            draft, = discovery["planning_workflow"]
+            assert draft["project_id"] == PID and draft["objective"] == objective
+            assert draft["revision"] == 0 and draft["next_action"] == "PREPARE_SCOPE"
+            request_id = draft["request_id"]
+            assert re.fullmatch(r"REQ-COCKPIT-[A-F0-9]{32}", request_id)
+        common = ["plan", "--project-id", PID, "--request-id", request_id, "--objective", objective,
+                  "--acceptance", criterion, "--kind", "iteration", "--scope", scope,
                   "--scope", test_path, "--declared-dirty", scope, "--declared-dirty", test_path, "--risk", "synthetic process uncertainty", "--non-goal", "no devices",
                   "--adapter", "codex", "--approved-model", "synthetic-fixture", "--original-request", objective,
                   "--safety-circuit", "否", "--check", "git -C {worktree} diff --check => 0",
@@ -96,7 +114,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         result = json.loads(invoke("orient", PID, "--json"))
         assert result["human_proof"]["status"] == "PIN_REQUIRED"
         version = result["planning_workflow"][0]
-        assert version["request_id"] == REQUEST
+        assert version["request_id"] == request_id
         cockpit = PmCockpitService(root, approver="Synthetic Reviewer")
         pending, = cockpit.snapshot().pending_cards
         assert pending.plan_hash == version["plan_hash"] and pending.can_approve and pending.approval_pin_required
@@ -133,7 +151,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         facade = PmFacadeService(root)
         def approve(test_pin):
             return facade.approve_pending_planning_scope_card(
-                REQUEST, expected_plan_hash=version["plan_hash"], approver="Synthetic Reviewer",
+                request_id, expected_plan_hash=version["plan_hash"], approver="Synthetic Reviewer",
                 approval_evidence_ref="", approval_pin=test_pin,
             )
         try:
@@ -147,6 +165,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         assert approved.plan_hash == version["plan_hash"]
         assert not store.list_pending_planning_scope_cards(PID)
         card = facade.recover_planning_scope_card(approved.mission_id)
+        assert card.request_id == request_id
         work = facade.create_planning_work(card)
         assert work.work_id == approved.work_id
         assert facade.create_planning_work(card).work_id == approved.work_id
@@ -154,7 +173,7 @@ def run(base: Path, scenario: str = "approve") -> None:
         assert not PmCockpitService(root).snapshot().pending_cards
         summary = {"result": "PASS", "approval_gate": "installed service, committed synthetic verifier",
                    "missing_proof_refused": True, "work_replay_same_id": True, "no_run_launched": True,
-                   "request_id": REQUEST, "mission_id": approved.mission_id, "work_id": approved.work_id}
+                   "request_id": request_id, "mission_id": approved.mission_id, "work_id": approved.work_id}
         if scenario == "approve":
             print(json.dumps(summary))
             return
@@ -280,7 +299,8 @@ def run(base: Path, scenario: str = "approve") -> None:
         assert final_state == ("CLOSED" if scenario in {"gui-accept", "personal-resume"} else "ACCEPTED")
         if personal:
             assert not (root / ".auto-pm" / "continuity.db").exists()
-            assert REQUEST.encode() not in git("diff", "HEAD").stdout
+            assert request_id.encode() not in git("diff", "HEAD").stdout
+            summary["scope_origin"] = "installed QML form Save button, same request discovered by installed pm orient"
         print(json.dumps(summary | {"final_mission_state": final_state} | {"no_run_launched": False, "native_worker_launches": 1,
                                     "verified_real_check": True, "verified_final_proof": True,
                                     "checkpoint_id": out.checkpoint_id}))

@@ -22,7 +22,7 @@ def readback(directory: Path, expected_commit: str) -> None:
     assert digest == package["portable_zip_sha256"]
     assert archive.stat().st_size == package["portable_zip_bytes"]
     passed_stages = {step["stage"] for step in wheel["steps"] if step["result"] == "PASS"}
-    assert {"08-personal-scope-identity", "08-workflow-personal-resume"} <= passed_stages
+    assert {"08-personal-plain-drafts", "08-personal-scope-identity", "08-workflow-personal-resume"} <= passed_stages
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]
     checks = {row["stage"]: row for row in desktop["checks"]}

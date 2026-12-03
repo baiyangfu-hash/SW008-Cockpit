@@ -110,7 +110,10 @@ from auto_pm.domain.change.decision_service import (
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
-from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.personal_workspace import (
+    is_plain_personal_workspace,
+    personal_state_root,
+)
 
 log = logging.getLogger(__name__)
 
@@ -215,6 +218,13 @@ class PmFacadeService:
         the plan built from it is filed by that kind. ``kind`` CHANGE is refused because it also needs an action.
         """
 
+        if kind is not IntakeKind.CHANGE and is_plain_personal_workspace(self._workspace_root):
+            # Classification is user intent here; creating formal scope records needs
+            # the governed workflow. Persist the chosen type with the draft itself.
+            try:
+                return self._store.create_planning_draft(PlanningDraft.from_intent(intent), pending_kind=kind)
+            except ContinuityStoreError as error:
+                raise PmFacadeError(str(error)) from error
         try:
             filing = PmIntakeService(self._store.workspace_root).classify(
                 intent.subject_project_id,
