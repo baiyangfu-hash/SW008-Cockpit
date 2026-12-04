@@ -336,10 +336,19 @@ def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_pa
     (station / PROJECT / "b.py").write_text("VALUE = 2\n", encoding="utf-8")
     denied = desk(req_b, "submit", ok=False)
     assert "独立品控拒绝" in denied["reason"]
+    retry = desk(req_b, "orient")
+    assert retry["run_state"] == "VERIFYING" and retry["next_action"] == "SUBMIT"
+    assert (retry["mission_id"], retry["work_id"], retry["run_id"], retry["workstation"]) == (
+        second.mission_id, second.work_id, item["run_id"], str(station),
+    )
+    assert store.latest_checkpoint(item["run_id"]) is None
     (station / PROJECT / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
-    receipt = desk(req_b, "submit")
+    receipt = desk(req_b, retry["next_action"].lower())
     assert receipt["mission_state"] == "ACCEPTANCE_PENDING" and receipt["checkpoint_id"]
     assert desk(req_b, "submit")["checkpoint_id"] == receipt["checkpoint_id"]
+    accepted = desk(req_b, "orient")
+    assert accepted["next_action"] == "AWAIT_HUMAN_ACCEPTANCE" and accepted["checkpoint_id"] == receipt["checkpoint_id"]
+    assert len(store.list_runs(second.work_id, include_terminal=True)) == 1 and accepted["run_id"] == item["run_id"]
     assert (root / PROJECT / "b.py").read_text() == "VALUE = 0\n"
     assert "lease_token" not in json.dumps(receipt)
 

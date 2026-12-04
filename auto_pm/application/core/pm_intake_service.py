@@ -108,6 +108,24 @@ class PmIntakeService:
         subject, _ = self._project(project_id)
         return Path(subject.path)
 
+    def require_scope_paths(self, project_id: str, paths: Sequence[str]) -> None:
+        """Validate proposed workspace-relative names in the selected checkout and the control checkout."""
+        subject, selected = self._project(project_id)
+        prefix = Path(subject.path)
+        try:
+            primary = require_safe_workspace_path(self._control_root, self._control_root / prefix, label="登记工程")
+            projects = dict.fromkeys((selected, primary))
+            for name in dict.fromkeys(paths):
+                parse_evidence(f"file:{name}")
+                path = Path(name)
+                if not path.is_relative_to(prefix):
+                    raise PmIntakeError("申报的范围不在原分诊工程内")
+                relative = path.relative_to(prefix)
+                for project in projects:
+                    require_safe_workspace_path(project, project / relative, label="范围文件")
+        except ControlRootGuardError as error:
+            raise PmIntakeError(str(error)) from error
+
     def require_selected_project(self, project_id: str) -> None:
         """A separate execution checkout must belong to this ledger, even for read-only queries."""
         if self._workspace_root != self._control_root:

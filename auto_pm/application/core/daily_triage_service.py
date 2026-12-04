@@ -33,7 +33,6 @@ from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.plan_checklist import AcceptanceCheck, PlanChecklist, plan_checklist_problems
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PmIntent
 from auto_pm.domain.change.track_classifier import ChangeTrackClassifier
-from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 from auto_pm.ui.agent_handoff import installed_cli_argv
 
 _ROUTE_LABEL = {
@@ -266,12 +265,7 @@ class DailyTriageService:
             raise PmIntakeError(form["roster_problem"] or "授权主办不在本工作室当前有效的名册中")
         if not set(form["acceptance_criteria"]).issubset(entry.acceptance_criteria):
             raise PmIntakeError("正式方案须保留原分诊单的已知验收条件")
-        prefix = self._inbox.registered_relative_path(project_id)
-        for path in (*entry.scope, *entry.declared):
-            parse_evidence(f"file:{path}")
-            if not Path(path).is_relative_to(prefix):
-                raise PmIntakeError("申报的范围不在原分诊工程内")
-            require_safe_workspace_path(self._root / prefix, self._root / path, label="范围文件")
+        self._inbox.require_scope_paths(project_id, (*entry.scope, *entry.declared))
         intent = PmIntent(subject_project_id=project_id, request_id=form["request_id"], objective=form["objective"],
                           acceptance_criteria=entry.acceptance_criteria)
         facade = PmFacadeService(self._root, execution_root=self._where)

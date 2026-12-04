@@ -134,7 +134,7 @@ class AgentDeskService:
         if run.state.value not in {"READY", "RUNNING", "VERIFYING"}:
             raise DeskAccessError("原 Run 当前不可继续，请先核验其状态")
         response.update(run_id=run_id, run_state=run.state.value, workstation=run.worktree_path,
-                        next_action={"READY": "CLAIM", "RUNNING": "SUBMIT", "VERIFYING": "VERIFY"}[run.state.value])
+                        next_action="CLAIM" if run.state.value == "READY" else "SUBMIT")
         if action != "submit":
             return response
         _path, head, dirty = governed_worktree_snapshot(self.root, run.worktree_path, allow_external_linked=True)

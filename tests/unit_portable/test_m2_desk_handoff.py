@@ -191,3 +191,46 @@ assert received[-1]["allowed_providers"] == received[-1]["prerequisite_work_ids"
                             env=dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software"),
                             capture_output=True, text=True, encoding="utf-8", timeout=40)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("caller", ["linked", "project-directory"])
+def test_daily_scope_validates_physical_project_in_selected_checkout(workspace, tmp_path, monkeypatch, caller):
+    """A project directory and a linked station resolve differently; both keep the original ledger."""
+    from auto_pm.application.core import pm_intake_service
+
+    selected = workspace / PID
+    if caller == "linked":
+        selected = tmp_path / "linked"
+        subprocess.run(["git", "-C", str(workspace), "worktree", "add", "--detach", str(selected), "HEAD"],
+                       check=True, capture_output=True)
+        selected_project = selected / PID
+    else:
+        selected_project = selected
+    real_guard = pm_intake_service.require_safe_workspace_path
+    checked = []
+    def record_guard(root, path, *, label):
+        target = real_guard(root, path, label=label)
+        if label == "范围文件":
+            checked.append(target)
+        return target
+    monkeypatch.setattr(pm_intake_service, "require_safe_workspace_path", record_guard)
+    desk = DailyTriageService(workspace, workspace_root=selected)
+    draft = _file_daily_order(workspace, desk, f"{PID}/review.md")
+    assert draft["request_id"] == REQUEST and draft["status"] == "AWAITING_REVIEW"
+    assert set(checked) == {workspace / PID / "sample.py", selected_project / "sample.py"}
+    assert not (selected / ".auto-pm/continuity.db").exists()
+
+    if caller == "linked":
+        from auto_pm.infrastructure.control_root_guard import ControlRootGuardError
+
+        def unavailable(root, path, *, label):
+            if root == selected_project and label == "范围文件":
+                raise ControlRootGuardError("所选工位文件无法核验")
+            return real_guard(root, path, label=label)
+
+        monkeypatch.setattr(pm_intake_service, "require_safe_workspace_path", unavailable)
+        item, = desk.queue(PID)["items"]
+        with pytest.raises(PmIntakeError, match="所选工位文件无法核验"):
+            desk.submit_scope(PID, item["item_id"], item["ticket_hash"], {"adapter": "manual", "approved_model": "manual"})
+        saved, = ContinuityStore(workspace).list_pending_planning_scope_cards(PID)
+        assert saved.card.plan_hash == draft["plan_hash"] and saved.revision == draft["revision"]
