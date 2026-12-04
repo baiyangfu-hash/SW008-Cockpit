@@ -70,7 +70,7 @@ def _file_identity(path: Path) -> str:
     return f"{metadata.st_dev}/{metadata.st_ino}/{birth}"
 
 
-def _checkout_key(root: Path) -> str:
+def checkout_identity(root: Path) -> str:
     # A reclone can replace .git while preserving the outer directory, or replace both.
     identity = _file_identity(root)
     marker = root / ".git"
@@ -102,7 +102,7 @@ def _require_separate(root: Path, bucket: Path) -> None:
             raise PersonalWorkspaceError("所选个人数据目录位于 Git 仓库内。请使用工程仓库以外的用户数据目录。")
 
 
-def _guard_legacy(root: Path) -> None:
+def require_no_legacy_ledger(root: Path) -> None:
     ledger = root / ".auto-pm" / "continuity.db"
     candidates = [root / BINDING_FILE, ledger, *(Path(f"{ledger}{s}") for s in ("-wal", "-shm", "-journal"))]
     if any(os.path.lexists(candidate) for candidate in candidates):
@@ -126,7 +126,7 @@ def _identity_record(slot: Path) -> dict[str, object]:
 def _read_slot(slot: Path, root: Path, identity: str) -> Path:
     if _identity_record(slot) != {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}:
         raise PersonalWorkspaceError("个人账本身份与当前工程不匹配，旧记录已保留。")
-    _guard_legacy(root)
+    require_no_legacy_ledger(root)
     return slot
 
 
@@ -143,7 +143,7 @@ def _managed_worktree_slot(path: Path, registry: Path) -> Path:
     if personal_state_root(owner) != slot:
         raise PersonalWorkspaceError("该工位的原工程及个人账本身份不符。")
     require_governed_worktree(owner, path, allow_external_linked=True)
-    _guard_legacy(path)
+    require_no_legacy_ledger(path)
     return slot
 
 
@@ -157,7 +157,7 @@ def personal_state_root(workspace_root: str | Path) -> Path | None:
         if not os.path.lexists(bucket):
             return None
         _require_separate(root, bucket)
-        identity = _checkout_key(root)
+        identity = checkout_identity(root)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
@@ -165,6 +165,11 @@ def personal_state_root(workspace_root: str | Path) -> Path | None:
         return _read_slot(slot, root, identity)
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError(f"无法核实个人工作区：{error}") from error
+
+
+def enclosing_personal_workspace(folder: Path) -> Path | None:
+    """Find the existing studio controlling a nested folder without enrolling anything."""
+    return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
 
 
 def register_personal_workspace(workspace_root: str | Path) -> Path:
@@ -175,11 +180,14 @@ def register_personal_workspace(workspace_root: str | Path) -> Path:
             raise PersonalWorkspaceError("选择的个人工程必须是目录。")
         bucket = _path_bucket(root)
         _require_separate(root, bucket)
-        _guard_legacy(root)
-        identity = _checkout_key(root)
+        require_no_legacy_ledger(root)
+        identity = checkout_identity(root)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
+            enclosing = enclosing_personal_workspace(root)
+            if enclosing is not None:
+                raise PersonalWorkspaceError(f"此目录已属于个人工作空间，请从原工作空间打开：{enclosing}")
             if bucket.parent.is_dir() and any(
                 other != slot for other in bucket.parent.glob(f"*/{slot.name}")
             ):
@@ -227,11 +235,9 @@ def runtime_data_root(workspace_root: str | Path) -> Path:
     return (personal_state_root(root) or root) / ".auto-pm"
 
 
-def is_plain_personal_workspace(workspace_root: str | Path) -> bool:
-    """True only for an explicitly bound, standalone folder without any enclosing Git marker."""
+def has_git_boundary(workspace_root: str | Path) -> bool:
+    """Detect Git markers, including unreadable markers, along the original path."""
     root = Path(workspace_root).resolve()
-    if personal_state_root(root) is None:
-        return False
     for directory in (root, *root.parents):
         try:
             (directory / ".git").lstat()
@@ -239,5 +245,10 @@ def is_plain_personal_workspace(workspace_root: str | Path) -> bool:
             continue
         except OSError as error:
             raise PersonalWorkspaceError("无法核验工程的 Git 边界，个人草稿未改动。") from error
-        return False
-    return True
+        return True
+    return False
+
+
+def is_plain_personal_workspace(workspace_root: str | Path) -> bool:
+    """True only for an explicitly bound, standalone folder without any enclosing Git marker."""
+    return personal_state_root(workspace_root) is not None and not has_git_boundary(workspace_root)

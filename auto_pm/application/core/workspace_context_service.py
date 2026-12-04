@@ -9,6 +9,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
+from auto_pm.application.core.local_project_registration import (
+    local_children,
+    local_member_for_path,
+    local_registration_evidence,
+    read_local_project,
+)
 from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.contracts.workspace_context import (
@@ -66,7 +72,17 @@ class WorkspaceContextService:
         self._require_workspace_path(candidate_path, "调用目录")
         local = self._personal_mapping()
         if local is not None:
-            return self._personal_context(local, project_id.strip())
+            if project_id.strip():
+                mapping = self._registered_local_mapping(local, project_id.strip())
+            else:
+                slot = personal_state_root(self._workspace_root)
+                if slot is None:
+                    raise WorkspaceContextError("原工作空间的个人登记已改变。")
+                try:
+                    mapping = local_member_for_path(self._workspace_root, slot, candidate_path) or local
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise WorkspaceContextError(f"无法核验本地工程登记：{error}") from error
+            return self._personal_context(mapping, project_id.strip())
         _, mappings = self._load_registry()
 
         if project_id.strip():
@@ -171,39 +187,60 @@ class WorkspaceContextService:
         except (OSError, PersonalWorkspaceError) as error:
             raise WorkspaceContextError(str(error)) from error
 
+    def _local_mappings(self, root_mapping: WorkspaceProjectMapping) -> tuple[WorkspaceProjectMapping, ...]:
+        slot = personal_state_root(self._workspace_root)
+        if slot is None:
+            raise WorkspaceContextError("原工作空间的个人登记已改变。")
+        try:
+            return (root_mapping, *local_children(self._workspace_root, slot))
+        except (OSError, ValueError, RuntimeError) as error:
+            raise WorkspaceContextError(f"无法核验本地工程登记：{error}") from error
+
+    def _registered_local_mapping(self, local: WorkspaceProjectMapping, requested: str) -> WorkspaceProjectMapping:
+        if requested == local.project_id:
+            return local
+        slot = personal_state_root(self._workspace_root)
+        if slot is None:
+            raise WorkspaceContextError("原工作空间的个人登记已改变。")
+        try:
+            return read_local_project(self._workspace_root, slot, requested)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise WorkspaceContextError(f"所选个人工程的编号与请求不一致：{error}") from error
+
     def _personal_context(self, mapping: WorkspaceProjectMapping, requested: str) -> WorkspaceContext:
-        if requested and requested != mapping.project_id:
-            raise WorkspaceContextError(f"所选个人工程的编号为 {mapping.project_id}，与请求不一致。")
         root = self._workspace_root
         state = personal_state_root(root)
         if state is None:
             raise WorkspaceContextError("个人工程登记已改变，请重新打开工程。")
         anchor = state / "identity.json"
         evidence = [ContextEvidence(path=str(anchor), sha256=self._sha256(anchor))]
+        project_root = root / mapping.project_root
+        if project_root != root:
+            member = local_registration_evidence(state, mapping.project_id)
+            evidence.append(ContextEvidence(path=str(member), sha256=self._sha256(member)))
         candidate = self._candidate_commit() if root != self._execution_root else ""
         identity = self._evidence_id(
             mapping.project_id, evidence, "", "", "", "", "", "", (),
             str(root), str(self._execution_root), candidate,
         )
-        known = self._scanner.try_identify_project(str(root))
+        known = self._scanner.try_identify_project(str(project_root))
         return WorkspaceContext(
             workspace_root=str(root), control_root=str(root), execution_root=str(self._execution_root),
             candidate_commit=candidate, resolution_source="explicit" if requested else "directory",
             subject_project_id=mapping.project_id,
             subject=ContextProject(
-                project_id=mapping.project_id, name=root.name, path=".", source="personal-workspace",
+                project_id=mapping.project_id, name=known.name if known else project_root.name,
+                path=mapping.project_root, source="personal-workspace",
                 stack=known.stack if known else "unknown", phase=known.phase if known else "",
             ),
-            development_root=".", read_set=tuple(evidence), evidence_id=identity,
+            development_root=mapping.development_root, read_set=tuple(evidence), evidence_id=identity,
         )
 
     def registered_project_path(self, project_id: str) -> Path:
         """Verify a repair target independently of the business ledger and runtime release."""
         local = self._personal_mapping()
         if local is not None:
-            if project_id != local.project_id:
-                raise WorkspaceContextError("维修工程编号与已登记个人工程不符")
-            return self._workspace_root
+            return self._workspace_root / self._registered_local_mapping(local, project_id).project_root
         _, mappings = self._load_registry()
         mapping = self._mapping_for_id(project_id, mappings)
         path, _ = self._project_from_mapping(mapping)
@@ -215,7 +252,7 @@ class WorkspaceContextService:
         """Read-only list of the project ids the Workspace Registry declares."""
 
         local = self._personal_mapping()
-        return (local.project_id,) if local is not None else tuple(self._load_registry()[1])
+        return tuple(p.project_id for p in self._local_mappings(local)) if local is not None else tuple(self._load_registry()[1])
 
     def _load_registry(
         self,

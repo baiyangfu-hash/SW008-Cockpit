@@ -14,6 +14,7 @@ from pathlib import Path
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
 from auto_pm.application.core.mission_admission import admission_verdict
+from auto_pm.application.core.local_project_registration import local_children
 from auto_pm.application.core.personal_project import personal_project_mapping
 from auto_pm.application.core.pm_closure_service import (
     ClosureCompletionState,
@@ -69,7 +70,7 @@ from auto_pm.contracts.pm_cockpit import (
 from auto_pm.contracts.pm_facade import PlanningApprovalResult, PmConfirmationCard, PmRunOutcome
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping, WorkspaceRegistry
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
-from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
 
@@ -168,8 +169,9 @@ class PmCockpitService:
 
     def snapshot(self) -> PmCockpitSnapshot:
         """Return the default screen's complete status without initializing any persistence."""
+        notices: list[str] = []
         try:
-            mappings = self._mappings()
+            mappings = self._mappings(notices)
         except PmCockpitError as error:
             return PmCockpitSnapshot(projects=(), notices=(str(error),))
 
@@ -179,7 +181,8 @@ class PmCockpitService:
         pending: list[PmCockpitPendingScopeCard] = []
         planning: list[PlanningWorkflowItem] = []
         boards: list[PmCockpitMissionBoard] = []
-        notices: list[str] = [store_note] if store_note else []
+        if store_note:
+            notices.append(store_note)
         proof = ApprovalProofService(self._control_root).cockpit_readiness()
         if proof.status == "BLOCKED":
             notices.append(proof.reason)
@@ -503,16 +506,19 @@ class PmCockpitService:
             message=_PENDING_SYNC_MESSAGE,
         ), receipt.pending_reason or ""
 
-    def _mappings(self) -> tuple[WorkspaceProjectMapping, ...]:
+    def _mappings(self, notices: list[str] | None = None) -> tuple[WorkspaceProjectMapping, ...]:
         self._require_workspace_path(self._registry_path)
         if not self._registry_path.is_file():
             if self._registry_path == self._control_root / self._REGISTRY_RELATIVE_PATH:
                 try:
                     local = personal_project_mapping(self._control_root)
-                except (OSError, PersonalWorkspaceError) as error:
+                    if local is not None:
+                        slot = personal_state_root(self._control_root)
+                        if slot is None:
+                            raise PmCockpitError("个人工作空间登记已改变。")
+                        return (local, *local_children(self._control_root, slot, notices))
+                except (OSError, ValueError, RuntimeError) as error:
                     raise PmCockpitError(str(error)) from error
-                if local is not None:
-                    return (local,)
             raise PmCockpitError("工作空间项目清单不存在，驾驶舱已保持只读并停止加载。")
         try:
             registry = WorkspaceRegistry.model_validate_json(
@@ -523,10 +529,12 @@ class PmCockpitService:
         return registry.projects
 
     def _mapping(self, project_id: str) -> WorkspaceProjectMapping:
-        for mapping in self._mappings():
+        notices: list[str] = []
+        for mapping in self._mappings(notices):
             if mapping.project_id == project_id:
                 return mapping
-        raise PmCockpitError("该项目不在工作空间项目清单中，无法显示未经登记的状态。")
+        reason = next((notice for notice in notices if notice.startswith(f"本地工程 {project_id}：")), "")
+        raise PmCockpitError(reason or "该项目不在工作空间项目清单中，无法显示未经登记的状态。")
 
     def _store_note(self) -> str:
         if not self._store.ledger_exists():

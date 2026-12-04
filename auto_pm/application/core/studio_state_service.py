@@ -197,6 +197,16 @@ def draft_operation(workspace_root: str | Path, operation: str):
     return _operation(workspace_root, operation, ("ACTIVE", "PAUSED"))
 
 
+@contextmanager
+def local_registration_change(workspace_root: Path):
+    """Serialize personal roster edits; changing local membership never resumes business."""
+    slot = _slot(workspace_root)
+    with journal(slot, write=True) as conn:
+        if _state(conn, slot)["mode"] == "MAINTENANCE":
+            raise StudioStateError("本人维修期间不能变更本地工程登记。")
+        yield
+
+
 def attach_window(workspace_root: str | Path, token: str) -> str:
     from auto_pm.infrastructure.studio_window import window_session_alive
 

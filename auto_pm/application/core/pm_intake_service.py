@@ -6,7 +6,9 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.project_scanner import ProjectScanner
+from auto_pm.application.core.studio_state_service import StudioStateError, require_owner_session
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -15,6 +17,7 @@ from auto_pm.contracts.intake import (
     DEFAULT_IMPACT_SCOPE,
     OPEN_INTAKE_STATUSES,
     ChangeAction,
+    DailyRoute,
     IntakeClassification,
     IntakeItem,
     IntakeKind,
@@ -99,6 +102,11 @@ class PmIntakeService:
             return subject, project
         except (WorkspaceContextError, ControlRootGuardError, OSError) as error:
             raise PmIntakeError(f"无法核实分诊所属工程 {project_id}: {error}") from error
+
+    def registered_relative_path(self, project_id: str) -> Path:
+        """Return the subject prefix shared by the control checkout and its verified execution checkout."""
+        subject, _ = self._project(project_id)
+        return Path(subject.path)
 
     def require_selected_project(self, project_id: str) -> None:
         """A separate execution checkout must belong to this ledger, even for read-only queries."""
@@ -235,14 +243,15 @@ class PmIntakeService:
         item_id: str,
         *,
         ticket_hash: str,
-        approver: str,
-        approval_evidence_ref: str,
+        approver: str = "",
+        approval_evidence_ref: str = "",
+        pin: str = "",
         note: str = "",
     ) -> IntakeItem:
         """Record the human confirmation of the exact ticket content."""
 
         return self._decide(
-            item_id, IntakeStatus.CONFIRMED, ticket_hash, approver, approval_evidence_ref, note
+            item_id, IntakeStatus.CONFIRMED, ticket_hash, approver, approval_evidence_ref, note, pin
         )
 
     def reject(
@@ -250,14 +259,15 @@ class PmIntakeService:
         item_id: str,
         *,
         ticket_hash: str,
-        approver: str,
-        approval_evidence_ref: str,
+        approver: str = "",
+        approval_evidence_ref: str = "",
+        pin: str = "",
         note: str = "",
     ) -> IntakeItem:
         """Record the human rejection of the exact ticket content."""
 
         return self._decide(
-            item_id, IntakeStatus.REJECTED, ticket_hash, approver, approval_evidence_ref, note
+            item_id, IntakeStatus.REJECTED, ticket_hash, approver, approval_evidence_ref, note, pin
         )
 
     def get(self, item_id: str) -> IntakeItem:
@@ -348,10 +358,24 @@ class PmIntakeService:
         approver: str,
         approval_evidence_ref: str,
         note: str,
+        pin: str,
     ) -> IntakeItem:
-        if self._workspace_root != self._control_root:
-            self.get(item_id)  # check the stored project before changing its decision
+        item = self.get(item_id)
         try:
+            proofs = ApprovalProofService(self._control_root)
+            if item.ticket.daily is not None or proofs.enforced():
+                require_owner_session()
+                if item.ticket_hash != ticket_hash:
+                    raise PmIntakeError("ticket_hash 与所选分诊单不一致，请刷新后再决定")
+                owner = proofs.committed_studio_owner() if item.ticket.daily else None
+                proof = proofs.attest(pin, purpose=f"inbox-{status.value.lower()}", subject=f"{item_id}:{ticket_hash}")
+                if owner and (proof.key_id != owner.key_id or proofs.committed_studio_owner() != owner):
+                    raise PmIntakeError("本分诊决定须由已登记的工作室负责人作出")
+                if approver and approver != proof.approver:
+                    raise PmIntakeError("填写的批准人和口令登记不一致")
+                approver, approval_evidence_ref = proof.approver, proof.evidence_ref
+            if status is IntakeStatus.CONFIRMED and item.ticket.daily and item.ticket.daily.route is not DailyRoute.FORMAL:
+                status = IntakeStatus.FILED
             DecisionService.validate_planning_approval(
                 approver, ticket_hash, approval_evidence_ref
             )
@@ -363,7 +387,7 @@ class PmIntakeService:
                 decision_ref=approval_evidence_ref,
                 note=note,
             )
-        except (DecisionError, ContinuityStoreError) as error:
+        except (ApprovalProofError, StudioStateError, DecisionError, ContinuityStoreError) as error:
             raise PmIntakeError(str(error)) from error
 
     def _check_evidence(self, ticket: TriageTicket, project_id: str, project: Path) -> None:
@@ -379,6 +403,13 @@ class PmIntakeService:
                 target = require_safe_workspace_path(project, project / relative, label="取证文件")
                 if not target.is_file():
                     raise PmIntakeError(f"登记工程内没有此普通文件: {value}")
+            elif kind == "note":
+                try:
+                    source = self._store.get_note(value)
+                except ContinuityStoreError as error:
+                    raise PmIntakeError(str(error)) from error
+                if source.project_id != project_id:
+                    raise PmIntakeError("原话取证记录不属于登记工程")
             elif kind == "chg":
                 self._require_change(value, project_id, project)
             elif kind == "commit":

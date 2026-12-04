@@ -184,6 +184,14 @@ def canonical_plan_paths(
     return scope, execution_grant.model_copy(update={"declared_dirty_paths": declared})
 
 
+def require_declared_scope(declared: tuple[str, ...], scope: tuple[str, ...]) -> None:
+    """A planning card may grant only the exact paths presented for human review."""
+    outside = sorted(set(declared) - set(scope))
+    if outside:
+        raise ValueError("declared_dirty_paths must be an exact subset of scope_paths；"
+                         f"可改范围未逐项点名：{'、'.join(outside)}")
+
+
 class PlanningRequestCheck(BaseModel):
     """What a ``plan`` request would be filed as, found without writing anything (``pm plan --dry-run``)."""
 
@@ -238,8 +246,7 @@ class PlanningScopeCard(BaseModel):
             adapter=ExecutionAdapterKind.MANUAL,
             approved_model="manual",
         )
-        if any(path not in cleaned_paths for path in grant.declared_dirty_paths):
-            raise ValueError("declared_dirty_paths must be an exact subset of scope_paths")
+        require_declared_scope(grant.declared_dirty_paths, cleaned_paths)
         payload = {
             "request_id": draft.request_id,
             "subject_project_id": draft.subject_project_id,

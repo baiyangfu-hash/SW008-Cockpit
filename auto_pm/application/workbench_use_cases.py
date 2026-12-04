@@ -519,48 +519,54 @@ class WorkbenchUseCases:
         return CommandOutcome(True, f"已打开并记住工作空间：{active_workspace}", payload)
 
     def initialize_project_pm(self, project_id: str) -> CommandOutcome[dict[str, Any]]:
-        try:
-            project = self.project_service.get_project(project_id)
-            if not project:
-                return CommandOutcome(False, f"未找到项目: {project_id}", {"success": False})
+        from auto_pm.application.core.studio_state_service import business_operation
 
-            stack_str = str(project.stack).lower()
-            applicant = ""
-            if self.change_service:
-                # D-204: the applicant of a change order is a "who did this" record; resolve it before anything is written,
-                # and refuse when nobody can be named rather than file the order under a placeholder.
-                try:
-                    applicant = os.getenv("AUTO_PM_AUTHOR") or require_user_name()
-                except UserNameUnavailableError as error:
-                    return CommandOutcome(
-                        False, f"{error}，未初始化：变更单要记下申请人。请在正常登录的环境里重试，或设置环境变量 AUTO_PM_AUTHOR。", {"success": False}
-                    )
-            self.project_service.init_project_pm_framework(
-                project_path=project.path,
-                project_id=project_id,
-                project_name=project.name,
-                stack_type=stack_str,
-            )
-            if self.change_service:
-                domain = "PLC" if stack_str == "plc" else "SCPT"
-                self.change_service.create_change_request(
-                    project_id=project_id,
-                    domain=domain,
-                    business_nature="DEF",
-                    impact_scope=["LOCAL"],
-                    applicant=applicant,
-                    background="项目 PM 连续性基础文档与变更管理机制初始化。",
-                    necessity="对齐规范管理，启用变更管理与对账自愈系统。",
-                )
-            self.project_service.sync_to_cache(force_full=True)
-            return CommandOutcome(
-                True,
-                "项目 PM 与变更管理规范初始化成功",
-                {"success": True, "project_id": project_id},
-            )
+        try:
+            with business_operation(self.project_service.workspace_root, "initialize_project_pm"):
+                return self._initialize_project_pm(project_id)
         except Exception as exc:
             log.error("初始化项目 PM 失败: %s", exc, exc_info=True)
             return CommandOutcome(False, str(exc), {"success": False})
+
+    def _initialize_project_pm(self, project_id: str) -> CommandOutcome[dict[str, Any]]:
+        project = self.project_service.get_project(project_id)
+        if not project:
+            return CommandOutcome(False, f"未找到项目: {project_id}", {"success": False})
+
+        stack_str = str(project.stack).lower()
+        applicant = ""
+        if self.change_service:
+            # D-204: the applicant of a change order is a "who did this" record; resolve it before anything is written,
+            # and refuse when nobody can be named rather than file the order under a placeholder.
+            try:
+                applicant = os.getenv("AUTO_PM_AUTHOR") or require_user_name()
+            except UserNameUnavailableError as error:
+                return CommandOutcome(
+                    False, f"{error}，未初始化：变更单要记下申请人。请在正常登录的环境里重试，或设置环境变量 AUTO_PM_AUTHOR。", {"success": False}
+                )
+        self.project_service.init_project_pm_framework(
+            project_path=project.path,
+            project_id=project_id,
+            project_name=project.name,
+            stack_type=stack_str,
+        )
+        if self.change_service and not self.change_service.list_change_requests(project_id):
+            domain = "PLC" if stack_str == "plc" else "SCPT"
+            self.change_service.create_change_request(
+                project_id=project_id,
+                domain=domain,
+                business_nature="DEF",
+                impact_scope=["LOCAL"],
+                applicant=applicant,
+                background="项目 PM 连续性基础文档与变更管理机制初始化。",
+                necessity="对齐规范管理，启用变更管理与对账自愈系统。",
+            )
+        self.project_service.sync_to_cache(force_full=True)
+        return CommandOutcome(
+            True,
+            "项目 PM 与变更管理规范初始化成功",
+            {"success": True, "project_id": project_id},
+        )
 
     def is_git_hooks_installed(self, project_id: str) -> CommandOutcome[bool]:
         try:

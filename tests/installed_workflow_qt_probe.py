@@ -102,11 +102,25 @@ def exercise(
                 assert isinstance(receipt, dict), window.property("statusMessage")
                 assert receipt["project_id"] == pid and receipt["objective"] == objective
                 assert receipt["acceptance_criteria"] == [acceptance]
+                request_id = receipt["request_id"]
+                draft, = store.list_planning_drafts(pid)
+                assert draft.draft.request_id == request_id
+
+                def snapshot_has_saved_draft():
+                    snapshot = window.property("snapshot")
+                    if hasattr(snapshot, "toVariant"):
+                        snapshot = snapshot.toVariant()
+                    return any(row["request_id"] == request_id and row["project_id"] == pid
+                               for row in snapshot.get("planning_workflow", []))
+
+                # Observe the asynchronous read of this exact new row before checking the receipt.
+                until(snapshot_has_saved_draft)
                 assert "已保存" in window.property("statusMessage")
+                assert "已保存" in until(lambda: find("cockpitStatusMessage")).property("text")
+                assert request_id in until(lambda: find("planningDraftReceipt")).property("text")
                 click(until(lambda: find("copyPlanningHandoff")))
                 handoff = app.clipboard().text()
-                draft, = store.list_planning_drafts(pid)
-                assert draft.draft.request_id in handoff
+                assert request_id in handoff
                 argv = json.loads(handoff.splitlines()[-1])
                 assert argv[-4:] == ["pm", "orient", pid, "--json"]
                 assert Path(argv[argv.index("--workspace") + 1]).resolve() == root.resolve()

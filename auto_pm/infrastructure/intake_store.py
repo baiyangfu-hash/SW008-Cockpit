@@ -51,7 +51,6 @@ class IntakeStore(ContinuityStore):
     @contextmanager
     def _intake_transaction(self, *, private_draft: bool = False) -> Iterator[sqlite3.Connection]:
         if private_draft and self._personal_root is not None:
-            self._require_control_root()
             transaction = self._pre_auth_draft_transaction(self._utc_now().isoformat())
         else:
             if not self.ledger_exists():
@@ -390,6 +389,15 @@ class IntakeStore(ContinuityStore):
                 )
             return item, True
 
+    def get_note(self, note_id: str) -> IntakeNote:
+        if self.ledger_exists():
+            with self._read_connection() as conn:
+                if self._table_exists(conn, "intake_notes"):
+                    row = conn.execute("SELECT note_json FROM intake_notes WHERE note_id=?", (note_id,)).fetchone()
+                    if row is not None:
+                        return self._note_from_json(row["note_json"])
+        raise ContinuityStoreError(f"待整理记录不存在: {note_id}")
+
     def get_item(self, item_id: str) -> IntakeItem:
         """Read one item by its identifier."""
 
@@ -436,8 +444,8 @@ class IntakeStore(ContinuityStore):
     ) -> IntakeItem:
         """Confirm or reject a proposed item; the caller must name the exact content hash."""
 
-        if status not in (IntakeStatus.CONFIRMED, IntakeStatus.REJECTED):
-            raise ContinuityStoreError("只能把条目决定为 CONFIRMED 或 REJECTED")
+        if status not in (IntakeStatus.CONFIRMED, IntakeStatus.REJECTED, IntakeStatus.FILED):
+            raise ContinuityStoreError("分诊决定必须是 CONFIRMED、FILED 或 REJECTED")
         now = self._utc_now().isoformat()
         with self._intake_transaction() as conn:
             row = conn.execute(
@@ -456,7 +464,7 @@ class IntakeStore(ContinuityStore):
                 return item
             if item.status is not IntakeStatus.PROPOSED:
                 raise ContinuityStoreError(f"只有 PROPOSED 条目可以决定，当前为 {item.status.value}")
-            if status is IntakeStatus.CONFIRMED and item.ticket.disposition is Disposition.REJECT:
+            if status is not IntakeStatus.REJECTED and item.ticket.disposition is Disposition.REJECT:
                 raise ContinuityStoreError("PM 建议驳回此条目：同意请使用 reject，不同意请重新分诊")
             try:
                 decided = IntakeItem.model_validate(
@@ -549,6 +557,16 @@ class IntakeStore(ContinuityStore):
                 ):
                     raise ContinuityStoreError("PlanningDraft 已绑定不同的分类或收件箱条目")
                 classification, item_id = stored, bound_item_id
+        if self._table_exists(conn, "intake_items"):
+            same_request = conn.execute(
+                "SELECT item_json FROM intake_items WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if same_request:
+                source = self._item_from_json(same_request["item_json"])
+                if source.ticket.daily is not None:
+                    if item_id and item_id != source.item_id:
+                        raise ContinuityStoreError("日常需求须沿原分诊单转计划")
+                    item_id = source.item_id
         if item_id:
             row = (
                 conn.execute(
@@ -560,6 +578,8 @@ class IntakeStore(ContinuityStore):
             if row is None:
                 raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
             item = self._item_from_json(row["item_json"])
+            if item.ticket.daily and item.request_id != request_id:
+                raise ContinuityStoreError("日常分诊须沿用原 request_id 转计划")
             if item.project_id != project_id:
                 raise ContinuityStoreError("收件箱条目与计划不属于同一项目")
             if classification is not None and item.classification != classification:

@@ -88,6 +88,7 @@ from auto_pm.contracts.pm_facade import (
     PmRunOutcome,
     SubmittedPlanningScopeCard,
     canonical_plan_paths,
+    require_declared_scope,
 )
 from auto_pm.contracts.protected_files import (
     enforcement_for_run,
@@ -679,6 +680,12 @@ class PmFacadeService:
         without a Mission behind.
         """
 
+        # Direct SDK and persisted cards need the same exact scope check as cards
+        # constructed by the planning factory, before the first approval write.
+        try:
+            require_declared_scope(card.execution_grant.declared_dirty_paths, card.scope_paths)
+        except ValueError as error:
+            raise PmFacadeError(str(error)) from error
         try:
             InternalRoutingPolicy(declared_dirty_paths=card.execution_grant.declared_dirty_paths)
         except ValueError as error:
@@ -712,12 +719,12 @@ class PmFacadeService:
         With a committed approver PIN the approval needs ``approval_pin``; the approver and evidence then come from it.
         """
 
-        self._require_card_checklist(card)
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash) or not hmac.compare_digest(
             actual_hash, expected_plan_hash
         ):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
+        self._require_card_checklist(card)
         approver, approval_evidence_ref = self.resolve_approval(
             approval_pin=approval_pin,
             approver=approver,
@@ -1577,6 +1584,10 @@ class PmFacadeService:
             or metadata != expected_metadata
         ):
             raise PmFacadeError("既有 Decision 与 PlanningScopeCard 批准事实不一致")
+
+    def project_spec_sources(self, project_id: str) -> tuple[tuple[str, str, str], ...]:
+        """Read the same effective specification revisions a scope card would bind, without creating it."""
+        return self._effective_spec_sources(self._spec_domains(project_id))
 
     def _spec_domains(self, project_id: str) -> frozenset[str]:
         """范围卡要挂哪几个领域的规范（TD-SW008-568）：Python 项目只挂 python，PLC 项目只挂 plc。

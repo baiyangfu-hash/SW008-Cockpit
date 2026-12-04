@@ -22,15 +22,18 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from auto_pm.application.core.local_project_registration import local_member_for_path
 from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.infrastructure.personal_workspace import (
+    enclosing_personal_workspace,
     personal_state_root,
     register_personal_workspace,
 )
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.factories import make_template_service
+from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 
 
@@ -61,7 +64,18 @@ class PersonalCockpit(QObject):
         if not folder.is_absolute() or not folder.is_dir():
             raise ValueError(f"请选择存在的工程目录：{folder}")
         folder = folder.resolve()
+        project_id = ""
+        if folder != self.demo:
+            owner = enclosing_personal_workspace(folder)
+            if owner is not None:
+                slot = personal_state_root(owner)
+                member = local_member_for_path(owner, slot, folder) if slot is not None else None
+                if member is None:
+                    raise ValueError(f"请先从原工作空间打开并登记此工程：{owner}")
+                folder, project_id = owner, member.project_id
         if self.workspace == folder:
+            if project_id and self.engine is not None:
+                self.engine.rootObjects()[0].selectRegisteredProject(project_id)
             return
         if self.bridge and self.bridge.pending_tasks():
             raise RuntimeError("当前工程正在处理任务，请稍后再打开另一个工程。")
@@ -77,6 +91,9 @@ class PersonalCockpit(QObject):
 
         engine = QQmlApplicationEngine()
         bridge = build_cockpit_bridge(str(folder), control_root=str(folder))
+        registration = LocalWorkspaceRegistration(folder, allowed=folder != self.demo)
+        registration.setParent(engine)
+        engine.rootContext().setContextProperty("localWorkspaceRegistration", registration)
         try:
             snapshot = bridge.loadSnapshot()["snapshot"]
             if not snapshot["projects"]:
@@ -85,6 +102,7 @@ class PersonalCockpit(QObject):
             engine.rootContext().setContextProperty("pmCockpitBridge", bridge)
             engine.rootContext().setContextProperty("personalWorkspacePicker", self)
             engine.rootContext().setContextProperty("personalWorkspacePath", str(folder))
+            engine.rootContext().setContextProperty("initialPersonalProjectId", project_id)
             qml = Path(__file__).with_name("qml") / "boss_main.qml"
             engine.load(QUrl.fromLocalFile(str(qml)))
             if not engine.rootObjects():

@@ -80,6 +80,17 @@ ApplicationWindow {
         Label { text: "项目编号缺失或对应多个工程，请通过设置打开准确的工程目录。" }
     }
 
+    Controls.Dialog {
+        id: pmInitializationFailure
+        objectName: "pmInitializationFailure"
+        property string problem: ""
+        anchors.centerIn: parent
+        modal: true
+        title: "工程管理初始化未完成"
+        standardButtons: Controls.Dialog.Ok
+        Label { text: pmInitializationFailure.problem; wrapMode: Text.Wrap; width: 380 }
+    }
+
     function switchToProjectTab(projectId, projectName, tabIndex) {
         if (selectProjectContext(projectId, projectName))
             workspaceView.switchTab(tabIndex)
@@ -205,6 +216,7 @@ ApplicationWindow {
             WorkspaceView {
                 id: workspaceView
                 onBackToProjectList: mainWindow.currentPage = "projectList"
+                onRequestInitializePm: dialogLayer.openPmInitializeConfirm(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 onRequestEditProject: dialogLayer.openEditProject(workspaceView.currentProjectId, workspaceView.currentProjectName, workspaceView.currentProjectDetail)
                 onRequestDeleteProject: dialogLayer.openDeleteProject(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 onRequestApplyTemplate: dialogLayer.openApplyTemplate(workspaceView.currentProjectId, workspaceView.currentProjectName)
@@ -329,7 +341,8 @@ ApplicationWindow {
                     projectModel.setProjects(workbenchBridge.listProjects())
                     workspaceView.setProject(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 } else {
-                    console.warn("[QML main] 初始化项目 PM 失败: " + (result ? result.message : ""))
+                    pmInitializationFailure.problem = (result && result.message) || "请核对工程状态后重试。"
+                    pmInitializationFailure.open()
                 }
             }
         }

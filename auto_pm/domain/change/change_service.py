@@ -41,7 +41,7 @@ from auto_pm.change.document_contract import CLOSURE_REQUIRED_SECTIONS
 from auto_pm.change.file_locator import ChangeFileLocator
 from auto_pm.change.guard_checker import TransitionGuardChecker
 from auto_pm.change.markdown_editor import ChangeMarkdownEditor
-from auto_pm.change.parser import ChgParser
+from auto_pm.change.parser import ChgParser, validate_section5_path_entry
 from auto_pm.change.path_resolver import (
     find_ledger_file,
     get_or_create_ledger_file,
@@ -272,6 +272,8 @@ class ChangeService:
         planned_date: str | None = None,
         urgency: str = "normal",
         change_number: str | None = None,
+        *,
+        files: tuple[str, ...] = (),
     ) -> ChangeRequest:
         """创建变更单
 
@@ -293,6 +295,14 @@ class ChangeService:
         validate_business_nature(business_nature)
         validate_impact_scope(impact_scope)
         validate_urgency(urgency)
+
+        affected: list[str] = []
+        for path in files:
+            normal, error = validate_section5_path_entry(path)
+            if error or normal is None:
+                raise ValueError(f"涉及文件路径不符合 §5 规则：{error}")
+            if normal not in affected:
+                affected.append(normal)
 
         # P04 may reserve a durable identifier before filesystem creation so a
         # failed write can retry without allocating another CHG.
@@ -354,15 +364,12 @@ class ChangeService:
 
         # 渲染并保存
         content = self._get_generator().render(cr)
+        # Include both the intended artifacts and the process directories before the first write.
+        listed = [*affected, *missing_process_scope(affected, file_path, self.workspace_root)]
+        if listed:
+            content = self._editor.update_files(content, listed)
         write_file(file_path, content)
         cr.file_path = file_path
-        # CHG-SCPT-2026-753: a formal order's §5.1 covers its own project's process directories from the start; later
-        # approval freezes §5.1 (D-154) while the workflow still writes the card and the handoff journal there.
-        process_dirs = process_scope_dirs(file_path, self.workspace_root)
-        if process_dirs:
-            filled = self._editor.update_field(content, "files", process_dirs)
-            if filled != content:
-                write_file(file_path, filled)
         log.info("变更单文件已保存: %s", file_path)
 
         # 更新台帐

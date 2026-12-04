@@ -1,6 +1,7 @@
 // Safe default entry. The legacy professional workbench is available only through --advanced.
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs as NativeDialogs
 import QtQuick.Layouts
 import "views" as Views
 import "components" as Components
@@ -23,11 +24,45 @@ ApplicationWindow {
         studio = pmCockpitBridge.studioInfo()
     }
 
+    readonly property bool canRegisterLocal: typeof localWorkspaceRegistration !== "undefined" && localWorkspaceRegistration.available
+
+    function selectRegisteredProject(projectId) {
+        cockpitView.selectRegisteredProject(projectId)
+    }
+
+    function registerLocalFolder(folder) {
+        var response = localWorkspaceRegistration.registerFolder(folder)
+        if (response.success) {
+            root.clearActionAlert("registration")
+            root.statusMessage = response.message
+            root.refreshSnapshot()
+        } else {
+            root.raiseActionAlert("registration", response.message)
+        }
+    }
+
+    NativeDialogs.FolderDialog {
+        id: localFolderDialog
+        title: "选择要登记的工作空间或子工程目录"
+        onAccepted: root.registerLocalFolder(selectedFolder)
+    }
+
     header: ToolBar {
-        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode
+        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode || root.canRegisterLocal
         height: visible ? implicitHeight : 0
         RowLayout {
             anchors.fill: parent
+            ToolButton {
+                visible: root.canRegisterLocal
+                text: "本地登记…"
+                Accessible.name: text
+                ToolTip.visible: hovered
+                ToolTip.text: "选择工作空间本身或其中的工程目录，仅登记在本机。"
+                onClicked: {
+                    localFolderDialog.currentFolder = localWorkspaceRegistration.workspaceUrl
+                    localFolderDialog.open()
+                }
+            }
             Label {
                 Layout.fillWidth: true
                 Layout.leftMargin: 12
@@ -72,8 +107,9 @@ ApplicationWindow {
     property var snapshot: ({ projects: [], activities: [], notices: [] })
     property var planningDraft: null
     property string statusMessage: ""
-    // Failures stay up until dismissed or until the same action later succeeds; the 5 s snapshot refresh clears
-    // statusMessage, so a failure shown only there disappears before the user has read it.
+    property string lastDraftMessage: ""
+    property string snapshotProblem: ""
+    // Failed actions remain visible even when the user starts another action.
     property string actionAlert: ""
     property string actionAlertKey: ""
     // The standalone window owns its bridge: closing or destroying it seals the bridge for good. An embedding host sets this to false so that
@@ -82,12 +118,12 @@ ApplicationWindow {
 
     function refreshSnapshot() {
         if (typeof pmCockpitBridge === "undefined") {
-            statusMessage = "驾驶舱桥接尚未连接。"
+            snapshotProblem = "驾驶舱桥接尚未连接。"
             return
         }
         var response = pmCockpitBridge.requestSnapshot()
         if (!response.accepted && !response.busy) {
-            statusMessage = response.message || "无法读取驾驶舱状态。"
+            snapshotProblem = response.message || "无法读取驾驶舱状态。"
         }
     }
 
@@ -149,17 +185,20 @@ ApplicationWindow {
         modal: true
         closePolicy: Popup.CloseOnEscape
         anchors.centerIn: parent
-        title: ({ scope: "批准范围并开始", accept: "确认最终验收", pause: "暂停工作室", resume: "恢复工作室营业" })[action] || ""
+        title: ({ scope: "批准范围并开始", accept: "确认最终验收", pause: "暂停工作室", resume: "恢复工作室营业",
+                  triage: "本人确认分诊去向", rejectTriage: "本人退回分诊建议" })[action] || ""
         property string action
         property string targetId
+        property string projectId
         property string targetHash
 
-        function request(kind, id, hash) {
+        function request(kind, id, hash, project) {
             if (opened)
                 return
             action = kind
             targetId = id
             targetHash = hash
+            projectId = project || ""
             proofInput.clear()
             open()
         }
@@ -170,6 +209,7 @@ ApplicationWindow {
             action = ""
             targetId = ""
             targetHash = ""
+            projectId = ""
         }
 
         function submit() {
@@ -181,9 +221,12 @@ ApplicationWindow {
             var kind = action
             var id = targetId
             var hash = targetHash
+            var project = projectId
             close()
             if (kind === "scope")
                 root.submitScope(id, hash, pin)
+            else if (kind === "triage" || kind === "rejectTriage")
+                cockpitView.reviewDaily(project, id, hash, pin, kind === "rejectTriage")
             else if (kind === "accept")
                 root.submitAcceptance(id, pin)
             else if (kind === "pause" || kind === "resume") {
@@ -238,19 +281,32 @@ ApplicationWindow {
         planningWorkflow: root.snapshot.planning_workflow || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
-        statusMessage: root.statusMessage
+        statusMessage: [root.statusMessage, root.snapshotProblem].filter(function(s) { return s !== "" }).join("\n")
         actionAlert: root.actionAlert
+        onScopeError: function(message) {
+            if (message) root.raiseActionAlert("daily-scope", message)
+            else root.clearActionAlert("daily-scope")
+        }
+        onDailyDecisionRequested: function(projectId, itemId, hash, reject) {
+            proofDialog.request(reject ? "rejectTriage" : "triage", itemId, hash, projectId)
+        }
         onActionAlertDismissed: root.clearActionAlert(root.actionAlertKey)
         onRecheckRequested: root.refreshSnapshot()
         onCopyHandoffRequested: function(projectId, requestId) {
             root.statusMessage = pmCockpitBridge.copyPlanningHandoff(projectId, requestId)
         }
-        onDraftInputChanged: root.planningDraft = null
+        onDraftInputChanged: {
+            root.planningDraft = null
+            if (root.statusMessage === root.lastDraftMessage)
+                root.statusMessage = ""
+            root.lastDraftMessage = ""
+        }
         onPlanningDraftRequested: function(projectId, objective, acceptanceText, kind) {
             var response = pmCockpitBridge.createPlanningDraft(
                 projectId, objective, acceptanceText, kind
             )
-            root.statusMessage = response.message || "草稿未保存。"
+            root.lastDraftMessage = response.message || "草稿未保存。"
+            root.statusMessage = root.lastDraftMessage
             root.planningDraft = response.success ? response.draft : null
             if (response.success) root.refreshSnapshot()
         }
@@ -289,14 +345,24 @@ ApplicationWindow {
 
     Connections {
         target: pmCockpitBridge
+        function onDailyQueueChanged(projectId, result) {
+            if (projectId !== cockpitView.selectedProjectId)
+                return
+            if (result.success) {
+                if (JSON.stringify(result.queue) !== JSON.stringify(cockpitView.dailyQueue))
+                    cockpitView.dailyQueue = result.queue
+            } else {
+                cockpitView.dailyReceipt = "分诊收件箱暂不可读：" + result.message
+            }
+        }
         function onStudioChanged() { root.refreshStudio() }
         function onSnapshotFinished(response) {
             root.refreshStudio()
             if (response.success) {
                 root.snapshot = response.snapshot
-                root.statusMessage = ""
+                root.snapshotProblem = ""
             } else {
-                root.statusMessage = response.message || "状态刷新失败；已保留上次可信结果。"
+                root.snapshotProblem = response.message || "状态刷新失败；已保留上次可信结果。"
             }
         }
         function onEvidenceFinished(response) {

@@ -36,6 +36,7 @@ import yaml
 
 from auto_pm.application.core.constants import get_template_name
 from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
+from auto_pm.application.core.local_project_registration import local_children
 from auto_pm.application.core.personal_project import personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectIdentityError, ProjectScanner
 from auto_pm.domain.models import ProjectInfo, ProjectListItem, ProjectRecord
@@ -128,6 +129,17 @@ class ProjectService:
                 projects.insert(0, selected)
             else:
                 selected.project_id = personal.project_id
+            from auto_pm.infrastructure.personal_workspace import personal_state_root
+
+            slot = personal_state_root(root)
+            if slot is not None:
+                for mapping in local_children(root, slot):
+                    path = root / mapping.project_root
+                    existing = next((p for p in projects if Path(p.path) == path), None)
+                    if existing is None:
+                        projects.append(ProjectInfo(project_id=mapping.project_id, name=path.name, path=str(path)))
+                    elif existing.project_id != mapping.project_id:
+                        raise ValueError("所选工程与本地登记不一致")
             return projects
         return self.with_registry(projects)
 

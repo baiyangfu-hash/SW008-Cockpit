@@ -18,6 +18,10 @@ M1_SUITES = (
     "studio_cli", "workbench_pause",
 )
 
+M2_SUITES = (
+    "test_m2a_tracks", "test_m2a_triage", "test_m2a_register", "test_m2a_daily", "test_m2a_workbench",
+)
+
 RUN_REQUIRED_TESTS = """
 import sys
 from pathlib import Path
@@ -283,15 +287,16 @@ def main() -> int:
                 # Keep the protection tests outside the checkout so all product imports come from the wheel.
                 protection_tests = trial / "project-data-tests"
                 protection_tests.mkdir()
-                for name in M1_SUITES:
-                    test_file = f"test_m1_{name}.py"
+                modules = [*(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES]
+                for module in modules:
+                    test_file = f"{module}.py"
                     (protection_tests / test_file).write_bytes(
                         (source / "tests/unit_portable" / test_file).read_bytes()
                     )
                 stage("08-project-data-protection", [
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
-                ], 360)
+                ], 480)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",

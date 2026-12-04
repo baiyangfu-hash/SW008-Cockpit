@@ -28,7 +28,7 @@ from auto_pm.contracts.triage import (
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 
-_COMMAND = "python main.py pm"
+_COMMAND = "auto-pm pm"
 
 
 class PmTriageError(RuntimeError):
@@ -160,9 +160,11 @@ class PmTriageService:
             reason=self._reason(item),
             next_step=step,
             needs_user=True,
+            request_id=item.request_id,
+            next_argv=("pm", "inbox", verb, item.item_id, "--ticket-hash", item.ticket_hash),
             command=(
                 f"{_COMMAND} inbox {verb} {item.item_id} --ticket-hash {item.ticket_hash} "
-                "--approver <用户名字> --approval-evidence-ref user-confirmation:<用户那条消息的时间或编号>"
+                + ("" if item.ticket.daily else "--approver <姓名> --approval-evidence-ref <真人证据>")
             ),
         )
 
@@ -176,27 +178,15 @@ class PmTriageService:
         has_active: bool,
     ) -> TriageEntry:
         waiting = _days_since(item.decided_at, now)
-        plan = (
-            f"{_COMMAND} plan --project-id {item.project_id} --request-id <新请求号> "
-            f"--inbox-id {item.item_id} <其余七栏参数，照 cockpit-entry 第 5 步>"
-        )
+        args = ("pm", "triage", item.project_id, "--prefill", item.item_id)
+        command = "auto-pm " + " ".join(args)
         if not has_active:
-            step = "现在没有在干的卡：可以转成计划（报给用户批准后才开工）。"
-            command = plan
+            step = "可以从原分诊单补齐范围卡，之后另行批准。"
             needs_user = False
-        elif item.ticket.disposition is Disposition.INTERRUPT_NOW:
-            current = ", ".join(m.mission_id for m in board.active)
-            step = (
-                f"分诊单建议立即打断在干的卡 {current}，但只有用户说“先做它”才切："
-                "先把它转成计划并批准成新卡，再由用户用 pm switch 切过去（先把手上的卡搁着）。"
-            )
-            command = plan
-            needs_user = True
         else:
             current = ", ".join(m.mission_id for m in board.active)
-            step = f"排在在干的卡 {current} 收口之后，收口后再转成计划。"
-            command = ""
-            needs_user = False
+            step = f"可以预填本单范围卡。{current} 继续在办，只有负责人显式切换才改变焦点。"
+            needs_user = item.ticket.disposition is Disposition.INTERRUPT_NOW
         return TriageEntry(
             rank=rank,
             item_id=item.item_id,
@@ -211,6 +201,8 @@ class PmTriageService:
             next_step=step,
             needs_user=needs_user,
             command=command,
+            next_argv=args,
+            request_id=item.request_id,
         )
 
     @staticmethod
@@ -243,7 +235,7 @@ class PmTriageService:
         waiting = [card for card in focus if card.column == "WAITING"]
         if waiting:
             ids = ", ".join(card.mission_id for card in waiting)
-            hints.append(f"有 {len(waiting)} 张卡在等你（{ids}）：先看 python main.py pm missions --pid {project_id}。")
+            hints.append(f"有 {len(waiting)} 张卡在等你（{ids}）：先看 auto-pm pm missions --pid {project_id}。")
         old = [entry.item_id for entry in decide_now if entry.stale]
         if old:
             hints.append(
