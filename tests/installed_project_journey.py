@@ -150,11 +150,17 @@ def acceptance(evidence_dir: Path) -> None:
                 saved = {f.relative_to(path): f.read_bytes() for f in path.rglob("*") if f.is_file()}
                 assert "已存在" in cli(workspace, *create, expected=1)
                 assert saved == {f.relative_to(path): f.read_bytes() for f in path.rglob("*") if f.is_file()}
-            with step("missing-plc-standard", "cli", cli_paths=[["project", "create"]]):
+            with step("missing-plc-standard", "cli", cli_paths=[["project", "create"], ["spec", "vault", "show"]]) as row:
                 before = set(workspace.rglob("*"))
                 failure = cli(workspace, "project", "create", "--stack", "plc", "--id", "DJ-2099-931",
                               "--name", "Fixture", expected=1)
-                assert "spec_registry.json" in failure and set(workspace.rglob("*")) == before
+                assert "规范登记表" in failure and "spec vault show" in failure, failure
+                vault = json.loads(cli(workspace, "spec", "vault", "show", "--json"))
+                registry = Path(vault["registry_path"])
+                assert vault["status"] == "unconfigured" and registry.name == "spec_registry.json", vault
+                assert not registry.exists(), registry
+                assert set(workspace.rglob("*")) == before, "PLC refusal changed the workspace"
+                row["vault_status"] = vault["status"]
             with step("gui-create-open", "gui", cli_paths=[["project", "list"]],
                       gui_paths=["personal.select.createPythonProject", "personal.open"]) as row:
                 opened = json.loads(run(script, "--gui", "create", "--destination", destination))
