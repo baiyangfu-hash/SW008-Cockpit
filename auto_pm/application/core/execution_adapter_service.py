@@ -176,15 +176,38 @@ class ExecutionDispatchService:
         kind = self._adapter_kind(adapter)
         owner_id = self._owner_id(kind, executor_id)
         self._assert_lease_request(lease_token, lease_seconds)
+        operation = operation_id if operation_id is not None else idempotency_key
         routing = mission.authority.routing
-        if routing.approved_model:
+        try:
+            desk_mission = self._store.desk_mission_for_work(work_id)
+        except ContinuityStoreError as error:
+            raise ExecutionDispatchError(str(error)) from error
+        if routing.allowed_providers or desk_mission is not None:
+            from auto_pm.application.core.desk_access import (
+                DeskCredentialStore,
+                order_run_id,
+                validate_work_order,
+            )
+            from auto_pm.application.core.pm_facade_service import PmFacadeService
+
+            try:
+                if (desk_mission != mission or kind is not ExecutionAdapterKind.MANUAL
+                        or run_id != order_run_id(mission.mission_id)
+                        or operation != f"desk:{mission.mission_id}"):
+                    raise ExecutionDispatchError("手动领单须绑定已批准的原工单、操作号与运行号")
+                DeskCredentialStore(self._root).session(expected_provider=executor_id)
+                PmFacadeService(self._root).recover_planning_scope_card(mission.mission_id)
+                validate_work_order(self._store, desk_mission, self._store.get_work(work_id), executor_id)
+            except (RuntimeError, ValueError) as error:
+                raise ExecutionDispatchError(str(error)) from error
+            force_isolation = True
+        elif routing.approved_model:
             if executor_id != routing.approved_model:
                 raise ExecutionDispatchError("executor/model 与 AuthorityEnvelope 批准事实不一致")
             if routing.required_worktree_mode is not WorktreeMode.ISOLATED:
                 raise ExecutionDispatchError("批准式执行必须绑定 ISOLATED worktree")
             force_isolation = True
         role = execution_role_for_stack(stack or self._project_stack(mission.subject_project_id))
-        operation = operation_id if operation_id is not None else idempotency_key
         request_sha256 = self._request_fingerprint(
             {
                 "mission": mission.model_dump(mode="python"),
@@ -262,7 +285,7 @@ class ExecutionDispatchService:
             # reserve_execution_intent returns only after the transaction commits.
             # No worktree, Run, or provider may be created before this boundary.
             plan = self._worktrees.materialize(plan)
-            if routing.approved_model:
+            if routing.approved_model and not routing.allowed_providers:
                 self.prepare_microtask(operation)
             # E03B deliberately leaves this lease-bound Run in READY.  Only trusted
             # executor-control evidence may later move it to RUNNING.
@@ -336,7 +359,7 @@ class ExecutionDispatchService:
                 or plan.worktree_mode != receipt.worktree_mode
             ):
                 raise ExecutionDispatchError("恢复时 execution_root Git 基线与原始 intent 漂移")
-            if mission.authority.routing.approved_model:
+            if mission.authority.routing.approved_model and not mission.authority.routing.allowed_providers:
                 self.prepare_microtask(intent.operation_id)
             self._execution.start_run(
                 run_id=receipt.run_id,

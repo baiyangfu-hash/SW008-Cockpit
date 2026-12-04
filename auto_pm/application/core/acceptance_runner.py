@@ -125,7 +125,10 @@ def execution_environment(base: Mapping[str, str] | None = None) -> dict[str, st
     made *inside* a script (not only a top-level ``git`` command) also prints Chinese paths as they are.
     """
 
-    env = {key: value for key, value in (os.environ if base is None else base).items() if "LEASE" not in key.upper()}
+    env = {
+        key: value for key, value in (os.environ if base is None else base).items()
+        if "LEASE" not in key.upper() and not key.upper().startswith("AUTO_PM_DESK_CREDENTIAL")
+    }
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
@@ -272,9 +275,8 @@ def run_acceptance_checks(
     """
 
     root = Path(cwd)
-    environment = execution_environment() if env is None else dict(env)
-    if extra_env:
-        environment.update(extra_env)
+    source_env = os.environ if env is None else env
+    environment = execution_environment({**source_env, **(extra_env or {})})
     if not root.is_dir():
         return tuple(_failed(check, (), False, f"执行目录不存在：{root}") for check in checks)
     return tuple(

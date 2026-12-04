@@ -16,6 +16,7 @@ from pathlib import Path
 
 from .registry import SpecRegistry
 from .scanner import SpecScanner
+from .vault import SpecDocumentError, validate_vault_document
 
 
 class Severity(IntEnum):
@@ -68,7 +69,7 @@ class DuplicateChecker(BaseChecker):
 class VersionMismatchChecker(BaseChecker):
     @staticmethod
     def _normalize_version(v: str) -> str:
-        return v.lstrip("Vv")
+        return str(v).lstrip("Vv")
 
     def check(
         self,
@@ -76,6 +77,21 @@ class VersionMismatchChecker(BaseChecker):
         scanner: SpecScanner,
     ) -> list[CheckResult]:
         results: list[CheckResult] = []
+        vault = scanner.config.vault
+        if vault is not None and vault.bound:
+            for spec_id, entry in registry.raw["specs"].items():
+                try:
+                    path = validate_vault_document(vault, spec_id, entry)
+                except SpecDocumentError as exc:
+                    results.append(CheckResult("SHC-002", Severity.ERROR, str(exc)))
+                else:
+                    results.append(CheckResult(
+                        "SHC-002", Severity.INFO,
+                        f"规范 {spec_id} 登记版本 {entry['version']}，文件已核实", str(path),
+                    ))
+            if not results:
+                results.append(CheckResult("SHC-002", Severity.WARNING, "规范登记表没有条目，无法核实版本"))
+            return results
         all_specs = scanner.scan_all()
         for spec_num, paths in all_specs.items():
             spec_info = registry.get_spec(spec_num)
@@ -575,7 +591,7 @@ class SpecCrossRefChecker(BaseChecker):
                                     check_id="SHC-010",
                                     severity=Severity.WARNING,
                                     message=f"规范 {spec_num} 交叉引用目标不存在: {link_target}",
-                                    details=f"文件: {path.relative_to(scanner.workspace)}, 第{line_no}行",
+                                    details=f"文件: {path}, 第{line_no}行",
                                     fix_suggestion=f"确认 {link_target} 文件是否存在，或更新引用为正确的文件名",
                                 )
                             )

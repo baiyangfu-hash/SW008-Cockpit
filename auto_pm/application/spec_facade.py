@@ -10,7 +10,8 @@ Spec Facade 接口层
 M4 第 1 批重构：从"转发层"升级为"用例编排层"，返回带类型 DTO。
 """
 
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from auto_pm.application.core.protocols import (
     ProjectServiceProtocol,
@@ -26,6 +27,9 @@ from auto_pm.ui.contracts.dto.spec_dto import (
     SpecReportResultDTO,
 )
 from auto_pm.ui.contracts.result import CommandResult, QueryResult
+
+if TYPE_CHECKING:
+    from auto_pm.ui.global_pages.spec_center_dto import SpecCenterAdapter
 
 
 class SpecFacade:
@@ -46,6 +50,14 @@ class SpecFacade:
         self._report_service = report_service
         self._frontmatter_service = frontmatter_service
         self._project_service = project_service
+
+    def replace_spec_center(self, center: "SpecCenterAdapter | None") -> None:
+        """Refresh registry snapshots while retaining the current project service."""
+        self._spec_center_service = center
+        self._spec_check_service = center.check_service if center else None
+        self._index_service = center.index_service if center else None
+        self._report_service = center.report_service if center else None
+        self._frontmatter_service = center.frontmatter_service if center else None
 
     @property
     def has_spec_check_service(self) -> bool:
@@ -150,7 +162,6 @@ class SpecFacade:
             elif proj.stack == "plc":
                 if not self._spec_check_service:
                     return CommandResult(success=False, message="No spec_check_service", payload=None)
-                from pathlib import Path
                 output = self._spec_check_service.run(
                     auto_fix=True,
                     scope="project",
@@ -231,7 +242,7 @@ class SpecFacade:
         except Exception as e:
             return CommandResult(success=False, message=str(e), payload=None)
 
-    def generate_spec_report(self, fmt: str = "markdown") -> CommandResult[SpecReportResultDTO | None]:
+    def generate_spec_report(self, fmt: str = "markdown", output_path: Path | None = None) -> CommandResult[SpecReportResultDTO | None]:
         """生成规范报告（M5 CHG-120 新增）
 
         Args:
@@ -241,7 +252,9 @@ class SpecFacade:
             if not self._report_service:
                 return CommandResult(success=False, message="No report_service", payload=None)
 
-            output = self._report_service.generate(fmt=fmt)
+            if output_path is None:
+                return CommandResult(success=False, message="请选择规范库以外的报告文件", payload=None)
+            output = self._report_service.generate(fmt=fmt, output_path=output_path)
 
             dto = SpecReportResultDTO(
                 fmt=output.fmt,

@@ -11,9 +11,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
 from auto_pm.application.core.mission_admission import admission_verdict
+from auto_pm.application.core.mission_switch_service import MissionSwitchError, MissionSwitchService
 from auto_pm.application.core.personal_project import personal_project_mapping
 from auto_pm.application.core.pm_closure_service import (
     ClosureCompletionState,
@@ -120,8 +121,7 @@ class _ProjectFacts:
 
 _EXPECTED_CAPABILITIES = {"PARK": "SUPPORTED", "RESUME_PARKED": "SUPPORTED", "PREEMPT": "UNSUPPORTED"}
 _CAPABILITY_DECLARED = (
-    "挂起与拿回：支持，只在命令行做（pm park / pm unpark / pm switch），拿回哪张只听用户的；"
-    "运行中插队：不支持（能力查询 runtime-capabilities.v2）。驾驶舱只显示四栏，不提供切换按钮。"
+    "已批准的手动工单可由负责人选为当前任务。搁着的任务支持按断点拿回（pm unpark）；运行中不自动插队。"
 )
 _BOARD_CLOSED_SHOWN = 5
 _CAPABILITY_UNVERIFIED = "挂起与插队的能力查询未能确认；为安全起见这些操作保持停用，驾驶舱不会假装挂起。"
@@ -229,11 +229,39 @@ class PmCockpitService:
 
         now = self._now()
 
+        focus_problem = ""
+        if any(m.authority.routing.allowed_providers and m.state is MissionState.AWAITING_APPROVAL for m in board.waiting):
+            if self._capability_notice() != _CAPABILITY_DECLARED:
+                focus_problem = _CAPABILITY_UNVERIFIED
+            else:
+                try:
+                    ApprovalProofService(self._control_root).committed_studio_owner()
+                except ApprovalProofError as error:
+                    focus_problem = str(error)
+
         def plain(mission: Mission) -> PmCockpitBoardCard:
+            providers = mission.authority.routing.allowed_providers
             label = self._milestone(mission)
-            if proof.status == "BLOCKED" and mission.state is MissionState.ACCEPTANCE_PENDING:
+            note = ""
+            can_focus = False
+            if providers and mission.state is MissionState.AWAITING_APPROVAL:
+                label = "已批准，待选择当前任务"
+                problem = focus_problem
+                if not mission.authority.valid_from <= now < mission.authority.expires_at:
+                    problem = "任务授权不在有效期内，请先核对授权。"
+                if len(board.active) > 1:
+                    problem = "当前有多个在办任务，请先核对工作室记录。"
+                can_focus = not problem
+                note = problem or "授权主办：" + "、".join(providers)
+            elif providers and mission.state is MissionState.ACTIVE:
+                label = "当前任务"
+                note = "授权主办：" + "、".join(providers)
+            elif proof.status == "BLOCKED" and mission.state is MissionState.ACCEPTANCE_PENDING:
                 label = "终验签署暂不可用，待环境维护者处理"
-            return PmCockpitBoardCard(mission_id=mission.mission_id, title=mission.title, state_label=label)
+            return PmCockpitBoardCard(
+                mission_id=mission.mission_id, version=mission.version, title=mission.title,
+                state_label=label, note=note, can_focus=can_focus,
+            )
 
         parked = []
         for item in board.parked:
@@ -266,6 +294,36 @@ class PmCockpitService:
             closed=tuple(plain(mission) for mission in shown_closed),
             closed_hidden=len(board.closed) - len(shown_closed) + board.closed_hidden,
         )
+
+    def focus_manual_ticket(
+        self, project_id: str, mission_id: str, version: int, active_id: str, active_version: int,
+        summary: str, pin: str,
+    ) -> str:
+        """Bind the operator's choice to both cards they actually saw; the action creates no Run."""
+        self._mapping(project_id)
+        switcher = MissionSwitchService(self._control_root, store=self._store, now=self._now)
+        try:
+            board = switcher.board(project_id)
+            target = next((m for m in board.waiting if m.mission_id == mission_id), None)
+            if target is None or target.state is not MissionState.AWAITING_APPROVAL or not target.authority.routing.allowed_providers:
+                raise PmCockpitError("所选工单不再等待负责人切换，请刷新。")
+            if not target.authority.valid_from <= self._now() < target.authority.expires_at:
+                raise PmCockpitError("任务授权不在有效期内，请先核对授权。")
+            if len(board.active) > 1:
+                raise PmCockpitError("当前有多个在办任务，请先核对工作室记录。")
+            if self._capability_notice() != _CAPABILITY_DECLARED:
+                raise PmCockpitError(_CAPABILITY_UNVERIFIED)
+            if active_id and not summary.strip():
+                raise PmCockpitError("请记录当前任务的断点，方便回来接着做。")
+            outcome = switcher.switch(
+                project_id=project_id, to_mission_id=mission_id,
+                reason=f"负责人选择工单 {mission_id}", summary=summary, as_owner="",
+                approval_evidence_ref="", approval_pin=pin, expected_target_version=version,
+                expected_active=(active_id, active_version),
+            )
+        except MissionSwitchError as error:
+            raise PmCockpitError(str(error)) from error
+        return outcome.note
 
     @staticmethod
     def _capability_notice() -> str:
@@ -654,6 +712,13 @@ class PmCockpitService:
             verification = self._verification(mission, work, facts.runs_by_work)
             risk = self._risk(mission, blocked)
             owner = work.owner if work else "驾驶舱待命"
+        if mission and mission.authority.routing.allowed_providers:
+            if mission.state is MissionState.AWAITING_APPROVAL:
+                milestone, progress = "任务选择", "已批准，待选择"
+            elif mission.state is MissionState.ACTIVE and focused_run is None:
+                milestone, progress = "等待领取", "已选为当前任务"
+                owner = "、".join(mission.authority.routing.allowed_providers)
+                next_action = f"等待 {owner} 领取"
         completion_state, completion_note = self._completion(mission)
         return PmCockpitProjectCard(
             project_id=mapping.project_id,
@@ -720,6 +785,7 @@ class PmCockpitService:
                 project_name=self._project_name(mapping),
                 request_id=item.card.request_id,
                 plan_hash=item.card.plan_hash,
+                spec_content_sha256=item.card.spec_content_sha256,
                 revision=item.revision,
                 objective=item.objective,
                 acceptance_criteria=item.card.acceptance_criteria,
@@ -727,7 +793,8 @@ class PmCockpitService:
                 risks=item.card.risks,
                 non_goals=item.card.non_goals,
                 executor=(
-                    f"{item.card.execution_grant.adapter.value} · "
+                    "、".join(item.card.execution_grant.allowed_providers)
+                    if item.card.execution_grant.allowed_providers else f"{item.card.execution_grant.adapter.value} · "
                     f"{item.card.execution_grant.approved_model}"
                 ),
                 submitted_by=item.submitted_by,
@@ -915,6 +982,8 @@ class PmCockpitService:
                 action.REVIEW_ESCALATION,
                 "存在需要您决策的阻塞事项；不会自动重复启动。",
             )
+        if mission.authority.routing.allowed_providers and mission.state is MissionState.AWAITING_APPROVAL:
+            return resume(state.WAITING_FOR_USER, action.NONE, "工单已批准，等待负责人在任务看板选择。")
         if mission.state is MissionState.AWAITING_APPROVAL:
             return resume(
                 state.WAITING_FOR_USER,
@@ -1129,6 +1198,8 @@ class PmCockpitService:
             return CockpitUserAction.REVIEW_ESCALATION, "查看需要您决策的事项"
         if mission is None:
             return CockpitUserAction.NONE, "向 PM 描述您的需求"
+        if mission.authority.routing.allowed_providers and mission.state is MissionState.AWAITING_APPROVAL:
+            return CockpitUserAction.NONE, "请在任务看板选择这张工单"
         if mission.state is MissionState.AWAITING_APPROVAL or PmCockpitService._is_start_ready(mission):
             return CockpitUserAction.CONFIRM_START, "确认开始执行"
         if mission.state is MissionState.ACCEPTANCE_PENDING:

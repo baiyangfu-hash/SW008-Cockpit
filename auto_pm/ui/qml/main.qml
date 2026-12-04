@@ -89,7 +89,7 @@ ApplicationWindow {
         mainWindow.currentPage = pageKey
         if (pageKey === "platformDashboard") platformDashboardView.loadData()
         else if (pageKey === "changeCenter") changeCenterView.loadChanges()
-        else if (pageKey === "specCenter") { specCenterView.loadOverview(); specCenterView.loadEntries(); }
+        else if (pageKey === "specCenter") specBridge.refreshVault()
         else if (pageKey === "reportCenter") reportView.loadData()
         else if (pageKey === "templateManage") templateView.loadData()
         else if (pageKey === "settings") settingsView.loadData()

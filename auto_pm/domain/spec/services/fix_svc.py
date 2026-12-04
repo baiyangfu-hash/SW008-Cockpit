@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from auto_pm.domain.spec.core.checker_base import CheckResult
+from auto_pm.domain.spec.core.config import WorkspaceConfig
 from auto_pm.domain.spec.core.registry import SpecRegistry
 from auto_pm.domain.spec.core.scanner import SpecScanner
 
@@ -37,6 +38,7 @@ def can_auto_fix(result: CheckResult) -> bool:
 
 class BoundedHealingTracker:
     def __init__(self, workspace: Path):
+        self.config = WorkspaceConfig(workspace)
         pid = workspace.name.split('_')[0] if '_' in workspace.name else 'UNKNOWN'
         self.tracker_file = workspace / ".auto-pm" / f"retry_tracker_{pid}.json"
 
@@ -70,7 +72,7 @@ class BoundedHealingTracker:
             return False # Exceeded 3 retries
 
         data["retries"] += 1
-        self.tracker_file.write_text(json.dumps(data), encoding="utf-8")
+        self.config.write_text(self.tracker_file, json.dumps(data))
         return True
 
 
@@ -91,7 +93,10 @@ class FixService:
             return fix_results
 
         if not dry_run:
+            self.registry.config.guard_write()
+            self.registry.config.guard_write(self.registry.path)
             tracker = BoundedHealingTracker(self.workspace)
+            self.registry.config.guard_write(tracker.tracker_file)
             if not tracker.check_and_record():
                 log.warning("Subagent bounded healing limit reached (>=3 retries). Escaping infinite loop.")
                 return fix_results
@@ -122,6 +127,8 @@ class FixService:
             file_path = self.workspace / file_path_str
         if not file_path.exists():
             return FixResult(check_id=result.check_id, applied=False, message=f"文件不存在: {file_path_str}")
+        if not dry_run:
+            self.registry.config.guard_write(file_path)
 
         norm_file = file_version.lstrip("Vv")
         norm_reg = registry_version.lstrip("Vv")
@@ -179,8 +186,7 @@ class FixService:
             new_content = f"---\n{new_fm}\n---\n{content}"
 
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            self.registry.config.write_text(file_path, new_content)
         except OSError as e:
             return FixResult(check_id=result.check_id, applied=False, message=f"写入文件失败: {e}")
 
@@ -201,6 +207,8 @@ class FixService:
             file_path = self.workspace / file_path_str
         if not file_path.exists():
             return FixResult(check_id=result.check_id, applied=False, message=f"文件不存在: {file_path_str}")
+        if not dry_run:
+            self.registry.config.guard_write(file_path)
 
         spec_num_match = re.match(r"^(?:SW|PM|PLC|PY|CODE|LSP|INT)-\d{3,4}(?:-\d{3})?", file_path.stem)
         if not spec_num_match:
@@ -271,8 +279,7 @@ class FixService:
             new_content += content
 
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
+            self.registry.config.write_text(file_path, new_content)
         except OSError as e:
             return FixResult(check_id=result.check_id, applied=False, message=f"写入文件失败: {e}")
 
@@ -297,7 +304,6 @@ class FixService:
             count=1,
         )
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(content)
+            self.registry.config.write_text(file_path, content)
         except OSError:
             pass

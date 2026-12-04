@@ -11,6 +11,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import DEFAULT_REGISTRY_PATH, WorkspaceConfig
+from .vault import SpecVaultError, read_registry_file, read_vault_registry
+
 
 @dataclass
 class SpecInfo:
@@ -30,31 +33,32 @@ class SpecInfo:
 
 
 class SpecRegistry:
-    def __init__(self, workspace: Path, registry_path: str | None = None) -> None:
+    def __init__(self, workspace: Path, registry_path: str | None = None, *, config: WorkspaceConfig | None = None) -> None:
         self.workspace = workspace
-        self._registry_path = registry_path
+        self.config = config or WorkspaceConfig(workspace, registry_path=registry_path or DEFAULT_REGISTRY_PATH)
+        self.load_error = ""
         self._specs: dict[str, SpecInfo] = {}
         self._raw: dict[str, Any] = {}
 
     @property
     def path(self) -> Path:
-        if self._registry_path is not None:
-            return self.workspace / self._registry_path
-        from .config import DEFAULT_REGISTRY_PATH
-        return self.workspace / DEFAULT_REGISTRY_PATH
+        return self.config.full_registry_path
+
+    def resolve_document(self, canonical_path: str) -> Path:
+        return self.config.resolve_document(canonical_path)
 
     @property
     def raw(self) -> dict[str, Any]:
         return self._raw
 
     def load(self) -> bool:
-        if not self.path.exists():
-            return False
+        self._raw = {}
+        self._specs.clear()
+        self.load_error = ""
         try:
-            with open(self.path, encoding="utf-8") as f:
-                data = json.load(f)
+            vault = self.config.vault
+            data = read_vault_registry(vault) if vault is not None else read_registry_file(self.path)
             self._raw = data
-            self._specs = {}
             specs_data = data.get("specs", {})
             for spec_id, info in specs_data.items():
                 if not isinstance(info, dict):
@@ -71,14 +75,16 @@ class SpecRegistry:
                     **{k: v for k, v in clean.items() if k in SpecInfo.__dataclass_fields__}
                 )
             return True
-        except (json.JSONDecodeError, OSError, TypeError):
+        except (SpecVaultError, TypeError) as exc:
+            self.load_error = str(exc)
             return False
 
     def save(self) -> None:
+        self.config.guard_write()
+        self.config.guard_write(self.path)
         self._sync_specs_to_raw()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path, "w", encoding="utf-8") as f:
-            json.dump(self._raw, f, ensure_ascii=False, indent=2)
+        self.config.write_text(self.path, json.dumps(self._raw, ensure_ascii=False, indent=2))
 
     def _sync_specs_to_raw(self) -> None:
         specs_raw = self._raw.setdefault("specs", {})

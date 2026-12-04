@@ -74,8 +74,8 @@ class _StartWorker(QRunnable):
             self.done = True
 
 
-class _ApproveStartWorker(QRunnable):
-    """Approve one pending scope card and start it, off the QML main thread (one user click)."""
+class _ScopeApprovalWorker(QRunnable):
+    """Approve one exact scope off the QML thread. Dispatch is a separate action."""
 
     def __init__(self, request_id: str, plan_hash: str, service: PmCockpitService, approval_pin: str = "") -> None:
         super().__init__()
@@ -88,44 +88,19 @@ class _ApproveStartWorker(QRunnable):
         self.done = False
 
     def run(self) -> None:
-        approved = False
         try:
-            try:
-                pin, self._approval_pin = self._approval_pin, ""
-                try:
-                    approval = self._service.approve_scope(
-                        self._request_id, self._plan_hash, **({"approval_pin": pin} if pin else {}),
-                    )
-                finally:
-                    pin = ""
-            except PmCockpitError as error:
-                self.result = (False, str(error) or "范围未能批准，已保留现场。")
-                return
-            approved = True
-            try:
-                outcome = self._service.start_execution(approval.mission_id)
-            except PmCockpitError as error:
-                self.result = (
-                    False,
-                    f"范围已批准，但任务未能启动：{error}；可在项目卡上点击“确认开始”重试。",
-                )
-                return
-            if outcome.verified:
-                self.result = (True, outcome.message)
-            elif outcome.receipt_status == "FAILED":
-                self.result = (False, "范围已批准，但任务启动失败，执行记录已保留。")
-            elif outcome.receipt_status == "PENDING":
-                self.result = (False, "范围已批准，但无法确认任务已启动，已保留待核验状态。")
-            else:
-                self.result = (False, f"范围已批准；{outcome.message}")
-        except Exception:  # UI must never receive exception text or paths
-            log.exception("Scope approval failed: %s", self._request_id)
-            self.result = (
-                (False, "范围已批准，但任务启动出现意外错误，已保留现场；可在项目卡上点击“确认开始”重试。")
-                if approved
-                else (False, "范围未能批准，已保留现场。")
+            self._service.approve_scope(
+                self._request_id, self._plan_hash,
+                **({"approval_pin": self._approval_pin} if self._approval_pin else {}),
             )
+            self.result = (True, "范围已批准。工单已就绪，等待领取。")
+        except PmCockpitError as error:
+            self.result = (False, str(error) or "范围未能批准，已保留现场。")
+        except Exception:
+            log.exception("Scope approval failed: %s", self._request_id)
+            self.result = (False, "未能确认范围批准结果，请查看原卡。")
         finally:
+            self._approval_pin = ""
             self.done = True
 
 
@@ -250,7 +225,7 @@ class PmCockpitBridge(QObject):
         self._close_poll_timer = QTimer(self)
         self._close_poll_timer.setInterval(50)
         self._close_poll_timer.timeout.connect(self._poll_close_workers)
-        self._approve_workers: dict[str, _ApproveStartWorker] = {}
+        self._approve_workers: dict[str, _ScopeApprovalWorker] = {}
         self._approve_poll_timer = QTimer(self)
         self._approve_poll_timer.setInterval(50)
         self._approve_poll_timer.timeout.connect(self._poll_approve_workers)
@@ -496,7 +471,7 @@ class PmCockpitBridge(QObject):
             }
 
         if self._approve_workers:
-            return {"accepted": False, "busy": True, "message": "正在批准并启动，请勿重复操作。"}
+            return {"accepted": False, "busy": True, "message": "正在办理范围批准，请勿重复操作。"}
         worker = _StartWorker(mission_id, self)
         self._start_workers[mission_id] = worker
         try:
@@ -518,16 +493,16 @@ class PmCockpitBridge(QObject):
 
     @Slot(str, str, result="QVariant")
     @Slot(str, str, str, result="QVariant")
-    def approveScopeAndStart(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
-        """Queue the user's single approve-and-start click; replays of the same card are refused."""
+    def approveScope(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
+        """Queue the user's scope decision. No executor is started here."""
         request_id, plan_hash = request_id.strip(), plan_hash.strip()
         if not request_id or not plan_hash:
             return {"accepted": False, "busy": False, "message": "未找到要批准的范围卡。"}
         if not self._snapshot_delivery_enabled:
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._approve_workers:
-            return {"accepted": False, "busy": True, "message": "正在批准并启动，请勿重复操作。"}
-        worker = _ApproveStartWorker(request_id, plan_hash, self._service, approval_pin)
+            return {"accepted": False, "busy": True, "message": "正在办理范围批准，请勿重复操作。"}
+        worker = _ScopeApprovalWorker(request_id, plan_hash, self._service, approval_pin)
         self._approve_workers[request_id] = worker
         try:
             self._thread_pool.start(worker)
@@ -536,7 +511,20 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": f"批准未能进入后台：{error}"}
         if not self._approve_poll_timer.isActive():
             self._approve_poll_timer.start()
-        return {"accepted": True, "busy": True, "message": "已提交批准，正在后台批准并启动。"}
+        return {"accepted": True, "busy": True, "message": "已提交批准，正在后台核验范围。"}
+
+    @Slot(str, str, int, str, int, str, str, result="QVariant")
+    def focusManualTicket(
+        self, project_id: str, mission_id: str, version: int, active_id: str, active_version: int,
+        summary: str, pin: str,
+    ) -> dict[str, Any]:
+        if self._closing or not self._snapshot_delivery_enabled:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            note = self._service.focus_manual_ticket(project_id, mission_id, version, active_id, active_version, summary, pin)
+        except (PmCockpitError, ValueError) as error:
+            return {"success": False, "message": str(error)}
+        return {"success": True, "message": note}
 
     @Slot(str, result="QVariant")
     @Slot(str, str, result="QVariant")
@@ -679,7 +667,7 @@ class PmCockpitBridge(QObject):
 
     def pending_tasks(self) -> tuple[str, ...]:
         """Names of the background tasks that have been started and have not finished."""
-        workers: list[_StartWorker | _CloseWorker | _ApproveStartWorker | _SnapshotWorker | _EvidenceWorker | None] = [
+        workers: list[_StartWorker | _CloseWorker | _ScopeApprovalWorker | _SnapshotWorker | _EvidenceWorker | None] = [
             *self._start_workers.values(),
             *self._close_workers.values(),
             *self._approve_workers.values(),

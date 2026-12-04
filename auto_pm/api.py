@@ -117,6 +117,17 @@ class CockpitClient:
         except (ContinuityStoreError, ValueError) as error:
             raise CockpitApiError(str(error)) from error
 
+    def agent_desk(self, action: str, *, request_id: str) -> dict:
+        """The same authenticated work-order protocol served by agent desk."""
+        from auto_pm.application.core.agent_desk import AgentDeskService
+
+        if action != "orient":
+            self._require_writable()
+        try:
+            return AgentDeskService(self._root).act(action, project_id=self._project_id, request_id=request_id)
+        except (RuntimeError, OSError, ValueError) as error:
+            raise CockpitApiError(str(error)) from error
+
     def plan(
         self,
         *,
@@ -128,6 +139,8 @@ class CockpitClient:
         non_goals: Sequence[str],
         adapter: ExecutionAdapterKind,
         approved_model: str,
+        allowed_providers: Sequence[str] = (),
+        prerequisite_work_ids: Sequence[str] = (),
         declared_dirty_paths: Sequence[str] = (),
         plan_checklist: PlanChecklist | None = None,
         classification: IntakeClassification | None = None,
@@ -154,6 +167,8 @@ class CockpitClient:
                 execution_grant=PlanningExecutionGrant(
                     adapter=adapter,
                     approved_model=approved_model,
+                    allowed_providers=tuple(allowed_providers),
+                    prerequisite_work_ids=tuple(prerequisite_work_ids),
                     declared_dirty_paths=tuple(declared_dirty_paths),
                     plan_checklist=plan_checklist,
                 ),

@@ -120,7 +120,7 @@ ApplicationWindow {
         if (cockpitView.isApproveBusy(requestId))
             return
         cockpitView.setApproveBusy(requestId, true)
-        var response = pmCockpitBridge.approveScopeAndStart(requestId, planHash, pin)
+        var response = pmCockpitBridge.approveScope(requestId, planHash, pin)
         root.statusMessage = response.message || "范围未能提交批准。"
         if (!response.accepted) {
             cockpitView.setApproveBusy(requestId, false)
@@ -149,10 +149,19 @@ ApplicationWindow {
         modal: true
         closePolicy: Popup.CloseOnEscape
         anchors.centerIn: parent
-        title: ({ scope: "批准范围并开始", accept: "确认最终验收", pause: "暂停工作室", resume: "恢复工作室营业" })[action] || ""
+        title: ({ scope: "批准范围", accept: "确认最终验收", focus: "选择当前任务", pause: "暂停工作室", resume: "恢复工作室营业" })[action] || ""
         property string action
         property string targetId
         property string targetHash
+        property var focusChoice: null
+
+        function requestFocus(choice) {
+            if (opened)
+                return
+            focusChoice = choice
+            focusSummary.clear()
+            request("focus", choice.target, "")
+        }
 
         function request(kind, id, hash) {
             if (opened)
@@ -170,10 +179,12 @@ ApplicationWindow {
             action = ""
             targetId = ""
             targetHash = ""
+            focusChoice = null
+            focusSummary.clear()
         }
 
         function submit() {
-            if (proofInput.length === 0)
+            if (!submitProof.enabled)
                 return
             // Keep input local to this action. It never goes in the snapshot or the Agent's environment.
             var pin = proofInput.text
@@ -181,12 +192,24 @@ ApplicationWindow {
             var kind = action
             var id = targetId
             var hash = targetHash
+            var choice = focusChoice
+            var summary = focusSummary.text.trim()
             close()
             if (kind === "scope")
                 root.submitScope(id, hash, pin)
             else if (kind === "accept")
                 root.submitAcceptance(id, pin)
-            else if (kind === "pause" || kind === "resume") {
+            else if (kind === "focus" && choice) {
+                var changed = pmCockpitBridge.focusManualTicket(choice.project, choice.target, choice.targetVersion,
+                                                               choice.prior, choice.priorVersion, summary, pin)
+                if (changed.success) {
+                    root.clearActionAlert("focus")
+                    root.statusMessage = changed.message
+                } else {
+                    root.raiseActionAlert("focus", changed.message || "任务未能切换，请刷新。")
+                }
+                root.refreshSnapshot()
+            } else if (kind === "pause" || kind === "resume") {
                 var outcome = pmCockpitBridge.setStudioMode(id, kind, pin)
                 if (outcome.success)
                     root.clearActionAlert("studio")
@@ -199,6 +222,23 @@ ApplicationWindow {
 
         contentItem: ColumnLayout {
             spacing: Theme.spacingSm
+            Label {
+                visible: proofDialog.action === "focus" && !!proofDialog.focusChoice
+                text: !visible ? "" : (proofDialog.focusChoice.priorTitle
+                    ? "放下「" + proofDialog.focusChoice.priorTitle + "」，转办「" + proofDialog.focusChoice.targetTitle + "」。"
+                    : "选定「" + proofDialog.focusChoice.targetTitle + "」，等待授权的主办领取。")
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            TextField {
+                id: focusSummary
+                objectName: "focusCheckpointSummary"
+                visible: proofDialog.action === "focus" && !!proofDialog.focusChoice && !!proofDialog.focusChoice.prior
+                placeholderText: "当前任务做到哪一步？"
+                Accessible.name: "当前任务断点"
+                Layout.fillWidth: true
+            }
             Label {
                 text: "请输入本人的批准口令。"
                 Layout.fillWidth: true
@@ -220,9 +260,10 @@ ApplicationWindow {
                 onClicked: proofDialog.reject()
             }
             Button {
+                id: submitProof
                 objectName: "humanProofSubmit"
                 text: "确认"
-                enabled: proofInput.length > 0
+                enabled: proofInput.length > 0 && (!focusSummary.visible || focusSummary.text.trim().length > 0)
                 onClicked: proofDialog.submit()
             }
         }
@@ -255,6 +296,7 @@ ApplicationWindow {
             if (response.success) root.refreshSnapshot()
         }
         onEvidenceRequested: root.showEvidence(projectId)
+        onFocusRequested: function(choice) { proofDialog.requestFocus(choice) }
         onScopeApprovalConfirmed: function(requestId, planHash, pinRequired) {
             if (pinRequired)
                 proofDialog.request("scope", requestId, planHash)
@@ -322,7 +364,7 @@ ApplicationWindow {
         function onScopeApprovalFinished(requestId, success, message) {
             if (!success)
                 cockpitView.setApproveBusy(requestId, false)
-            root.statusMessage = message || (success ? "范围已批准并启动。" : "范围未能批准并启动。")
+            root.statusMessage = message || (success ? "范围已批准，等待领取。" : "范围未能批准。")
             if (success)
                 root.clearActionAlert("approve:" + requestId)
             else

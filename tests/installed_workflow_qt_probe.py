@@ -144,7 +144,12 @@ def exercise(
             if action == "scope-run-accept":
                 assert trace is not None
                 submit_proof("scope", "")
-                trace("GUI scope accepted; awaiting native verification")
+                mission, = store.list_missions(pid)
+                assert not store.list_runs(mission.root_work_id, include_terminal=True)
+                trace("GUI scope accepted; zero runs before the explicit start")
+                start_button = until(lambda: button if (button := find("startMissionButton"))
+                                     and button.isVisible() and button.isEnabled() else None)
+                click(start_button)
 
                 def ready_for_acceptance():
                     missions = store.list_missions(pid)
@@ -152,7 +157,7 @@ def exercise(
                         return missions[0]
                     return None
 
-                # The same GUI worker starts the isolated process and verifies it. Only
+                # The explicit start starts the isolated process and verifies it. Only
                 # observe the ledger while waiting; the harness cannot advance the Mission.
                 ready = until(ready_for_acceptance, attempts=9000)
                 trace("native verification reached final review")
