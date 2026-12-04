@@ -337,3 +337,58 @@ def test_unregistered_live_zip_is_neither_replaced_nor_adopted_by_cleanup(tmp_pa
     assert svc.package("2", product_name="Panel")["success"]
     assert svc._archive.clean_archives("package", keep=0) == []
     assert live.read_bytes() == b"customer replacement" and older.read_bytes() == b"customer backup"
+
+
+def test_busy_zip_can_be_retried_after_replacing_process_releases_file(tmp_path, monkeypatch):
+    root = tmp_path / DIR_DELIVERY
+    exe = put(root / DIR_EXECUTABLE / "panel.exe", b"before")
+    svc = service(tmp_path)
+    live = Path(svc.package("1")["zip_path"])
+    old = live.read_bytes()
+    index = root / ".auto-pm-managed-packages.json"
+    before_index = index.read_bytes()
+    put(exe, b"after")
+    original_replace = Path.replace
+
+    def busy(source, target):
+        if target == live:
+            raise PermissionError("simulated Windows sharing violation")
+        return original_replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", busy)
+        failure = svc.package("1")
+        assert not failure["success"] and "sharing violation" in failure["message"]
+    assert live.read_bytes() == old and index.read_bytes() == before_index
+    assert service(tmp_path).package("1")["success"]
+    assert contents(live)[f"{DIR_EXECUTABLE}/panel.exe"] == b"after"
+    assert (root / DIR_ARCHIVE / live.name).read_bytes() == old
+    assert len(list((root / DIR_ARCHIVE).glob("*.zip"))) == 1
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_aborted_switch_recovers_receipt_from_live_bytes(tmp_path, monkeypatch, renamed):
+    root = tmp_path / DIR_DELIVERY
+    exe = put(root / DIR_EXECUTABLE / "panel.exe", b"before")
+    live = Path(service(tmp_path).package("1")["zip_path"])
+    original_replace = Path.replace
+    put(exe, b"after")
+
+    class SimulatedStop(BaseException):
+        pass
+
+    def stop(source, target):
+        if target == live:
+            if renamed:
+                original_replace(source, target)
+            raise SimulatedStop()
+        return original_replace(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", stop)
+        with pytest.raises(SimulatedStop):
+            service(tmp_path).package("1")
+    assert contents(live)[f"{DIR_EXECUTABLE}/panel.exe"] == (b"after" if renamed else b"before")
+    assert service(tmp_path).package("1")["success"]
+    assert contents(live)[f"{DIR_EXECUTABLE}/panel.exe"] == b"after"
+    assert len(list((root / DIR_ARCHIVE).glob("*.zip"))) == 1

@@ -43,7 +43,7 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _managed_packages(archive: Path) -> dict[str, str]:
+def _managed_packages(archive: Path, *, recover_switch: bool = False) -> dict[str, str]:
     registry = check_local(archive / ".auto-pm-managed-packages.json")
     if not registry.exists():
         return {}
@@ -54,12 +54,34 @@ def _managed_packages(archive: Path) -> dict[str, str]:
     entries = record["sha256"]
     if not all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) for value in entries.values()):
         raise ValueError(f"交付包托管摘要无法识别: {registry}")
+    if "pending" in record:
+        pending = record["pending"]
+        if (not recover_switch or not isinstance(pending, dict)
+                or not isinstance(pending.get("name"), str)
+                or not isinstance(pending.get("sha256"), str)
+                or not re.fullmatch("[0-9a-f]{64}", pending["sha256"])):
+            raise ValueError(f"无法识别待核对的交付包替换记录: {registry}")
+        name = pending["name"]
+        check_component(name)
+        if not _PACKAGE.fullmatch(name):
+            raise ValueError(f"无效的待核对 ZIP 名称: {name}")
+        destination = check_local(archive / name)
+        actual = _digest(destination) if destination.is_file() else None
+        if actual == pending["sha256"]:
+            entries[name] = actual  # The rename completed before the interruption.
+        elif actual != entries.get(name) or actual is None:
+            entries.pop(name, None)  # The name is absent or now holds unrelated content.
+        _save_managed_packages(archive, entries)
     return entries
 
 
-def _save_managed_packages(archive: Path, packages: dict[str, str]) -> None:
+def _save_managed_packages(
+    archive: Path, packages: dict[str, str], *, pending: dict[str, str] | None = None,
+) -> None:
     registry = check_local(archive / ".auto-pm-managed-packages.json")
     record = {"schema": "auto-pm.delivery.packages.v1", "sha256": packages}
+    if pending is not None:
+        record["pending"] = pending
     with TemporaryDirectory(dir=archive) as temp:
         staged = Path(temp) / "index"
         staged.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
@@ -201,7 +223,7 @@ class ArchiveManager:
 
     def publish_package(self, prepared: Path, destination: Path, product_name: str, version: str, summary: str) -> None:
         """Publish under the delivery lock. Legacy or replaced live files keep their names."""
-        live = _managed_packages(self._package_dir)
+        live = _managed_packages(self._package_dir, recover_switch=True)
         digest = _digest(prepared)
         if destination.exists():
             if live.get(destination.name) != _digest(destination):
@@ -214,17 +236,27 @@ class ArchiveManager:
             and p.name.rsplit("_V", 1)[0] == product_name and p.name in live
             and _digest(p) == live[p.name]
         ]
-        # Record the new content before switching: an interrupted operation can only leave
-        # a digest mismatch (protected on retry), never a delete permit for unrelated bytes.
+        # Keep the accepted receipt until the atomic rename succeeds. A fresh process can
+        # resolve the pending switch against the bytes actually visible at this name.
+        _save_managed_packages(self._package_dir, live, pending={"name": destination.name, "sha256": digest})
+        try:
+            prepared.replace(destination)
+        except OSError:
+            _save_managed_packages(self._package_dir, live)
+            raise
         live[destination.name] = digest
         _save_managed_packages(self._package_dir, live)
-        prepared.replace(destination)
         for old in previous:
             old_version = old.stem.rsplit("_V", 1)[1].rsplit("_", 1)[0]
             self.archive_package(old_version, version, summary, package_path=old, retain_source=True)
-            del live[old.name]
+            prior_digest = live.pop(old.name)
             _save_managed_packages(self._package_dir, live)
-            old.unlink()
+            try:
+                old.unlink()
+            except OSError:
+                live[old.name] = prior_digest
+                _save_managed_packages(self._package_dir, live)
+                raise
 
     def package_paths(self) -> list[Path]:
         return sorted(
