@@ -24,6 +24,23 @@ Rectangle {
     property var selectedRows: []  // 当前选中的行索引列表
     property string lastValidationError: ""
 
+    readonly property var tableModel: typeof varTableModel !== "undefined" ? varTableModel : null
+    property TextField activeCellEditor: null
+    readonly property bool hasProjectEdits: !!tableModel && !!tableModel.boundProjectId &&
+        (tableModel.dirty || (!!activeCellEditor && activeCellEditor.text !== activeCellEditor.originalText))
+
+    function loadProjectTable() {
+        if (!visible || !tableModel || typeof deliveryBridge === "undefined" || !deliveryBridge) return
+        if (activeCellEditor) activeCellEditor.commitCell()
+        selectedRows = []
+        lastValidationError = ""
+        deliveryBridge.loadVarTable(projectId, tableModel)
+    }
+
+    onProjectIdChanged: loadProjectTable()
+    onVisibleChanged: { if (visible) loadProjectTable() }
+    Component.onCompleted: { if (visible && projectId) loadProjectTable() }
+
     // ── 顶部工具栏 ──────────────────────────────────────
     Rectangle {
         id: toolbar
@@ -55,7 +72,7 @@ Rectangle {
             }
 
             Text {
-                text: "（" + (typeof varTableModel !== "undefined" && varTableModel ? varTableModel.rowCountQml() : 0) + " 行）"
+                text: "（" + (root.tableModel ? root.tableModel.entryCount : 0) + " 行）"
                 font.pixelSize: Theme.fontSizeSm
                 color: Theme.textSecondary
             }
@@ -66,7 +83,7 @@ Rectangle {
             PrimaryButton {
                 text: "撤销"
                 type: "ghost"
-                enabled: typeof varTableModel !== "undefined" && varTableModel ? varTableModel.canUndo() : false
+                enabled: root.tableModel && root.tableModel.undoAvailable
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) varTableModel.undo()
                 }
@@ -76,7 +93,7 @@ Rectangle {
             PrimaryButton {
                 text: "重做"
                 type: "ghost"
-                enabled: typeof varTableModel !== "undefined" && varTableModel ? varTableModel.canRedo() : false
+                enabled: root.tableModel && root.tableModel.redoAvailable
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) varTableModel.redo()
                 }
@@ -86,16 +103,11 @@ Rectangle {
             PrimaryButton {
                 text: "保存"
                 type: "primary"
-                enabled: root.projectId !== ""
+                enabled: root.projectId !== "" && root.tableModel && root.tableModel.boundProjectId === root.projectId
                 onClicked: {
-                    if (typeof deliveryBridge !== "undefined" && deliveryBridge !== null && deliveryBridge.hasService) {
-                        var ok = deliveryBridge.saveVarTable(root.projectId, varTableModel)
-                        if (ok) {
-                            root.lastValidationError = "变量表保存成功"
-                        } else {
-                            root.lastValidationError = "变量表保存失败"
-                        }
-                    }
+                    if (root.activeCellEditor && !root.activeCellEditor.commitCell()) return
+                    root.lastValidationError = ""
+                    deliveryBridge.saveVarTable(root.projectId, root.tableModel)
                 }
             }
 
@@ -122,6 +134,7 @@ Rectangle {
             // 加载示例数据按钮（演示用）
             PrimaryButton {
                 text: "加载示例"
+                enabled: root.tableModel && !root.hasProjectEdits
                 type: "primary"
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) {
@@ -137,7 +150,9 @@ Rectangle {
                                 comment: "注释 " + i
                             })
                         }
+                        root.selectedRows = []
                         varTableModel.setEntries(sample)
+                        root.lastValidationError = "当前为演示数据，保存到工程已停用"
                     }
                 }
             }
@@ -145,6 +160,7 @@ Rectangle {
             // 万行压测按钮
             PrimaryButton {
                 text: "万行压测"
+                enabled: root.tableModel && !root.hasProjectEdits
                 type: "ghost"
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) {
@@ -160,7 +176,9 @@ Rectangle {
                                 comment: "注释 " + i
                             })
                         }
+                        root.selectedRows = []
                         varTableModel.setEntries(sample)
+                        root.lastValidationError = "当前为演示数据，保存到工程已停用"
                     }
                 }
             }
@@ -181,6 +199,7 @@ Rectangle {
     // ── 变量表主体 ──────────────────────────────────────
     TableView {
         id: tableView
+        objectName: "projectVariableTable"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: horizontalHeader.bottom
@@ -244,7 +263,9 @@ Rectangle {
                 anchors.fill: parent
                 onDoubleClicked: {
                     if (column !== 0) {
+                        if (root.activeCellEditor && !root.activeCellEditor.commitCell()) return
                         editLoader.active = true
+                        root.activeCellEditor = editLoader.item
                         editLoader.item.forceActiveFocus()
                     }
                 }
@@ -272,22 +293,36 @@ Rectangle {
             Component {
                 id: editComponent
                 TextField {
+                    property int startedOn: -1
+                    property int editedRow: -1
+                    property int editedColumn: -1
+                    property string originalText: ""
+                    Component.onCompleted: {
+                        startedOn = root.tableModel.generation
+                        editedRow = row
+                        editedColumn = column
+                        originalText = text
+                    }
                     text: display || ""
                     anchors.fill: parent
                     font.pixelSize: Theme.fontSizeSm
                     selectByMouse: true
-                    onEditingFinished: {
-                        if (typeof varTableModel !== "undefined" && varTableModel) {
-                            var ok = varTableModel.setCell(row, column, text)
-                            if (!ok) {
-                                root.lastValidationError = "校验失败：值不合法"
-                            }
+                    function commitCell() {
+                        if (root.activeCellEditor !== this) return false
+                        if (startedOn !== root.tableModel.generation) return false
+                        if (text !== originalText && !root.tableModel.setCell(editedRow, editedColumn, text)) {
+                            root.lastValidationError = "校验失败：请修改当前单元格，或按 Esc 取消"
+                            return false
                         }
+                        root.activeCellEditor = null
                         editLoader.active = false
+                        return true
                     }
-                    Keys.onEnterPressed: focus = false
-                    Keys.onReturnPressed: focus = false
+                    onEditingFinished: commitCell()
+                    Keys.onEnterPressed: commitCell()
+                    Keys.onReturnPressed: commitCell()
                     Keys.onEscapePressed: {
+                        root.activeCellEditor = null
                         editLoader.active = false
                     }
                 }
@@ -317,13 +352,43 @@ Rectangle {
         }
 
         Text {
-            anchors.fill: parent
+            anchors.left: parent.left
+            anchors.right: reloadButton.left
+            anchors.top: parent.top
+            anchors.bottom: parent.bottom
             anchors.leftMargin: Theme.spacingMd
             verticalAlignment: Text.AlignVCenter
-            text: root.lastValidationError
-            color: root.lastValidationError ? Theme.error : Theme.textMuted
+            text: root.lastValidationError || (root.tableModel ? root.tableModel.fileMessage : "")
+            color: Theme.textSecondary
+            elide: Text.ElideRight
             font.pixelSize: Theme.fontSizeXs
         }
+
+        Button {
+            id: reloadButton
+            anchors.right: parent.right
+            height: parent.height
+            text: "重新载入工程表"
+            enabled: !!root.projectId && !!root.tableModel
+            onClicked: {
+                if (root.hasProjectEdits) reloadDialog._isOpen = true
+                else root.loadProjectTable()
+            }
+        }
+    }
+
+    Dialog {
+        id: reloadDialog
+        anchors.fill: parent
+        title: "放弃当前未保存的编辑并重新载入？"
+        dialogWidth: 390
+        dialogHeight: 160
+        onOkClicked: {
+            reloadDialog._isOpen = false
+            root.tableModel.clear()
+            root.loadProjectTable()
+        }
+        onCancelClicked: reloadDialog._isOpen = false
     }
 
     // ── 批量改类型对话框 ────────────────────────────────
@@ -413,13 +478,13 @@ Rectangle {
     // ── 键盘快捷键：Ctrl+Z / Ctrl+Y ────────────────────
     Shortcut {
         sequence: "Ctrl+Z"
-        enabled: typeof varTableModel !== "undefined" && varTableModel ? varTableModel.canUndo() : false
+        enabled: root.tableModel && root.tableModel.undoAvailable
         onActivated: { if (typeof varTableModel !== "undefined" && varTableModel) varTableModel.undo() }
     }
 
     Shortcut {
         sequence: "Ctrl+Y"
-        enabled: typeof varTableModel !== "undefined" && varTableModel ? varTableModel.canRedo() : false
+        enabled: root.tableModel && root.tableModel.redoAvailable
         onActivated: { if (typeof varTableModel !== "undefined" && varTableModel) varTableModel.redo() }
     }
 }
