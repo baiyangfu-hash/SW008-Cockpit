@@ -204,9 +204,21 @@ def test_compact_run_checks_its_original_receipt_and_preserves_occupied_director
 
     # Activate the Windows discovery boundary on other platforms as well; Git and disk operations stay real.
     monkeypatch.setattr(policy_module, "fits_windows_git_discovery", lambda root, target: target.name.startswith("~"))
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / "Synthetic profile"))
     root = tmp_path / "synthetic"
     root.mkdir()
     subprocess.run(["git", "-C", str(root), "init", "-qb", "main"], check=True, capture_output=True)
+    project = root / "SW-2026-008_Synthetic"
+    project.mkdir()
+    (project / ".copier-answers.yml").write_text(
+        json.dumps({"project_id": "SW-2026-008", "project_name": "Synthetic", "stack": "python"}), encoding="utf-8")
+    registry = root / "SYS-2026-001_WorkspaceGovernance" / "workspace_registry.json"
+    registry.parent.mkdir()
+    registry.write_text(json.dumps({
+        "schema_version": "workspace-registry.v1", "projects": [{"project_id": "SW-2026-008",
+        "project_root": project.name, "development_root": project.name}]}), encoding="utf-8")
+    subprocess.run(["git", "-C", str(root), "add", "."], check=True)
     subprocess.run(["git", "-C", str(root), "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
                     "commit", "-qm", "baseline", "--allow-empty"], check=True, capture_output=True)
     policy = policy_module.WorktreePolicyService(root)
@@ -236,6 +248,52 @@ def test_compact_run_checks_its_original_receipt_and_preserves_occupied_director
     state.assert_called_once_with(run_id)
     assert not stations._sweep_verdict(replace(station, branch="codex/run-other"), None).remove
     state.assert_called_once()
+
+    from click.testing import CliRunner
+    from auto_pm.ui.cli.__main__ import cli
+
+    installed = CliRunner().invoke(cli, ["-w", str(root), "git-hook", "install"])
+    assert installed.exit_code == 0, installed.output
+
+    def git_hook(path, actor):
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("CODEX_") and key not in (*AGENT_MARKERS, "AI_AGENT")}
+        env["AUTO_PM_AGENT"] = actor
+        return subprocess.run(["git", "-C", str(path), "hook", "run", "pre-commit"],
+                              env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=45)
+
+    # Real installed pre-commit, Git branch and linked-worktree registration.
+    receipt = git_hook(selected.worktree_path, "gemini")
+    assert receipt.returncode == 0, receipt.stderr
+    subprocess.run(["git", "-C", str(selected.worktree_path), "switch", "-qc", "codex/run-other"], check=True)
+    refused = git_hook(selected.worktree_path, "gemini")
+    assert refused.returncode != 0 and "station-branch-mismatch" in refused.stderr, refused.stderr
+
+    for name, slug in (("codex", "agent-hook"), ("run-desk-plain", "run-desk-plain"),
+                       (compact_run_station_name("run-desk-compact"), "run-desk-compact")):
+        path = selected.worktree_path.with_name(name)
+        subprocess.run(["git", "-C", str(root), "worktree", "add", "-q", "-b", "codex/" + slug, str(path), "HEAD"],
+                       check=True, capture_output=True)
+        refused = git_hook(path, "gemini")
+        assert refused.returncode != 0 and "auto-pm pre-commit" in refused.stderr, refused.stderr
+        event = json.loads((root / ".auto-pm/logs/station-ops.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+        assert event["station"] == name and event["reason"] == "cross-station-mismatch"
+        if name == "codex":
+            owned = git_hook(path, "codex")
+            assert owned.returncode == 0, owned.stderr
+
+    # Matching the leaf and branch in an unrelated Git repository cannot impersonate the original station.
+    from auto_pm.infrastructure.git_hook_enforcer import _enforce_station_ownership
+
+    foreign_repo = tmp_path / "unrelated"
+    foreign_repo.mkdir()
+    subprocess.run(["git", "-C", str(foreign_repo), "init", "-qb", "main"], check=True)
+    subprocess.run(["git", "-C", str(foreign_repo), "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
+                    "commit", "--allow-empty", "-qm", "separate"], check=True)
+    slug = "run-plan-fedcba9876543210"
+    foreign = selected.worktree_path.with_name(compact_run_station_name(slug))
+    subprocess.run(["git", "-C", str(foreign_repo), "worktree", "add", "-qb", "codex/" + slug, str(foreign)], check=True)
+    assert _enforce_station_ownership(foreign, root) == 1
 
 
 def test_stale_or_different_owner_cannot_change_the_two_cards(two_cards):

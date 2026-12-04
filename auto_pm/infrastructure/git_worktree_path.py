@@ -6,6 +6,7 @@ import base64
 import hashlib
 import ntpath
 import posixpath
+import re
 from pathlib import PurePath, PureWindowsPath
 
 
@@ -13,6 +14,18 @@ def compact_run_station_name(slug: str) -> str:
     """The tilde reserves this directory form; a branch or ordinary Run slug cannot contain it."""
     digest = hashlib.sha256(slug.encode("utf-8")).digest()[:8]
     return "~" + base64.b32encode(digest).decode("ascii").rstrip("=").lower()
+
+
+def is_compact_run_station(name: str) -> bool:
+    return re.fullmatch(r"~[a-z2-7]{13}", name.lower()) is not None
+
+
+def verified_compact_run_slug(name: str, branch: str) -> str:
+    """Recover the original slug only when Git's actual branch matches the physical leaf."""
+    prefix, _, slug = branch.partition("/")
+    if prefix == "codex" and slug and compact_run_station_name(slug) == name:
+        return slug
+    return ""
 
 
 def fits_windows_git_discovery(root: PurePath, target: PurePath) -> bool:

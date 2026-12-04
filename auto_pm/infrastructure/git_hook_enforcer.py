@@ -20,11 +20,17 @@ from pathlib import Path
 from auto_pm.change.parser import ChgParser
 from auto_pm.domain.secret_patterns import SecretFinding, scan_unified_diff
 from auto_pm.infrastructure import change_status_guard
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    clean_git_environment,
+    require_governed_worktree,
+)
 from auto_pm.infrastructure.git_timeout import (
     run_git_bounded,
     run_git_bounded_strict_text,
     run_git_bounded_text,
 )
+from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 log = logging.getLogger(__name__)
@@ -982,6 +988,23 @@ def _enforce_station_ownership(workspace_root: Path, control_root: Path | None) 
     station = cand.name
     if station.startswith(_NON_AGENT_STATION_PREFIXES):
         return 0
+    if is_compact_run_station(station):
+        try:
+            require_governed_worktree(ctrl, cand)
+            branch = run_git_bounded_strict_text(
+                ["git", "symbolic-ref", "--quiet", "HEAD"], default_timeout=60, error_cls=StagedSnapshotError,
+                where=cand, cwd=cand, env=clean_git_environment(), capture_output=True, check=False,
+            )
+        except (ControlRootGuardError, StagedSnapshotError, OSError) as error:
+            print(f"无法验证短目录工位归属：{error}")
+            return 1
+        ref = branch.stdout.strip()
+        slug = verified_compact_run_slug(station, ref.removeprefix("refs/heads/"))
+        if branch.returncode or branch.stderr.strip() or not ref.startswith("refs/heads/") or not slug:
+            print("[auto-pm pre-commit] 短目录工位与当前登记分支不一致，已拒绝提交 (station-branch-mismatch)。")
+            return 1
+        if slug.startswith(_NON_AGENT_STATION_PREFIXES):
+            return 0
 
     holder = _read_json_dict(runtime / "station-holders" / f"{station}.json")
     borrow = _read_json_dict(worktrees_dir / f".borrowed-{station}.json")

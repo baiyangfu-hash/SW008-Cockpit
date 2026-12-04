@@ -39,7 +39,7 @@ from auto_pm.infrastructure.control_root_guard import (
     require_control_root,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
-from auto_pm.infrastructure.git_worktree_path import compact_run_station_name, worktree_add_args
+from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug, worktree_add_args
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
@@ -1403,8 +1403,8 @@ class AgentWorktreeService:
         if station.kind == "run-plan":
             run_id = station.name.upper()
             if station.name.startswith("~"):
-                prefix, _, slug = station.branch.partition("/")
-                if prefix != "codex" or not slug.startswith("run-") or compact_run_station_name(slug) != station.name:
+                slug = verified_compact_run_slug(station.name, station.branch)
+                if not RUN_PLAN_NAME.fullmatch(slug):
                     return SweepItem(target, "run-plan", False, "无法从登记分支确认这个短目录的原 Run，保留")
                 run_id = slug.upper()
             try:
@@ -1726,7 +1726,7 @@ class AgentWorktreeService:
         locked: bool = False,
         deep: bool = True,
     ) -> Station:
-        kind = _kind(path.name)
+        kind = _kind(path.name, branch)
         broken = _broken_reason(path)
         if broken:
             # Never run Git inside it: with no ``.git`` of its own, Git walks up and answers for the control root
@@ -2110,10 +2110,14 @@ def _posix_alive(pid: int) -> bool:
     return True
 
 
-def _kind(name: str) -> str:
+def _kind(name: str, branch: str = "") -> str:
     if base_agent(name):
         return "agent"
-    if RUN_PLAN_NAME.match(name) or re.fullmatch(r"~[a-z2-7]{13}", name.lower()):
+    if is_compact_run_station(name):
+        original = verified_compact_run_slug(name, branch)
+        # With an unverifiable name the run-plan sweep always preserves the directory.
+        return "run-plan" if not original or RUN_PLAN_NAME.fullmatch(original) else "other"
+    if RUN_PLAN_NAME.match(name):
         return "run-plan"
     return "other"
 
