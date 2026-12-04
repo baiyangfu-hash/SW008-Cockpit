@@ -14,6 +14,7 @@ from auto_pm.api import CockpitApiError, CockpitClient
 from auto_pm.application.change_facade import ChangeFacade
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
 from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.contracts.intake import IntakeClassification
@@ -346,6 +347,32 @@ def test_reservation_refuses_revised_plan_and_noncanonical_signer_before_writing
     assert record.card_revision == 2
 
 
+def test_reserved_scope_stays_visible_until_a_decision_is_issued(workspace):
+    root, _, _ = workspace
+    _, card = prepared_plan(root)
+    facade = PmFacadeService(root)
+    revision, _ = facade._planning_change_for_approval(card, "Synthetic reviewer")
+    # Model the documented crash after the reservation; this creates no human signature or Decision.
+    facade._store.reserve_planning_draft_decision(
+        card.request_id,
+        card.change_id,
+        card.plan_hash,
+        "Synthetic reviewer",
+        "user-confirmation:synthetic-projection-check",
+        expected_revision=revision,
+    )
+    (pending,) = json.loads(invoke(root, ["pm", "pending", "--project-id", PID], 0))["cards"]
+    assert pending["card"]["request_id"] == card.request_id
+    assert pending["approval_stage"] == "RESUME_APPROVAL"
+    (draft,) = json.loads(invoke(root, ["pm", "drafts", "--project-id", PID], 0))["drafts"]
+    assert not draft["approved"]
+    assert draft["approval_stage"] == "RESUME_APPROVAL"
+    (gui,) = PmCockpitService(root).snapshot().pending_cards
+    assert gui.request_id == card.request_id
+    assert gui.approval_stage == "RESUME_APPROVAL"
+    assert read_change_pair(root, card) == ("draft", "draft")
+
+
 def test_replan_during_sdk_approval_preserves_changes_and_can_retry_new_revision(
     workspace, monkeypatch
 ):
@@ -382,6 +409,11 @@ def test_replan_during_sdk_approval_preserves_changes_and_can_retry_new_revision
         with pytest.raises(RuntimeError, match="simulated stop"):
             sdk.approve_plan(revised[0], approver="", approval_evidence_ref="", approval_pin=pin)
     assert read_change_pair(root, original) == ("submitted", "draft")
+    # A restarted CLI can rediscover the exact interrupted card without having kept the old object.
+    (interrupted,) = json.loads(invoke(root, ["pm", "pending", "--project-id", PID], 0))["cards"]
+    assert interrupted["approval_stage"] == "RESUME_APPROVAL"
+    assert interrupted["card"]["plan_hash"] == revised[0].plan_hash
+    assert not facade.list_planning_drafts(PID)[0].approved
     pending = facade._store.get_planning_draft_decision_id(
         original.request_id, original.change_id, revised[0].plan_hash
     )
@@ -392,3 +424,29 @@ def test_replan_during_sdk_approval_preserves_changes_and_can_retry_new_revision
     )
     assert result.decision_id == pending
     assert read_change_pair(root, original) == ("approved", "draft")
+    # A standalone SDK approval has a signed Decision but intentionally creates no Mission.
+    fresh = PmFacadeService(root)
+    (ready,) = fresh.list_pending_planning_scope_cards(PID)
+    assert ready.approval_stage == "AUTHORIZED_AWAITING_WORK"
+    assert fresh.list_planning_drafts(PID)[0].approved
+    # Restart after materializing the Mission but before creating its Work. Its own
+    # scope must not be treated as a collision by the pending screen.
+    mission = fresh.materialize_planning_mission(ready.card)
+    assert not fresh._store.list_works(PID)
+    (ready,) = fresh.list_pending_planning_scope_cards(PID)
+    assert ready.existing_mission_id == mission.mission_id
+    (gui,) = PmCockpitService(root).snapshot().pending_cards
+    assert gui.request_id == ready.card.request_id
+    assert gui.approval_stage == "AUTHORIZED_AWAITING_WORK" and gui.can_approve
+    completed = fresh.approve_pending_planning_scope_card(
+        ready.card.request_id,
+        expected_plan_hash=ready.card.plan_hash,
+        approver="",
+        approval_evidence_ref="",
+        approval_pin=pin,
+    )
+    assert completed.decision_id == pending
+    assert not fresh.list_pending_planning_scope_cards(PID)
+    assert fresh.list_planning_drafts(PID)[0].approval_stage == "HANDED_OFF"
+    assert len(fresh._store.list_missions(PID)) == 1
+    assert len(fresh._store.list_works(PID)) == 1
