@@ -9,6 +9,8 @@
 from __future__ import annotations
 
 import filecmp
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -16,6 +18,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from auto_pm.application.delivery.constants import (
@@ -32,6 +35,35 @@ from auto_pm.application.delivery.payload import BUILD_OUTPUTS, check_component,
 from auto_pm.infrastructure.control_root_guard import is_link_like
 
 _PACKAGE = re.compile(r".+_V[^/]+_\d{8}(?:~\d+)?\.zip\Z", re.IGNORECASE)
+
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _managed_packages(archive: Path) -> dict[str, str]:
+    registry = check_local(archive / ".auto-pm-managed-packages.json")
+    if not registry.exists():
+        return {}
+    record = json.loads(registry.read_text(encoding="utf-8"))
+    if (not isinstance(record, dict) or record.get("schema") != "auto-pm.delivery.packages.v1"
+            or not isinstance(record.get("sha256"), dict)):
+        raise ValueError(f"交付包托管登记无法识别: {registry}")
+    entries = record["sha256"]
+    if not all(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) for value in entries.values()):
+        raise ValueError(f"交付包托管摘要无法识别: {registry}")
+    return entries
+
+
+def _save_managed_packages(archive: Path, packages: dict[str, str]) -> None:
+    registry = check_local(archive / ".auto-pm-managed-packages.json")
+    record = {"schema": "auto-pm.delivery.packages.v1", "sha256": packages}
+    with TemporaryDirectory(dir=archive) as temp:
+        staged = Path(temp) / "index"
+        staged.write_text(json.dumps(record, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        staged.replace(registry)
 
 
 class ArchiveManager:
@@ -137,6 +169,7 @@ class ArchiveManager:
         archive_dir = check_local(self._package_dir / DIR_ARCHIVE)
         archive_dir.mkdir(exist_ok=True)
         manifest = check_local(archive_dir / ARCHIVE_MANIFEST_FILENAME)
+        owned = _managed_packages(archive_dir)
         dest = archive_dir / source.name
         suffix = 0
         while True:
@@ -144,7 +177,8 @@ class ArchiveManager:
                 output = dest.open("xb")
                 break
             except FileExistsError:
-                if not is_link_like(dest) and dest.is_file() and filecmp.cmp(source, dest, shallow=False):
+                if (dest.name in owned and not is_link_like(dest) and dest.is_file()
+                        and _digest(dest) == owned[dest.name] and filecmp.cmp(source, dest, shallow=False)):
                     if not retain_source:
                         source.unlink()
                     return dest
@@ -156,6 +190,8 @@ class ArchiveManager:
             self._update_archive_manifest(
                 manifest, dest.name, old_version, new_version, summary, dest.stat().st_size,
             )
+            owned[dest.name] = _digest(dest)
+            _save_managed_packages(archive_dir, owned)
         except BaseException:
             dest.unlink(missing_ok=True)
             raise
@@ -163,18 +199,52 @@ class ArchiveManager:
             source.unlink()
         return dest
 
+    def publish_package(self, prepared: Path, destination: Path, product_name: str, version: str, summary: str) -> None:
+        """Publish under the delivery lock. Legacy or replaced live files keep their names."""
+        live = _managed_packages(self._package_dir)
+        digest = _digest(prepared)
+        if destination.exists():
+            if live.get(destination.name) != _digest(destination):
+                raise ValueError(f"同名 ZIP 缺少与内容相符的托管登记，已保留原件: {destination.name}")
+            if live[destination.name] != digest:
+                self.archive_package(version, version, summary, package_path=destination, retain_source=True)
+
+        previous = [
+            p for p in self.package_paths() if p != destination
+            and p.name.rsplit("_V", 1)[0] == product_name and p.name in live
+            and _digest(p) == live[p.name]
+        ]
+        # Record the new content before switching: an interrupted operation can only leave
+        # a digest mismatch (protected on retry), never a delete permit for unrelated bytes.
+        live[destination.name] = digest
+        _save_managed_packages(self._package_dir, live)
+        prepared.replace(destination)
+        for old in previous:
+            old_version = old.stem.rsplit("_V", 1)[1].rsplit("_", 1)[0]
+            self.archive_package(old_version, version, summary, package_path=old, retain_source=True)
+            del live[old.name]
+            _save_managed_packages(self._package_dir, live)
+            old.unlink()
+
     def package_paths(self) -> list[Path]:
         return sorted(
             path for path in check_local(self._package_dir).iterdir()
             if _PACKAGE.fullmatch(path.name) and not is_link_like(path) and path.is_file()
         )
 
-    def _archive_entries(self, archive_type: str) -> list[Path]:
+    def _archive_entries(self, archive_type: str, *, managed_only: bool = False) -> list[Path]:
         if archive_type not in {"delivery", "package"}:
             raise ValueError(f"无效归档类型: {archive_type}")
         archive_dir = check_local(check_local(self._delivery_dir) / DIR_ARCHIVE)
         if not archive_dir.is_dir():
             return []
+        if archive_type == "package" and managed_only:
+            owned = _managed_packages(archive_dir)
+            return [
+                entry for entry in archive_dir.iterdir()
+                if entry.name in owned and entry.suffix.lower() == ".zip"
+                and not is_link_like(entry) and entry.is_file() and _digest(entry) == owned[entry.name]
+            ]
         known_zips: set[str] = set()
         manifest = check_local(archive_dir / ARCHIVE_MANIFEST_FILENAME)
         if archive_type == "package" and manifest.is_file():
@@ -249,6 +319,11 @@ class ArchiveManager:
 
         # 归档当前最新版本
         current_version = self._detect_current_version()
+        if not current_version and any(
+            (self._delivery_dir / name).exists() or is_link_like(self._delivery_dir / name)
+            for name in BUILD_OUTPUTS
+        ):
+            return False
         if current_version:
             self.archive_delivery(
                 old_version=current_version,
@@ -287,7 +362,7 @@ class ArchiveManager:
             raise ValueError("归档保留数量不能为负数")
         def plan() -> list[Path]:
             return sorted(
-                self._archive_entries(archive_type),
+                self._archive_entries(archive_type, managed_only=True),
                 key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
                 reverse=True,
             )[keep:]
@@ -300,7 +375,17 @@ class ArchiveManager:
                 if entry.is_dir():
                     shutil.rmtree(entry)
                 else:
-                    entry.unlink()
+                    # Release the name first; a later file with the same name and bytes
+                    # belongs to its new owner unless our archiver registers it again.
+                    owned = _managed_packages(entry.parent)
+                    previous_digest = owned.pop(entry.name)
+                    _save_managed_packages(entry.parent, owned)
+                    try:
+                        entry.unlink()
+                    except OSError:
+                        owned[entry.name] = previous_digest
+                        _save_managed_packages(entry.parent, owned)
+                        raise
             return to_remove
 
     # ── 状态查询 ──────────────────────────────────────

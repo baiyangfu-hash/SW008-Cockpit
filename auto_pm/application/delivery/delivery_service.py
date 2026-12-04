@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import filecmp
 import re
 import shutil
 import zipfile
@@ -203,14 +202,7 @@ class DeliveryService:
                 result["message"] = "交付包验证未通过，未发布 ZIP"
                 return result
 
-            previous = [p for p in self._archive.package_paths()
-                        if p != destination and p.name.rsplit("_V", 1)[0] == product_name]
-            if destination.exists() and not filecmp.cmp(prepared, destination, shallow=False):
-                self._archive.archive_package(version, version, summary, package_path=destination, retain_source=True)
-            prepared.replace(destination)
-            for old in previous:
-                old_version = old.stem.rsplit("_V", 1)[1].rsplit("_", 1)[0]
-                self._archive.archive_package(old_version, version, summary, package_path=old)
+            self._archive.publish_package(prepared, destination, product_name, version, summary)
 
         result.update(zip_path=str(destination), message="打包完成")
         return result

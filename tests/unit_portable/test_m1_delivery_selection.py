@@ -197,8 +197,18 @@ def test_links_cannot_introduce_external_assets(tmp_path):
 def test_clean_filters_one_category_and_preserves_index_unknowns_and_latest(tmp_path):
     svc = service(tmp_path)
     archive = tmp_path / DIR_DELIVERY / DIR_ARCHIVE
-    managed = [put(archive / "Panel_V1_20250101.zip"), put(archive / "historical-name.zip")]
+    legacy = put(archive / "historical-name.zip")
+    index = put(
+        archive / ARCHIVE_MANIFEST_FILENAME,
+        b"| historical-name.zip | 2 | date | size | 3 | shipped |\n",
+    )
+    managed = []
+    for version in ("1", "2"):
+        live = put(archive.parent / f"Panel_V{version}_20250101.zip")
+        managed.append(svc._archive.archive_package(version, "3", package_path=live))
+    manifest_before = index.read_bytes()
     untouched = [
+        legacy,
         put(archive / "foreign.zip"),
         put(archive / "notes.txt"),
         put(archive / "unknown-directory" / "note.md"),
@@ -208,22 +218,20 @@ def test_clean_filters_one_category_and_preserves_index_unknowns_and_latest(tmp_
         put(archive / name / "archive_info.md", metadata).parent
         for name in ("V1_20250101", "V2_20250102")
     ]
-    index = put(
-        archive / ARCHIVE_MANIFEST_FILENAME,
-        b"| historical-name.zip | 2 | date | size | 3 | shipped |\n",
-    )
     for old, new in [managed, dirs]:
         os.utime(old, (100, 100))
         os.utime(new, (200, 200))
     for kind, entries in (("package", managed), ("delivery", dirs)):
-        assert {Path(a["path"]) for a in svc._archive.list_archives(kind)} == set(entries)
+        assert {Path(a["path"]) for a in svc._archive.list_archives(kind)} == (
+            set(entries) | ({legacy} if kind == "package" else set())
+        )
         preview = svc._archive.clean_archives(kind, keep=1, dry_run=True)
         assert preview == [entries[0]] and entries[0].exists()
         assert svc._archive.clean_archives(kind, keep=1) == preview
         assert not entries[0].exists() and entries[1].exists()
         assert svc._archive.clean_archives(kind, keep=1, dry_run=True) == []
     assert all(p.read_bytes() == b"sample" for p in untouched)
-    assert index.read_bytes() == b"| historical-name.zip | 2 | date | size | 3 | shipped |\n"
+    assert index.read_bytes() == manifest_before
     with pytest.raises(ValueError):
         svc._archive.clean_archives("package", keep=-1)
 
@@ -249,6 +257,19 @@ def test_repeated_same_version_preserves_both_generations_and_unknown_archives(t
         first,
         second,
     }
+
+    archived = set((root / DIR_ARCHIVE).glob("*.zip")) - {foreign}
+    preview = svc._archive.clean_archives("package", keep=0, dry_run=True)
+    assert set(preview) == archived
+    assert svc._archive.clean_archives("package", keep=0) == preview
+    assert set((root / DIR_ARCHIVE).glob("*.zip")) == {foreign}
+    assert foreign.read_bytes() == b"existing historical artifact"
+    assert (root / DIR_ARCHIVE / ARCHIVE_MANIFEST_FILENAME).read_bytes() == manifest
+    assert live.is_file()
+    # The text manifest keeps its history, but must never assign ownership of a new file.
+    put(preview[0], first)
+    assert svc._archive.clean_archives("package", keep=0) == []
+    assert preview[0].read_bytes() == first
 
 
 def test_busy_staging_preserves_live_package_and_failed_build_preserves_staging(tmp_path):
@@ -277,3 +298,42 @@ def test_legacy_delivery_restore_preserves_manually_staged_attachment(tmp_path):
     assert not ArchiveManager(tmp_path).restore_delivery("V1")
     assert live.read_bytes() == b"current drawing"
     assert saved.read_bytes() == b"old drawing"
+
+
+def test_replaced_registered_archive_is_visible_but_preserved(tmp_path):
+    mgr = ArchiveManager(tmp_path)
+    source = put(tmp_path / DIR_DELIVERY / "Panel_V1_20250101.zip", b"owned")
+    archived = mgr.archive_package("1", "2", package_path=source)
+    put(archived, b"manual replacement")
+    assert {Path(row["path"]) for row in mgr.list_archives("package")} == {archived}
+    assert mgr.clean_archives("package", keep=0, dry_run=True) == []
+    assert mgr.clean_archives("package", keep=0) == []
+    assert archived.read_bytes() == b"manual replacement"
+
+
+def test_restore_preserves_current_outputs_with_unknown_version(tmp_path):
+    root = tmp_path / DIR_DELIVERY
+    live = put(root / DIR_EXECUTABLE / "panel.exe", b"current")
+    notes = put(root / "README.md", b"documentation without version")
+    snapshot = root / DIR_ARCHIVE / "VV1_20250101"
+    old = put(snapshot / DIR_EXECUTABLE / "panel.exe", b"old")
+    put(snapshot / "README.md", b"## [1]")
+    assert not ArchiveManager(tmp_path).restore_delivery("V1")
+    assert (
+        live.read_bytes() == b"current" and notes.read_bytes() == b"documentation without version"
+    )
+    assert old.read_bytes() == b"old" and (snapshot / "README.md").read_bytes() == b"## [1]"
+
+
+def test_unregistered_live_zip_is_neither_replaced_nor_adopted_by_cleanup(tmp_path):
+    svc = service(tmp_path)
+    root = tmp_path / DIR_DELIVERY
+    put(root / DIR_EXECUTABLE / "panel.exe")
+    older = put(root / "Panel_Vother_20240201.zip", b"customer backup")
+    live = Path(svc.package("1", product_name="Panel")["zip_path"])
+    assert older.read_bytes() == b"customer backup"
+    put(live, b"customer replacement")
+    assert not svc.package("1", product_name="Panel")["success"]
+    assert svc.package("2", product_name="Panel")["success"]
+    assert svc._archive.clean_archives("package", keep=0) == []
+    assert live.read_bytes() == b"customer replacement" and older.read_bytes() == b"customer backup"
