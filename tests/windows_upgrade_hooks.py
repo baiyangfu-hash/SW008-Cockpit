@@ -19,33 +19,65 @@ def digest(path: Path) -> str:
 
 def drive_picker(workspace: Path) -> None:
     """Operate the installed repair dialog, then acknowledge its actual message box."""
-    from PySide6.QtCore import QTimer, Qt
-    from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+    from PySide6.QtCore import QDir, QTimer, Qt
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QApplication, QDialogButtonBox, QFileDialog, QLineEdit, QMessageBox
 
     bundle = Path(sys.executable).resolve().parent.parent
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app = QApplication([])
     script = runpy.run_path(str(bundle / "repair_workspace_hooks.py"))
-    selected, messages = [], []
+    target = workspace.resolve(strict=True)
+    chosen, messages = [], []
+    navigation_started = False
+    clicked = False
+    observed = {}
 
     def interact():
+        nonlocal navigation_started, clicked
         modal = app.activeModalWidget()
-        if isinstance(modal, QFileDialog) and not selected:
-            modal.setDirectory(str(workspace.parent))
-            modal.selectFile(str(workspace))
-            selected.append(True)
-            modal.accept()
+        if isinstance(modal, QFileDialog):
+            if not navigation_started:
+                navigation_started = True
+                modal.filesSelected.connect(lambda names: chosen.extend(Path(n).resolve() for n in names))
+                # Enter the desired directory. Selecting a child under its parent
+                # and accepting in the same tick races Qt's Windows file model.
+                modal.setDirectory(QDir.fromNativeSeparators(str(target)))
+                editor = modal.findChild(QLineEdit, "fileNameEdit")
+                if editor is not None:
+                    editor.clear()
+                return
+            current = Path(modal.directory().absolutePath()).resolve()
+            selection = [Path(n).resolve() for n in modal.selectedFiles()]
+            observed.update(current=str(current), selection=list(map(str, selection)))
+            if clicked or current != target or selection != [target]:
+                return
+            buttons = modal.findChild(QDialogButtonBox)
+            confirm = next((button for button in buttons.buttons()
+                            if buttons.buttonRole(button) == QDialogButtonBox.ButtonRole.AcceptRole), None)
+            if confirm is not None and confirm.isEnabled():
+                clicked = True
+                QTest.mouseClick(confirm, Qt.MouseButton.LeftButton)
         elif isinstance(modal, QMessageBox):
             messages.append(modal.text())
             modal.accept()
 
+    def expire():
+        modal = app.activeModalWidget()
+        if modal is not None:
+            modal.reject()
+
     timer = QTimer()
     timer.timeout.connect(interact)
     timer.start(100)
+    QTimer.singleShot(55000, expire)
     result = script["main"]()
     timer.stop()
-    assert result == 0 and selected and len(messages) == 1 and "修复到当前驾驶舱" in messages[0], messages
-    print("PICKER_REPAIRED")
+    assert clicked and chosen == [target] and result == 0 and len(messages) == 1, (observed, chosen, messages)
+    label, _, message = messages[0].partition("\n\n")
+    assert label.startswith("所选工作区：") and Path(label.removeprefix("所选工作区：")).resolve() == target, messages
+    assert "修复到当前驾驶舱" in message, messages
+    print("PICKER_RESULT " + json.dumps({"selected": str(chosen[0]), "result": "PICKER_REPAIRED"}, ensure_ascii=True))
 
 
 def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
@@ -141,7 +173,9 @@ def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
         env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QML_DISABLE_DISK_CACHE="1")
         picker = command([new / "runtime/python.exe", "-I", "-B", "-X", "utf8", Path(__file__).resolve(),
                           "--drive-picker", root])
-        assert "PICKER_REPAIRED" in picker
+        picker_record, = [json.loads(line.removeprefix("PICKER_RESULT ")) for line in picker.splitlines()
+                          if line.startswith("PICKER_RESULT ")]
+        assert Path(picker_record["selected"]).resolve() == root.resolve() and picker_record["result"] == "PICKER_REPAIRED"
         assert "无需修复" in cli(new)
         updated = {name: digest(path) for name, path in hooks.items()}
         assert all(launcher(new) in p.read_bytes() and launcher(old) not in p.read_bytes() and first[n] != updated[n]
@@ -158,7 +192,7 @@ def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
         assert "auto-pm pre-commit" in refused and git("rev-parse", "HEAD").strip() == allowed
         return {"old_path_unavailable": True, "old_hook_commit_blocked": True,
                 "new_hook_allowed": True, "new_hook_refused": True, "git_head_unchanged_on_refusal": True,
-                "picker_repaired": True, "custom_preserved": True, "unregistered_refused": True, "original_hook_sha256": first,
+                "picker_repaired": True, "picker_workspace": picker_record["selected"], "custom_preserved": True, "unregistered_refused": True, "original_hook_sha256": first,
                 "repaired_hook_sha256": updated, "old_executable_sha256": previous_python,
                 "new_executable_sha256": digest(new / "runtime/python.exe"),
                 "original_head": initial_head, "allowed_head": allowed}

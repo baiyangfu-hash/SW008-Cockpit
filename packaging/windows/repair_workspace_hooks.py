@@ -27,12 +27,13 @@ def main() -> int:
     selected = QFileDialog.getExistingDirectory(None, title + " · 选择原工作区目录", os.fspath(Path.home()))
     if not selected:
         return 0
+    root = Path(selected)
     try:
-        passed, message = repair_existing(Path(selected))
+        passed, message = repair_existing(root)
     except (OSError, subprocess.SubprocessError) as error:
         passed, message = False, f"无法运行本版本的修复工具。请确认已完整解压。\n{error}"
     show = QMessageBox.information if passed else QMessageBox.warning
-    show(None, title, message)
+    show(None, title, f"所选工作区：{root}\n\n{message}")
     return 0 if passed else 1
 
 
