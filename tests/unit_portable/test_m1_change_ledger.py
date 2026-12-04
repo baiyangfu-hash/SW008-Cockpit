@@ -20,9 +20,10 @@ from auto_pm.contracts.intake import IntakeClassification
 from auto_pm.contracts.plan_checklist import PlanChecklist, parse_acceptance_check
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PmIntent
 from auto_pm.domain.change.change_service import ChangeService
+from auto_pm.domain.change.decision_service import DecisionService, DecisionValidationError
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler
 from auto_pm.domain.change.path_resolver import find_ledger_file
-from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.personal_planning import personal_project_cabinet
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
 from auto_pm.ui.cli.__main__ import cli
@@ -290,3 +291,104 @@ def test_approval_uses_original_private_ledger(workspace, monkeypatch, entry):
         assert "AUTHORIZED" in result
     assert read_change_pair(root, card) == ("approved", "draft")
     assert not subprocess.check_output(["git", "-C", str(root), "status", "--porcelain"])
+
+
+def revise_card(root, card):
+    return (
+        PmFacadeService(root)
+        .submit_planning_scope_card(
+            card.request_id,
+            scope_paths=card.scope_paths,
+            risks=("new synthetic revision",),
+            non_goals=card.non_goals,
+            execution_grant=card.execution_grant,
+            submitted_by="fixture planner",
+        )
+        .card
+    )
+
+
+def test_reservation_refuses_revised_plan_and_noncanonical_signer_before_writing(workspace):
+    root, _, _ = workspace
+    _, original = prepared_plan(root)
+    store = ContinuityStore(root)
+    reader = PmFacadeService(root)
+    checked_revision, _ = reader._planning_change_for_approval(original, "Synthetic reviewer")
+
+    # Interleave two callers deterministically: the second client submits its revision while
+    # the first is between preflight and reservation. Neither caller here signs a card.
+    latest = revise_card(root, original)
+    evidence = "user-confirmation:synthetic-race-regression"
+    with pytest.raises(ContinuityStoreError, match="重新修订"):
+        store.reserve_planning_draft_decision(
+            original.request_id,
+            original.change_id,
+            original.plan_hash,
+            "Synthetic reviewer",
+            evidence,
+            expected_revision=checked_revision,
+        )
+    for invalid_approver in ("", " Synthetic reviewer "):
+        with pytest.raises(DecisionValidationError, match="规范非空"):
+            DecisionService.validate_planning_approval(invalid_approver, latest.plan_hash, evidence)
+        with pytest.raises(ContinuityStoreError, match="规范非空"):
+            store.reserve_planning_draft_decision(
+                latest.request_id,
+                latest.change_id,
+                latest.plan_hash,
+                invalid_approver,
+                evidence,
+                expected_revision=checked_revision + 1,
+            )
+    assert read_change_pair(root, original) == ("draft", "draft")
+    (record,) = store.list_planning_drafts(PID)
+    assert not record.approved
+    assert record.card_revision == 2
+
+
+def test_replan_during_sdk_approval_preserves_changes_and_can_retry_new_revision(
+    workspace, monkeypatch
+):
+    root, _, pin = workspace
+    _, original = prepared_plan(root)
+    if ApprovalProofService(root).cockpit_readiness().status == "BLOCKED":
+        pytest.skip("Clean Windows exercises the real synthetic signer")
+    facade = PmFacadeService(root)
+    sdk = CockpitClient(root, PID, facade=facade)
+    reserve = facade._store.reserve_planning_draft_decision
+    revised = []
+
+    def interleave(*args, **kwargs):
+        revised.append(revise_card(root, original))
+        return reserve(*args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(facade._store, "reserve_planning_draft_decision", interleave)
+        with pytest.raises(CockpitApiError, match="重新修订"):
+            sdk.approve_plan(original, approver="", approval_evidence_ref="", approval_pin=pin)
+    assert read_change_pair(root, original) == ("draft", "draft")
+    assert not facade.list_planning_drafts(PID)[0].approved
+
+    # A simulated interruption AFTER reservation preserves the exact binding. A fresh client
+    # can finish using the same scope + genuine fixture proof, without touching the shared CHG.
+    with monkeypatch.context() as m:
+        transition = facade._changes.transition_status
+
+        def stop_after_first_transition(*args, **kwargs):
+            transition(*args, **kwargs)
+            raise RuntimeError("simulated stop after first CHG transition")
+
+        m.setattr(facade._changes, "transition_status", stop_after_first_transition)
+        with pytest.raises(RuntimeError, match="simulated stop"):
+            sdk.approve_plan(revised[0], approver="", approval_evidence_ref="", approval_pin=pin)
+    assert read_change_pair(root, original) == ("submitted", "draft")
+    pending = facade._store.get_planning_draft_decision_id(
+        original.request_id, original.change_id, revised[0].plan_hash
+    )
+    with pytest.raises(CockpitApiError):
+        sdk.approve_plan(original, approver="", approval_evidence_ref="", approval_pin=pin)
+    result = CockpitClient(root, PID).approve_plan(
+        revised[0], approver="", approval_evidence_ref="", approval_pin=pin
+    )
+    assert result.decision_id == pending
+    assert read_change_pair(root, original) == ("approved", "draft")

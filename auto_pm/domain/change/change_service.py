@@ -657,6 +657,33 @@ class ChangeService:
                     errors.append(f"[{check_id}] {r.message}: {r.details}")
         return errors
 
+    def _require_approval_scope(self, change_number: str, file_path: str, content: str) -> None:
+        # CHG-SCPT-2026-753: formal approvals must cover their implementation card and handoff journal.
+        missing = missing_process_scope(self._editor.read_files(content) or [], file_path, self.workspace_root)
+        if missing:
+            raise TransitionGuardError(
+                f"变更单 {change_number} 的 §5.1 涉及文件/交付物未覆盖流程产物目录：{'、'.join(missing)}。"
+                "正式单的实施卡与交接记录必然写进这些目录，不列进批准范围会在合并时被拦；"
+                "先用 change edit --file 补列这两条目录（change edit 会自动补齐），再批准"
+            )
+
+    def check_planning_approval_steps(
+        self, change: ChangeRequest, steps: tuple[str, ...], *, approver: str, comment: str
+    ) -> None:
+        """Check each review step before reserving a Decision or modifying the change document."""
+        path = self._locator.find_change_file(change.change_number, project_id=change.project_id, require_unique=True)
+        if not path:
+            raise TransitionGuardError("范围卡的变更单文件不存在")
+        content, _ = read_file_snapshot(path)
+        if not content:
+            raise TransitionGuardError("范围卡的变更单文件无法读取")
+        self._require_approval_scope(change.change_number, path, content)
+        current: str = change.status
+        for target in steps:
+            validate_status_transition(current, target)
+            self._guard.check(change, target, approver, comment)
+            current = target
+
     def transition_status(
         self,
         change_number: str,
@@ -703,16 +730,7 @@ class ChangeService:
             raise
 
         if new_status in _APPROVED_STATUSES:
-            # CHG-SCPT-2026-753: approving freezes §5.1 (D-154) and the merge whitelist reads it, but the formal route
-            # must still write the implementation card and the handoff journal into the project's process directories.
-            # Refuse here (before any write) instead of letting the merge discover the gap after the audit.
-            missing = missing_process_scope(self._editor.read_files(content) or [], file_path, self.workspace_root)
-            if missing:
-                raise TransitionGuardError(
-                    f"变更单 {change_number} 的 §5.1 涉及文件/交付物未覆盖流程产物目录：{'、'.join(missing)}。"
-                    "正式单的实施卡与交接记录必然写进这些目录，不列进批准范围会在合并时被拦；"
-                    "先用 change edit --file 补列这两条目录（change edit 会自动补齐），再批准"
-                )
+            self._require_approval_scope(change_number, file_path, content)
 
         today = datetime.date.today().isoformat()
 

@@ -1906,6 +1906,8 @@ class ContinuityStore:
         plan_hash: str,
         approver: str,
         approval_evidence_ref: str,
+        *,
+        expected_revision: int | None = None,
     ) -> str:
         """Reserve one immutable Decision identity for one exact human approval."""
 
@@ -1916,6 +1918,20 @@ class ContinuityStore:
             raise ContinuityStoreError("Planning Decision 绑定字段必须是规范非空字符串")
         now = self._utc_now()
         with self._transaction() as conn:
+            # Planning submissions use this same write lock and cannot replace a reserved approval.
+            # Revision zero is for legacy drafts that have never submitted a versioned card.
+            latest = None
+            if self._table_exists(conn, "planning_scope_cards"):
+                latest = conn.execute(
+                    "SELECT revision, plan_hash FROM planning_scope_cards WHERE request_id=? "
+                    "ORDER BY revision DESC LIMIT 1",
+                    (request_id,),
+                ).fetchone()
+            latest_revision = int(latest["revision"]) if latest is not None else 0
+            if (expected_revision is not None and latest_revision != expected_revision) or (
+                latest is not None and not hmac.compare_digest(str(latest["plan_hash"]), plan_hash)
+            ):
+                raise ContinuityStoreError("范围卡已重新修订，请核对最新版本后再批准")
             bound_change = conn.execute(
                 "SELECT change_id FROM planning_draft_chg_bindings WHERE request_id=?",
                 (request_id,),
