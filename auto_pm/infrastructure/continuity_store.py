@@ -3518,7 +3518,9 @@ class ContinuityStore:
                         raise ContinuityStoreError("个人微任务仓库与当前任务及个人账本不匹配")
                 elif not any(
                     target.is_relative_to((base / ".auto-pm" / "microtasks").resolve())
-                    for base in (self.workspace_root, Path(receipt.worktree_path))
+                    or (target.parent == (base / ".auto-pm" / "m").resolve()
+                        and target == microtask_repository_path(base, plan.operation_id))
+                    for base in (Path(receipt.worktree_path), self.workspace_root)
                 ):
                     raise ContinuityStoreError("MicrotaskPlan repository_path 越界")
                 self._append_event(

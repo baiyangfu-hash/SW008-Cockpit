@@ -502,4 +502,4 @@ class MissionSwitchService:
         except (OSError, subprocess.SubprocessError):
             return None
         text = result.stdout.strip()
-        return int(text) if result.returncode == 0 and text.isdigit() else None
+        return int(text) if result.returncode == 0 and not result.stderr.strip() and text.isdigit() else None

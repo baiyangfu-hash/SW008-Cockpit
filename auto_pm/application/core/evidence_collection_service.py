@@ -37,7 +37,8 @@ from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
     governed_worktree_snapshot,
 )
-from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths, run_git_bounded_text
+from auto_pm.infrastructure.job_environment import without_credentials
 
 if TYPE_CHECKING:
     from auto_pm.application.core.docs_checkpoint import DocsQualityReceipt
@@ -1154,7 +1155,8 @@ class EvidenceCollectionService:
                 output_digest=hashlib.sha256(target_error.encode("utf-8")).hexdigest(),
                 output_summary=target_error,
             )
-        environment = os.environ.copy()
+        environment = without_credentials(os.environ)
+        enable_windows_git_longpaths(environment)
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTEST_ADDOPTS"] = ""
         try:

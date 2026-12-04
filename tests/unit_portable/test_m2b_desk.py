@@ -56,8 +56,10 @@ def test_deep_tracked_path_is_visible_to_git_facts_and_verification(tmp_path, mo
     path = root.joinpath(*([part] * 6), "工程记录.txt")
     assert len(str(path)) > 260
     path.parent.mkdir(parents=True)
+    # This fixture compares a tracked file's exact bytes on every platform.
+    (root / ".gitattributes").write_bytes(b"*.txt -text\n")
     path.write_bytes(b"baseline\n")
-    git("add", "--", path.relative_to(root).as_posix())
+    git("add", "--", ".gitattributes", path.relative_to(root).as_posix())
     git("-c", "user.name=Synthetic", "-c", "user.email=example@example.invalid", "commit", "-qm", "Fixture")
     path.write_bytes(b"candidate\n")
     relative = path.relative_to(root).as_posix()
@@ -93,6 +95,56 @@ def test_old_single_model_card_keeps_original_hash_payload():
                                              "required_worktree_mode": "ISOLATED", "declared_dirty_paths": []}
     with pytest.raises(ValueError):
         PlanningExecutionGrant(adapter="codex", approved_model="model-previous", allowed_providers=("gemini",))
+
+
+def test_microtask_discovery_budget_preserves_existing_operation(tmp_path, monkeypatch):
+    from pathlib import PureWindowsPath
+
+    from auto_pm.application.core.execution_microtask_service import ExecutionMicrotaskService
+    from auto_pm.infrastructure import personal_planning
+
+    base = tmp_path / "Private"
+    # Reproduce the recorded focus job's 198-unit private ledger root, including its structural depth.
+    padding = 198 - len(str(base).encode("utf-16-le")) // 2 - 1
+    if padding > 0:
+        base /= "p" * padding
+    base.mkdir(parents=True)
+    root = tmp_path / "工程"
+    root.mkdir()
+    monkeypatch.setattr(personal_planning, "personal_state_root", lambda _root: base)
+    fits = personal_planning._fits_microtask_discovery
+    monkeypatch.setattr(personal_planning, "_fits_microtask_discovery", lambda p: fits(PureWindowsPath(p)))
+    operation = "synthetic-microtask"
+    original = base / ".auto-pm/microtasks" / hashlib.sha256(operation.encode()).hexdigest()[:24]
+    compact = personal_planning.microtask_repository_path(root, operation)
+    assert not fits(PureWindowsPath(original)) and fits(PureWindowsPath(compact))
+    assert compact.parent == base / "m"
+    assert personal_planning.microtask_repository_path(root, operation, recorded=str(original)) == original
+    assert personal_planning.microtask_repository_path(root, operation, recorded=str(compact)) == compact
+    with pytest.raises(ValueError, match="原操作号"):
+        personal_planning.microtask_repository_path(root, "another-operation", recorded=str(compact))
+    compact.mkdir(parents=True)
+    git = ExecutionMicrotaskService._git_text
+    git(compact, "init", "--initial-branch=main")
+    git(compact, "config", "core.autocrlf", "false")
+    assert git(compact, "config", "--local", "--get", "core.autocrlf") == "false"
+    assert not original.exists()
+
+
+def test_quality_child_git_environment_and_credential_isolation(tmp_path, monkeypatch):
+    import sys
+
+    from auto_pm.application.core.evidence_collection_service import EvidenceCollectionService
+
+    monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", "synthetic-key-location")
+    monkeypatch.setenv("AUTO_PM_EXECUTION_LEASE_TOKEN", "synthetic-token")
+    script = (
+        "import os, subprocess;"
+        "assert 'AUTO_PM_DESK_CREDENTIAL_FILE' not in os.environ and 'AUTO_PM_EXECUTION_LEASE_TOKEN' not in os.environ;"
+        "assert os.name != 'nt' or subprocess.check_output(['git','config','--bool','--get','core.longpaths']).strip() == b'true'"
+    )
+    result = EvidenceCollectionService._run_quality_gate("environment", (sys.executable, "-I", "-c", script), tmp_path, None)
+    assert result.exit_code == 0, result.output_summary
 
 
 def test_locked_session_observes_registration_and_rotation_in_same_transaction(tmp_path, monkeypatch):

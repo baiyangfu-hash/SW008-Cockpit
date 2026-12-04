@@ -23,8 +23,13 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import IO, Any
 
 from auto_pm.contracts.execution_adapter import ExecutionStartEvidence
+from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.executable_lookup import find_on_path, windows_path_extensions
-from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
+from auto_pm.infrastructure.git_timeout import (
+    enable_windows_git_longpaths,
+    run_git_bounded_strict_text,
+)
+from auto_pm.infrastructure.job_environment import without_credentials
 
 ISOLATION_MARKER = ".codex-microtask.json"
 ISOLATION_SCHEMA_VERSION = "codex-microtask.v1"
@@ -252,9 +257,10 @@ class LocalCodexExecutor:
         stdout_capture = _BoundedCapture(request.output_limit_bytes)
         stderr_capture = _BoundedCapture(request.output_limit_bytes)
         try:
-            child_environment = os.environ.copy()
+            child_environment = without_credentials(os.environ)
             for key in request.excluded_environment_keys:
                 child_environment.pop(key, None)
+            enable_windows_git_longpaths(child_environment)
             process = subprocess.Popen(
                 validated.command,
                 cwd=validated.repository,
@@ -587,10 +593,11 @@ class LocalCodexExecutor:
                 where=repository,
                 capture_output=True,
                 check=False,
+                env=clean_git_environment(),
             )
         except OSError as error:
             raise LocalExecutionError("Git validation could not be completed") from error
-        if result.returncode != 0:
+        if result.returncode != 0 or result.stderr.strip():
             raise LocalExecutionError(f"Git validation failed: {' '.join(arguments[:2])}")
         return result.stdout
 

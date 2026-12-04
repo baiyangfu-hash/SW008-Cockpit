@@ -35,7 +35,7 @@ suite, report = sys.argv[1:]
 if Path(suite).is_dir():
     # Local imports between disposable fixtures. Product imports still use the installed wheel.
     sys.path.append(str(Path(suite).resolve()))
-status = pytest.main(["-q", "-ra", "--import-mode=importlib", "--junitxml", report, suite])
+status = pytest.main(["-q", "-ra", "--durations=8", "--import-mode=importlib", "--junitxml", report, suite])
 if status:
     sys.exit(status)
 cases = ET.parse(report).findall(".//testcase")
@@ -299,7 +299,7 @@ def main() -> int:
                 stage("08-project-data-protection", [
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
-                ], 480)
+                ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
                 quality_suite = trial / "test_m2c_quality.py"
                 quality_suite.write_bytes((source / "tests/unit_portable" / quality_suite.name).read_bytes())
                 stage("08-quality-outcomes", [
