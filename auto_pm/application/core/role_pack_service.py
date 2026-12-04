@@ -44,6 +44,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from auto_pm.domain.spec.core.vault import (
+    SpecVault,
+    SpecVaultError,
+    read_vault_registry,
+    resolve_spec_vault,
+    validate_vault_document,
+)
+
 ROLE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
 ROLES_DIRNAME = "roles"
 SHARED_DIR = "shared"
@@ -81,7 +89,6 @@ PLACEHOLDER = re.compile(r"<[^<>]*>")
 CJK = re.compile(r"[\u4e00-\u9fff]")
 # Workspace files whose rules a pack may point at but never repeat (RP-010), besides every pack's legacy.source.
 MASTER_RELPATHS = ("AGENTS.md", "CLAUDE.md")
-SPEC_REGISTRY_RELPATH = "00_Obsidian_Base全局规范文件仓库/spec_registry.json"
 # Only pointers that start like a relative path are followed; bare file names in prose are not.
 MD_POINTER = re.compile(r"(?:\.\./|\./|refs/)[\w./\-]+\.md")
 
@@ -231,7 +238,16 @@ class RolePackService:
     def check(self) -> RoleCheckResult:
         """Run every check on every pack and collect the findings."""
         result = RoleCheckResult()
-        spec_ids = self._load_spec_ids()
+        vault = None
+        specs: dict[str, Any] = {}
+        registry_error = "未指定工作区"
+        if self.workspace_root is not None:
+            try:
+                vault = resolve_spec_vault(self.workspace_root)
+                specs = read_vault_registry(vault)["specs"]
+                registry_error = ""
+            except SpecVaultError as error:
+                registry_error = str(error)
         claimed: dict[str, str] = {}
         if not self.role_dirs():
             # An empty library must not pass: that would be the same silent pass as a mistyped path.
@@ -243,7 +259,7 @@ class RolePackService:
                 continue
             self._check_identity(pack, config, result)
             self._check_legacy_names(pack, config, claimed, result)
-            self._check_specs(pack, config, spec_ids, result)
+            self._check_specs(pack, config, vault, specs, registry_error, result)
             self._check_pointers(pack, result)
             self._check_encoding(pack, result)
             self._check_pointer_to_master(pack, config, result)
@@ -384,31 +400,24 @@ class RolePackService:
             else:
                 claimed[name] = pack.name
 
-    def _load_spec_ids(self) -> set[str] | None:
-        """Spec ids from the registry, or None when the workspace or the registry is not there."""
-        if self.workspace_root is None:
-            return None
-        registry = self.workspace_root / SPEC_REGISTRY_RELPATH
-        if not registry.is_file():
-            return None
-        try:
-            specs = json.loads(_read(registry)).get("specs", {})
-        except (json.JSONDecodeError, AttributeError):
-            return None
-        return set(specs) if isinstance(specs, dict) else None
-
     def _check_specs(
-        self, pack: Path, config: dict[str, Any], spec_ids: set[str] | None, result: RoleCheckResult
+        self, pack: Path, config: dict[str, Any], vault: SpecVault | None, specs: dict[str, Any],
+        registry_error: str, result: RoleCheckResult,
     ) -> None:
-        """RP-006: every spec the pack tells the agent to read exists in the registry."""
+        """RP-006: check required spec IDs and the documents they name in a selected vault."""
         required = config.get("required_specs", [])
-        if spec_ids is None:
+        if registry_error:
             if required:
-                self._add(result, "RP-006", pack.name, "找不到 spec_registry.json，规范编号未核对", UNVERIFIED)
+                self._add(result, "RP-006", pack.name, f"未核对所需规范 {required}：{registry_error}", UNVERIFIED)
             return
         for spec_id in required:
-            if spec_id not in spec_ids:
+            if not isinstance(spec_id, str) or spec_id not in specs:
                 self._add(result, "RP-006", pack.name, f"规范 {spec_id} 不在 spec_registry.json 里")
+            elif vault is not None and vault.bound:
+                try:
+                    validate_vault_document(vault, spec_id, specs[spec_id])
+                except SpecVaultError as error:
+                    self._add(result, "RP-006", pack.name, str(error))
 
     def _check_pointers(self, pack: Path, result: RoleCheckResult) -> None:
         """RP-007: relative ``.md`` pointers in SKILL.md and refs/ resolve and stay inside roles/."""

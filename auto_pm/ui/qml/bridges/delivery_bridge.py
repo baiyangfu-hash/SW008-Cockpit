@@ -60,7 +60,8 @@ class DeliveryBridge(QObject):
             res = self._facade.get_spec_report()
             if res.success and res.payload:
                 return asdict(res.payload)
-        return {}
+            return {"success": False, "message": res.message}
+        return {"success": False, "message": "规范报告服务未初始化"}
 
     @Slot(result="QVariant")
     def getScanReport(self) -> dict[str, Any]:

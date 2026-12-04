@@ -5,11 +5,12 @@ from __future__ import annotations
 from datetime import datetime
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Final, Literal, Self
+from typing import Any, Final, Literal, Self
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer, model_validator
 
 from auto_pm.contracts.continuity import WorkKind
+from auto_pm.contracts.desk_grant import omit_empty_desk_fields, validate_desk_grant
 from auto_pm.contracts.execution_adapter import ExecutionAdapterKind, WorktreeMode
 from auto_pm.contracts.user_evidence import user_evidence_problem as user_evidence_problem
 
@@ -90,6 +91,8 @@ class InternalRoutingPolicy(BaseModel):
     allow_business_line_reroute: bool = False
     allowed_execution_adapters: frozenset[ExecutionAdapterKind] = Field(default_factory=frozenset)
     approved_model: str = ""
+    allowed_providers: tuple[str, ...] = ()
+    prerequisite_work_ids: tuple[str, ...] = ()
     required_worktree_mode: WorktreeMode = WorktreeMode.CURRENT
     declared_dirty_paths: tuple[str, ...] = ()
     max_parallel_runs: int = Field(default=1, ge=1, le=8)
@@ -98,6 +101,10 @@ class InternalRoutingPolicy(BaseModel):
     same_subject_project_only: Literal[True] = True
     within_scope_paths_only: Literal[True] = True
 
+    @model_serializer(mode="wrap")
+    def _serialize_routing(self, handler: SerializerFunctionWrapHandler) -> Any:
+        return omit_empty_desk_fields(handler(self))
+
     @property
     def auto_repair_enabled(self) -> bool:
         """Return true only for an explicitly bounded retry budget."""
@@ -105,6 +112,12 @@ class InternalRoutingPolicy(BaseModel):
 
     @model_validator(mode="after")
     def _validate_repair_budget(self) -> Self:
+        validate_desk_grant(self.allowed_providers, self.prerequisite_work_ids)
+        if self.allowed_providers and (
+            self.allowed_execution_adapters != {ExecutionAdapterKind.MANUAL} or self.approved_model != "manual"
+            or self.required_worktree_mode != WorktreeMode.ISOLATED
+        ):
+            raise ValueError("指定主办的工单必须在隔离工位通过 manual 领取")
         if bool(self.max_auto_repair_attempts) != bool(self.max_auto_repair_seconds):
             raise ValueError("auto repair attempts and seconds must be enabled together")
         if self.approved_model and (

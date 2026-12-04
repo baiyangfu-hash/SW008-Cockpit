@@ -213,10 +213,8 @@ class MissionService:
             "required_worktree_mode",
             "declared_dirty_paths",
         }
-        if not isinstance(grant, dict) or set(grant) not in (
-            base_grant_keys,
-            base_grant_keys | {"plan_checklist"},
-        ):
+        optional = {"plan_checklist", "allowed_providers", "prerequisite_work_ids"}
+        if not isinstance(grant, dict) or not base_grant_keys <= grant.keys() <= base_grant_keys | optional:
             raise MissionServiceError("Decision execution_grant schema 不精确")
         try:
             adapter_raw = grant["adapter"]
@@ -284,6 +282,8 @@ class MissionService:
                 allow_execution_branch_changes=True,
                 allowed_execution_adapters=frozenset({adapter}),
                 approved_model=approved_model,
+                allowed_providers=grant.get("allowed_providers", ()),
+                prerequisite_work_ids=grant.get("prerequisite_work_ids", ()),
                 required_worktree_mode=worktree_mode,
                 declared_dirty_paths=declared_dirty_paths,
             ),
@@ -325,6 +325,7 @@ class MissionService:
         root_work_id: str | None,
         idempotency_key: str,
         acceptance_evidence: str = "",
+        focus_pin: str = "",
     ) -> Mission:
         """Apply one legal transition.
 
@@ -354,6 +355,12 @@ class MissionService:
                     "搁着和拿回只能走 park/unpark：它们在同一个事务里记断点、摘牌或发新租约"
                 )
             if new_state is MissionState.ACTIVE:
+                if current.authority.routing.allowed_providers:
+                    from auto_pm.application.core.desk_access import owner_proof
+                    try:
+                        owner_proof(self._store.workspace_root, pin=focus_pin, purpose="desk-focus", subject=mission_id)
+                    except RuntimeError as error:
+                        raise MissionServiceError(str(error)) from error
                 self._assert_no_other_active(current)
             self._assert_authority_is_current(
                 current.authority,

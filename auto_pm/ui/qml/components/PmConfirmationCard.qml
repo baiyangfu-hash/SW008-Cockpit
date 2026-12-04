@@ -84,6 +84,7 @@ Rectangle {
 
         PrimaryButton {
             visible: card && card.user_action === "CONFIRM_START"
+            objectName: "startMissionButton"
             text: "确认开始"
             loading: root.busy
             Layout.alignment: Qt.AlignRight

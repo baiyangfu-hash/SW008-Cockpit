@@ -419,6 +419,8 @@ def _dry_run_plan(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     plan_checklist: PlanChecklist,
     classification: IntakeClassification,
@@ -444,6 +446,8 @@ def _dry_run_plan(
             execution_grant=PlanningExecutionGrant(
                 adapter=ExecutionAdapterKind(cast(str, adapter)),
                 approved_model=approved_model,
+                allowed_providers=allowed_providers,
+                prerequisite_work_ids=prerequisite_work_ids,
                 declared_dirty_paths=declared_dirty_paths,
                 plan_checklist=plan_checklist,
             ),
@@ -575,6 +579,8 @@ def _submit_scope_card(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     plan_checklist: PlanChecklist,
     submitted_by: str,
@@ -603,6 +609,8 @@ def _submit_scope_card(
             execution_grant=PlanningExecutionGrant(
                 adapter=ExecutionAdapterKind(cast(str, adapter)),
                 approved_model=approved_model,
+                allowed_providers=allowed_providers,
+                prerequisite_work_ids=prerequisite_work_ids,
                 declared_dirty_paths=declared_dirty_paths,
                 plan_checklist=plan_checklist,
             ),
@@ -648,6 +656,8 @@ def _emit_plan_approval(card: PlanningScopeCard, work_state: str) -> None:
     default=None,
     help="【必填】执行端",
 )
+@click.option("--allowed-provider", "allowed_providers", multiple=True, help="允许领取此单的已登记主办，可重复。默认采用手动模式")
+@click.option("--requires-work", "prerequisite_work_ids", multiple=True, help="须在领单前完成的同项目 Work，可重复")
 @click.option("--approved-model", default="", help="【必填】批准使用的模型")
 @click.option(
     "--declared-dirty",
@@ -676,6 +686,8 @@ def plan_pm(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     submitted_by: str,
     dry_run: bool,
@@ -695,7 +707,12 @@ def plan_pm(
     （例如驾驶舱保存的草稿）起草并持久化范围卡。新需求必须分类（--kind 或 --inbox-id）。
     标【必填】的参数缺一个就拒绝并一次列全缺了哪些；带 --mission-id（兼容旧入口）时都不用填。
     """
+    if allowed_providers:
+        adapter = adapter or "manual"
+        approved_model = approved_model or "manual"
     new_values = (
+        allowed_providers,
+        prerequisite_work_ids,
         project_id,
         request_id,
         objective,
@@ -771,6 +788,8 @@ def plan_pm(
             non_goals=non_goals,
             adapter=adapter,
             approved_model=approved_model,
+            allowed_providers=allowed_providers,
+            prerequisite_work_ids=prerequisite_work_ids,
             declared_dirty_paths=declared_dirty_paths,
             plan_checklist=_plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx),
             classification=classification,
@@ -788,6 +807,8 @@ def plan_pm(
         non_goals=non_goals,
         adapter=adapter,
         approved_model=approved_model,
+        allowed_providers=allowed_providers,
+        prerequisite_work_ids=prerequisite_work_ids,
         declared_dirty_paths=declared_dirty_paths,
         plan_checklist=_plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx),
         submitted_by=submitted_by,

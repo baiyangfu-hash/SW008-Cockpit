@@ -15,6 +15,8 @@ def readback(directory: Path, expected_commit: str) -> None:
     wheel = read("wheel-acceptance.json")
     desktop = read("acceptance/report.json")
     sharing = read("acceptance/sharing.json")
+    desk = read("acceptance/agent-desk.json")
+    assert desk == {"authenticated_handoff": True, "unknown_order_refused": True, "checks_receive_credential": False}
     archive = directory / "SW008-Cockpit-Windows-x64.zip"
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()

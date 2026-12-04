@@ -22,12 +22,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from auto_pm.domain.spec.core.checker_base import CheckResult, Severity
+from auto_pm.domain.spec.core.config import WorkspaceConfig
 from auto_pm.domain.spec.core.registry import SpecInfo
 from auto_pm.domain.spec.services.fix_svc import FixResult
 from auto_pm.domain.spec.services.frontmatter_svc import FrontmatterItem
 
 if TYPE_CHECKING:
-    from auto_pm.domain.spec.core.config import WorkspaceConfig
     from auto_pm.domain.spec.core.registry import SpecRegistry
 
 
@@ -165,7 +165,7 @@ class CompareResultDTO:
 # ── 转换函数 ─────────────────────────────────────────────
 
 
-def to_spec_entry_dto(spec_info: SpecInfo, workspace: Path) -> SpecEntryDTO:
+def to_spec_entry_dto(spec_info: SpecInfo, workspace: Path, config: WorkspaceConfig | None = None) -> SpecEntryDTO:
     """SpecInfo → SpecEntryDTO
 
     Args:
@@ -176,7 +176,10 @@ def to_spec_entry_dto(spec_info: SpecInfo, workspace: Path) -> SpecEntryDTO:
         SpecEntryDTO 不可变条目
     """
     canonical = spec_info.canonical_path or ""
-    file_exists = bool(canonical) and (workspace / canonical).exists()
+    try:
+        file_exists = bool(canonical) and (config or WorkspaceConfig(workspace)).resolve_document(canonical).is_file()
+    except (ValueError, OSError):
+        file_exists = False
     return SpecEntryDTO(
         spec_id=spec_info.spec_id,
         title=spec_info.title,
@@ -415,7 +418,7 @@ class SpecCenterAdapter:
             SpecEntryDTO 列表（按 spec_id 排序）
         """
         specs = self.registry.list_specs(domain=domain) if domain else self.registry.list_specs()
-        return [to_spec_entry_dto(s, self.workspace) for s in specs]
+        return [to_spec_entry_dto(s, self.workspace, self.config) for s in specs]
 
     def read_spec_content(self, spec_id: str) -> str:
         """读取规范文件内容
@@ -428,7 +431,7 @@ class SpecCenterAdapter:
             raise FileNotFoundError(f"未找到规范: {spec_id}")
         if not info.canonical_path:
             raise FileNotFoundError(f"规范 {spec_id} 缺少 canonical_path")
-        path = self.workspace / info.canonical_path
+        path = self.config.resolve_document(info.canonical_path)
         if not path.exists():
             raise FileNotFoundError(f"规范文件不存在: {path}")
         return str(path.read_text(encoding="utf-8"))
@@ -532,8 +535,8 @@ class SpecCenterAdapter:
         if not right_info.canonical_path:
             raise FileNotFoundError(f"规范 {right_spec_id} 缺少 canonical_path")
 
-        left_path = self.workspace / left_info.canonical_path
-        right_path = self.workspace / right_info.canonical_path
+        left_path = self.config.resolve_document(left_info.canonical_path)
+        right_path = self.config.resolve_document(right_info.canonical_path)
         if not left_path.exists():
             raise FileNotFoundError(f"规范文件不存在: {left_path}")
         if not right_path.exists():

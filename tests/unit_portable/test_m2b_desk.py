@@ -1,0 +1,182 @@
+"""One real manual order, using disposable local Git, private credentials and CLI/SDK sessions."""
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from auto_pm.api import CockpitClient
+from auto_pm.application.core.agent_registry import AgentRegistryService
+from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.desk_access import DeskCredentialStore
+from auto_pm.application.core.mission_switch_service import MissionSwitchService
+from auto_pm.application.core.pm_facade_service import PmFacadeService
+from auto_pm.application.core.worktree_policy_service import (
+    WorktreePolicyError,
+    WorktreePolicyService,
+)
+from auto_pm.contracts.execution_adapter import ExecutionAdapterKind
+from auto_pm.contracts.pm_facade import PlanningExecutionGrant
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.ui.cli.__main__ import cli
+
+PID = "SW-2099-086"
+PROJECT = PID + "_Fixture"
+PIN = "desk-synthetic-owner-2099"
+
+
+def test_old_single_model_card_keeps_original_hash_payload():
+    grant = PlanningExecutionGrant(adapter=ExecutionAdapterKind.CODEX, approved_model="model-previous")
+    assert grant.model_dump(mode="json") == {"adapter": "codex", "approved_model": "model-previous",
+                                             "required_worktree_mode": "ISOLATED", "declared_dirty_paths": []}
+    with pytest.raises(ValueError):
+        PlanningExecutionGrant(adapter="codex", approved_model="model-previous", allowed_providers=("gemini",))
+
+
+def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_path, monkeypatch):
+    # The hosted runner and the managed Linux verification use independent temp volumes.
+    root = tmp_path / "shop"
+    root.mkdir()
+    for k in list(os.environ):
+        if k.startswith("CODEX_") or k in {"AUTO_PM_AGENT", "AI_AGENT", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT",
+                                            "GEMINI_CLI", "GEMINI_CLI_SESSION_ID"}:
+            monkeypatch.delenv(k, raising=False)
+    for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+        monkeypatch.setenv(key, str(tmp_path / "profile"))
+    def git(*args):
+        return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+    def put(name, value):
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+
+    git("init", "-q")
+    git("config", "user.name", "Synthetic")
+    git("config", "user.email", "synthetic@example.invalid")
+    put(".gitignore", ".auto-pm/\n__pycache__/\n.pytest_cache/\n")
+    put(f"{PROJECT}/.copier-answers.yml", {"project_id": PID, "project_name": "Desk fixture",
+                                          "stack": "python", "business_line": "SW"})
+    put(f"{PROJECT}/pyproject.toml", '[project]\nname="fixture"\nversion="0.0.1"\n')
+    put(f"{PROJECT}/a.py", "VALUE = 0\n")
+    put(f"{PROJECT}/b.py", "VALUE = 0\n")
+    put(f"{PROJECT}/c.py", "VALUE = 0\n")
+    put(f"{PROJECT}/d.py", "VALUE = 0\n")
+    put(f"{PROJECT}/test_value.py", 'from b import VALUE\n\n\ndef test_value():\n    assert VALUE == 1\n')
+    put("SYS-2026-001_WorkspaceGovernance/workspace_registry.json", {"schema_version": "workspace-registry.v1",
+        "projects": [{"project_id": PID, "project_root": PROJECT, "development_root": PROJECT}]})
+    vault = "00_Obsidian_Base全局规范文件仓库/"
+    put(vault + "S.md", "# Synthetic Python Spec\n")
+    put(vault + "spec_registry.json", {"specs": {"TEST-001": {"domain": "python", "lifecycle": "stable",
+                                   "version": "1.0.0", "canonical_path": vault + "S.md"}}})
+    ApprovalProofService(root).write_working_keys([make_key("Owner", PIN, n=1024)])
+    git("add", ".")
+    git("commit", "-qm", "Synthetic desk governance")
+    store = ContinuityStore(root)
+    store.initialize("2026-01-01T00:00:00Z", "fixture")
+    AgentRegistryService(root).register("gemini")
+    credentials = {}
+    for provider in ("gemini", "claude"):
+        credentials[provider] = tmp_path / f"{provider}.key"
+        DeskCredentialStore(root).issue_to_file(provider, pin=PIN, destination=credentials[provider])
+
+    runner = CliRunner()
+    def cmd(*args, ok=True):
+        r = runner.invoke(cli, ["-w", str(root), *args], catch_exceptions=False)
+        assert (r.exit_code == 0) == ok, r.output
+        return json.loads(r.output)
+    def sign(request, name, *extra):
+        path = f"{PROJECT}/{name}.py"
+        if name == "b":
+            extra = ("--scope", f"{PROJECT}/test_value.py", *extra)
+        draft = cmd("pm", "plan", "--project-id", PID, "--request-id", request, "--objective", "Record fixture value",
+                    "--acceptance", "review fixture value", "--kind", "iteration", "--scope", path, "--declared-dirty", path,
+                    "--risk", "wrong synthetic value", "--non-goal", "external hardware", "--allowed-provider", "gemini",
+                    "--original-request", "Record fixture value", "--safety-circuit", "否", "--check",
+                    "git -C {worktree} diff --check => 0", "--rollback", "restore baseline fixture", *extra)
+        return PmFacadeService(root).approve_pending_planning_scope_card(
+            request, expected_plan_hash=draft["plan_hash"], approver="", approval_evidence_ref="", approval_pin=PIN)
+    def login(actor=None, key=None):
+        if not actor:
+            monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
+            monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
+            return
+        monkeypatch.setenv("AUTO_PM_AGENT", actor)
+        monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(credentials[key or actor]))
+    def desk(request, action, ok=True):
+        return cmd("agent", "desk", action, "--project-id", PID, "--request-id", request, ok=ok)
+    def focus(mission):
+        return MissionSwitchService(root).switch(
+            project_id=PID, to_mission_id=mission, reason="Owner chose this order", summary="Save active progress",
+            as_owner="", approval_evidence_ref="", approval_pin=PIN)
+
+    req_a, req_b = "REQ-M2B-ALPHA", "REQ-M2B-BETA"
+    first = sign(req_a, "a")
+    focus(first.mission_id)
+    login("gemini")
+    start_a = desk(req_a, "claim")
+    assert start_a["run_id"]
+    login()
+    second = sign(req_b, "b")
+    assert not store.list_runs(second.work_id, include_terminal=True)
+    assert store.get_mission(first.mission_id).state.value == "ACTIVE"
+    dependent = sign("REQ-M2B-DEPENDENT", "c", "--requires-work", first.work_id)
+    with pytest.raises(RuntimeError, match="前置 Work"):
+        focus(dependent.mission_id)
+    assert store.get_mission(first.mission_id).state.value == "ACTIVE"
+    login("gemini")
+    blocked = desk("REQ-M2B-DEPENDENT", "orient")
+    assert blocked["next_action"] == "WAIT_FOR_DEPENDENCIES"
+    assert blocked["pending_dependencies"][0]["work_id"] == first.work_id
+    assert not desk("REQ-M2B-DEPENDENT", "claim", ok=False)["ok"]
+    assert not desk(req_b, "claim", ok=False)["ok"]
+    login()
+    focus(second.mission_id)
+    assert store.get_mission(first.mission_id).state.value == "PARKED"
+    assert store.get_open_park(first.mission_id).run_id == start_a["run_id"]
+    unused = sign("REQ-M2B-UNUSED", "d")
+    focus(unused.mission_id)
+    assert store.get_mission(second.mission_id).state.value == "AWAITING_APPROVAL"
+    assert not store.list_runs(second.work_id, include_terminal=True)
+    focus(second.mission_id)
+    login("claude")
+    assert not desk(req_b, "claim", ok=False)["ok"]
+    login("gemini", "claude")
+    assert not desk(req_b, "claim", ok=False)["ok"]
+    assert not store.list_runs(second.work_id, include_terminal=True)
+    login("gemini")
+    # Interrupt after the intent is durable, before the workstation and Run exist.
+    with monkeypatch.context() as interrupted:
+        def stop_allocation(self, plan):
+            raise WorktreePolicyError("模拟工位建立前中断")
+        interrupted.setattr(WorktreePolicyService, "materialize", stop_allocation)
+        assert "模拟工位建立前中断" in desk(req_b, "claim", ok=False)["reason"]
+    initial = store.get_execution_intent("desk:" + second.mission_id)
+    assert initial and not store.list_runs(second.work_id, include_terminal=True)
+    assert not Path(initial.receipt.worktree_path).exists()
+    item = desk(req_b, "claim")
+    assert (item["run_id"], item["workstation"]) == (initial.receipt.run_id, initial.receipt.worktree_path)
+    expected_spec = (root / vault / "S.md").read_bytes().decode("utf-8")
+    assert item["specifications"][0]["text"] == expected_spec
+    assert expected_spec.splitlines() == ["# Synthetic Python Spec"]
+    station = Path(item["workstation"])
+    assert station != root and station.is_dir()
+    (station / PROJECT / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (station / PROJECT / "outside.md").write_text("outside declared manifest", encoding="utf-8")
+    assert not desk(req_b, "submit", ok=False)["ok"]
+    (station / PROJECT / "outside.md").unlink()
+    replay = CockpitClient(root, PID).agent_desk("orient", request_id=req_b)
+    assert (replay["run_id"], replay["work_id"], replay["mission_id"]) == (item["run_id"], second.work_id, second.mission_id)
+    assert desk(req_b, "claim")["workstation"] == str(station)
+    assert len(store.list_runs(second.work_id, include_terminal=True)) == 1
+    (station / PROJECT / "b.py").write_text("VALUE = 2\n", encoding="utf-8")
+    denied = desk(req_b, "submit", ok=False)
+    assert "独立品控拒绝" in denied["reason"]
+    (station / PROJECT / "b.py").write_text("VALUE = 1\n", encoding="utf-8")
+    receipt = desk(req_b, "submit")
+    assert receipt["mission_state"] == "ACCEPTANCE_PENDING" and receipt["checkpoint_id"]
+    assert desk(req_b, "submit")["checkpoint_id"] == receipt["checkpoint_id"]
+    assert (root / PROJECT / "b.py").read_text() == "VALUE = 0\n"
+    assert "lease_token" not in json.dumps(receipt)

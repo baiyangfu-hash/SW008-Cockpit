@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import subprocess
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +40,7 @@ from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
     governed_worktree_snapshot,
 )
+from auto_pm.infrastructure.studio_guard import studio_write
 
 _LIVE_RUN_STATES = frozenset({RunState.READY, RunState.RUNNING, RunState.BLOCKED, RunState.PENDING, RunState.VERIFYING})
 NO_APPROVAL_HINT = "请让用户说一句先干哪张（--approval-evidence-ref 填用户原话所在的位置）"
@@ -129,7 +131,25 @@ class MissionSwitchService:
         With a committed approver PIN (gap 9) the user's words are the PIN: an agent alone can only put a card into "等你".
         """
 
-        if approval_evidence_ref.strip() or approval_pin:
+        try:
+            mission = self._store.get_mission(mission_id)
+        except ContinuityStoreError as error:
+            raise MissionSwitchError(str(error)) from error
+        if mission.authority.routing.allowed_providers:
+            from auto_pm.application.core.desk_access import DeskCredentialStore, owner_proof
+
+            try:
+                if approval_evidence_ref.strip() or approval_pin:
+                    approval_evidence_ref = owner_proof(
+                        self._root, pin=approval_pin, purpose="desk-park", subject=mission_id
+                    ).evidence_ref
+                else:
+                    actor, _ = DeskCredentialStore(self._root).session()
+                    if self._live_run(mission).executor_id != f"manual:{actor}":
+                        raise MissionSwitchError("只允许原主办报告自己的停工断点")
+            except (RuntimeError, ValueError) as error:
+                raise MissionSwitchError(str(error)) from error
+        elif approval_evidence_ref.strip() or approval_pin:
             approval_evidence_ref = self._user_evidence(approval_pin, approval_evidence_ref, "park", mission_id)
         return self._park(
             mission_id=mission_id,
@@ -150,13 +170,16 @@ class MissionSwitchService:
             raise MissionSwitchError(str(error)) from error
 
     def _park(
-        self, *, mission_id: str, reason: str, summary: str, approval_evidence_ref: str, lease_token: str | None
+        self, *, mission_id: str, reason: str, summary: str, approval_evidence_ref: str, lease_token: str | None,
+        expected_version: int | None = None,
     ) -> ParkOutcome:
         if not reason.strip() or not summary.strip():
             raise MissionSwitchError("搁着原因和断点摘要（干到哪了、下一步做什么）都不能为空")
         _require_user_words(approval_evidence_ref, optional=True)
         try:
             mission = self._store.get_mission(mission_id)
+            if expected_version is not None and mission.version != expected_version:
+                raise MissionSwitchError("当前焦点已变化，请刷新后再选")
             run = self._live_run(mission)
             lease = self._store.get_lease(run.run_id)
         except ContinuityStoreError as error:
@@ -205,6 +228,12 @@ class MissionSwitchService:
     ) -> UnparkOutcome:
         """Pick a card back up for ``as_owner``; refused without the user's words (the PIN once committed) or when the worktree moved."""
 
+        if self._store.get_mission(mission_id).authority.routing.allowed_providers:
+            from auto_pm.application.core.desk_access import owner_proof
+            try:
+                owner_proof(self._root, pin=approval_pin, purpose="desk-unpark", subject=mission_id)
+            except RuntimeError as error:
+                raise MissionSwitchError(str(error)) from error
         approval_evidence_ref = self._user_evidence(approval_pin, approval_evidence_ref, "unpark", mission_id)
         return self._unpark(
             mission_id=mission_id,
@@ -237,6 +266,8 @@ class MissionSwitchService:
             checkpoint = self._store.get_checkpoint(park.checkpoint_id)
         except ContinuityStoreError as error:
             raise MissionSwitchError(str(error)) from error
+        if mission.authority.routing.allowed_providers and run.executor_id != as_owner:
+            raise MissionSwitchError("拿回原工单必须沿用原主办")
         git_head, dirty = self._snapshot(run)
         try:
             token = self._handover.reusable_token(run.run_id, as_owner)
@@ -293,6 +324,8 @@ class MissionSwitchService:
         lease_seconds: int = DEFAULT_LEASE_SECONDS,
         holder_pid: int | None = None,
         approval_pin: str = "",
+        expected_target_version: int | None = None,
+        expected_active: tuple[str, int] | None = None,
     ) -> SwitchOutcome:
         """Park the card in hand and pick ``to_mission_id`` up; without ``--to`` only recommend.
 
@@ -300,6 +333,13 @@ class MissionSwitchService:
         the message says so.  Re-running the same command continues with the step that is missing.
         """
 
+        guard = studio_write(self._root, "switch", MissionSwitchError) if to_mission_id else nullcontext()
+        with guard:
+            return self._switch(project_id, to_mission_id, reason, summary, as_owner, approval_evidence_ref, lease_seconds,
+                                holder_pid, approval_pin, expected_target_version, expected_active)
+
+    def _switch(self, project_id, to_mission_id, reason, summary, as_owner, approval_evidence_ref, lease_seconds,
+                holder_pid, approval_pin, expected_target_version, expected_active):
         board = self.board(project_id)
         latest_parked = board.parked[0].mission.mission_id if board.parked else ""
         if not to_mission_id:
@@ -321,6 +361,33 @@ class MissionSwitchService:
             raise MissionSwitchError(str(error)) from error
         if target.subject_project_id != project_id:
             raise MissionSwitchError(f"{to_mission_id} 不属于项目 {project_id}")
+        if expected_target_version is not None and target.version != expected_target_version:
+            raise MissionSwitchError("待切任务已变化，请刷新后再选")
+        active_identity = (board.active[0].mission_id, board.active[0].version) if board.active else ("", 0)
+        if expected_active is not None and expected_active != active_identity:
+            raise MissionSwitchError("当前焦点已变化，请刷新后再选")
+        desk = bool(target.authority.routing.allowed_providers)
+        if desk:
+            from auto_pm.application.core.desk_access import owner_proof, validate_work_order
+            from auto_pm.application.core.pm_facade_service import PmFacadeService
+            from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+
+            try:
+                owner_proof(self._root, pin=approval_pin, purpose="desk-focus", subject=to_mission_id)
+                WorkspaceContextService(str(self._root)).registered_project_path(project_id)
+                facade = PmFacadeService(self._root)
+                facade.recover_planning_scope_card(to_mission_id)
+                work_id = target.root_work_id or facade._planning_work_id(target)
+                work = self._store.get_work(work_id)
+                validate_work_order(self._store, target, work, target.authority.routing.allowed_providers[0], check_dependencies=False)
+                for dep_id in target.authority.routing.prerequisite_work_ids:
+                    dep = self._store.get_work(dep_id)
+                    if dep.subject_project_id != project_id or dep.state.value != "CLOSED":
+                        raise MissionSwitchError(f"前置 Work {dep_id} 尚未在本工程收口")
+                if target_park and as_owner != self._store.get_run(target_park.run_id).executor_id:
+                    raise MissionSwitchError("拿回原工单必须沿用原主办")
+            except (RuntimeError, ValueError) as error:
+                raise MissionSwitchError(str(error)) from error
         if target.state is MissionState.ACTIVE:
             return SwitchOutcome(None, None, "", "", f"{to_mission_id} 已经在干，不用切换")
         if target_park is None and target.state is not MissionState.AWAITING_APPROVAL:
@@ -331,16 +398,45 @@ class MissionSwitchService:
             # Checked before the first write: an input error must not leave the card in hand parked.
             raise MissionSwitchError("--as 必须写明接手的 agent 身份")
         parked: ParkOutcome | None = None
+        returned = ""
         if board.active:
+            current = board.active[0]
+            if current.authority.routing.allowed_providers:
+                from auto_pm.application.core.desk_access import owner_proof
+                from auto_pm.infrastructure.desk_store import DeskStore
+
+                try:
+                    owner_proof(self._root, pin=approval_pin, purpose="desk-focus", subject=to_mission_id)
+                    if DeskStore(self._root).release_unclaimed_focus(current, evidence=approval_evidence_ref):
+                        returned = current.mission_id
+                except (ValueError, RuntimeError) as error:
+                    raise MissionSwitchError(str(error)) from error
+        if board.active and not returned:
             current = board.active[0]
             parked = self._park(
                 mission_id=current.mission_id,
+                expected_version=current.version,
                 reason=reason,
                 summary=summary,
                 approval_evidence_ref=approval_evidence_ref,
                 lease_token=None,
             )
         prefix = f"{parked.mission.mission_id} 已搁着，" if parked else ""
+        if returned:
+            prefix = f"{returned} 仍未领单，已返回队列，"
+        if target_park is None and desk:
+            from auto_pm.application.core.mission_service import MissionService
+            from auto_pm.application.core.pm_facade_service import PmFacadeService
+
+            try:
+                MissionService(self._root, store=self._store).transition(
+                    mission_id=to_mission_id, expected_version=target.version, new_state=MissionState.ACTIVE,
+                    root_work_id=work_id, idempotency_key=f"desk-focus:{to_mission_id}:{target.version}:{approval_evidence_ref}",
+                    focus_pin=approval_pin,
+                )
+            except (ValueError, RuntimeError) as error:
+                raise MissionSwitchError(prefix + f"工作单尚未切入：{error}") from error
+            return SwitchOutcome(parked, None, "", "", prefix + f"{to_mission_id} 已切入，等待授权主办领取")
         if target_park is None:
             return SwitchOutcome(
                 parked,

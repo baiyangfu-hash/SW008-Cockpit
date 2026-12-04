@@ -1,5 +1,4 @@
 // User-facing card for one persisted scope that waits for the user's single approval.
-// It never renders internal identifiers; the request id and plan hash only travel with the signal.
 import QtQuick
 import QtQuick.Layouts
 import "../theme"
@@ -94,6 +93,17 @@ Rectangle {
         }
 
         Text {
+            objectName: "scopeSpecFingerprint"
+            visible: !!card && !!card.spec_content_sha256 && card.spec_content_sha256.length > 0
+            text: visible ? "范围卡 SHA256：" + card.plan_hash + "\n规范原文 SHA256：\n"
+                            + card.spec_content_sha256.map(function(pair) { return pair.join("  ") }).join("\n") : ""
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSizeSm
+            wrapMode: Text.WrapAnywhere
+            Layout.fillWidth: true
+        }
+
+        Text {
             objectName: "approverLabel"
             text: card && card.needs_policy_repair ? "当前负责人：环境维护者" :
                 card && card.approver ? "批准人：" + card.approver :
@@ -116,8 +126,8 @@ Rectangle {
         PrimaryButton {
             objectName: "approveScopeButton"
             visible: root.approvable
-            text: root.busy ? "正在办理并启动…" : root.continuingApproval ? "凭原批准继续"
-                  : root.authorizedWaiting ? "继续已批准的任务" : "批准范围并开始"
+            text: root.busy ? "正在核验范围…" : root.continuingApproval ? "凭原批准继续"
+                  : root.authorizedWaiting ? "完成工单登记" : "批准范围"
             enabled: root.approvable && !root.busy
             loading: root.busy
             Layout.alignment: Qt.AlignRight

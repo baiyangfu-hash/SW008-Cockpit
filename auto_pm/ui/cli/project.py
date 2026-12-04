@@ -20,7 +20,7 @@ Commands:
     retrofit <ID>                 补全 .copier-answers.yml 元数据文件
     import <PATH> [--move]        导入外部项目目录到工作空间
     register <ID> [--path] [--kind] [--status]  把已有项目登记到工作区登记表
-    snapshot <ID> [--dry-run]     刷新 PM_SESSION 的 Spec Snapshot 版本号
+    snapshot <ID> [--apply]       核验工程规范基线，显式采用已核实的新版本
 """
 
 from __future__ import annotations
@@ -501,16 +501,11 @@ def cmd_create(
             console.print(f"  库名称: {library_name}")
         return
 
-    plc_spec_registry: dict[str, str] | None = None
     if stack == "plc":
-        from auto_pm.plc.spec_snapshot import load_spec_registry
+        from auto_pm.domain.plc.spec_snapshot import load_spec_registry
 
-        plc_spec_registry = load_spec_registry(app_ctx.workspace_root)
-        if not plc_spec_registry:
-            console.print(
-                "[red]错误: PLC 项目创建需要有效的 spec_registry.json；"
-                "已在生成前停止，以避免产生缺少 Spec Snapshot 的项目。[/red]"
-            )
+        if not load_spec_registry(app_ctx.workspace_root):
+            click.echo("PLC 工程创建需要可读且含版本记录的规范登记表。可用 spec vault show 查看当前来源，或用 spec vault set 选择已有库。")
             ctx.exit(1)
 
     # 调用 Copier 模板
@@ -1110,143 +1105,55 @@ def cmd_retrofit(ctx: click.Context, project_id: str) -> None:
 
 @project_group.command(name="snapshot")
 @click.argument("project_id")
-@click.option("--dry-run", is_flag=True, help="仅预览漂移项，不实际更新版本号")
-@click.option("--json", "output_json", is_flag=True, help="以JSON格式输出漂移详情")
+@click.option("--dry-run", is_flag=True, help="只核验工程规范基线（默认）")
+@click.option("--apply", "apply_update", is_flag=True, help="明确采用已核实的库版本，并记录原版本与依据")
+@click.option("--json", "output_json", is_flag=True, help="以 JSON 输出各规范编号、版本与结论")
 @click.pass_context
 def cmd_snapshot(
-    ctx: click.Context,
-    project_id: str,
-    dry_run: bool,
-    output_json: bool,
+    ctx: click.Context, project_id: str, dry_run: bool, apply_update: bool, output_json: bool
 ) -> None:
-    """刷新 PM_SESSION 的 Spec Snapshot 版本号（对齐 spec_registry.json）
+    """逐项核验 PM_SESSION 的 Spec Snapshot。默认只读，有未通过项返回 1。"""
+    from pathlib import Path
 
-    从 spec_registry.json 读取最新版本号，更新 PM_SESSION 中 Spec Snapshot 表格的版本号列。
-    不限技术栈（PLC/Python 均可），复用 auto_pm.plc.spec_snapshot 模块的解析与对比逻辑。
+    from auto_pm.domain.plc.spec_snapshot import SnapshotResult, check_project_snapshot
+    from auto_pm.application.core.pm_session_service import select_pm_session
 
-    \b
-    行为：
-    - 无漂移 → 输出"已是最新，无需更新"
-    - 有漂移 + --dry-run → 输出漂移项预览（不修改文件）
-    - 有漂移（默认）→ 更新 PM_SESSION 表格版本号，输出更新结果
-    """
-    from auto_pm.plc.spec_snapshot import (
-        compare_versions,
-        load_spec_registry,
-        parse_spec_snapshot,
-        update_spec_snapshot,
-    )
-
+    if dry_run and apply_update:
+        raise click.UsageError("--dry-run 与 --apply 不能同时指定")
     app_ctx: AppContext = ctx.obj
-    svc = ProjectService(app_ctx.workspace_root)
-    proj = svc.get_project(project_id)
-
+    proj = ProjectService(app_ctx.workspace_root).get_project(project_id)
     if proj is None:
-        console.print(f"[red]错误: 项目不存在: {project_id}[/red]")
-        ctx.exit(1)
-
-    if not dry_run:
-        require_runtime_identity(ctx, project_id)
-
-    # 定位 PM_SESSION 文件
-    pm_session_path = os.path.join(proj.path, f"PM_SESSION_{project_id}.md")
-    if not os.path.isfile(pm_session_path):
-        console.print(f"[red]错误: PM_SESSION 文件不存在: {pm_session_path}[/red]")
-        ctx.exit(1)
-
-    # 加载 spec_registry.json
-    registry = load_spec_registry(app_ctx.workspace_root)
-    if registry is None:
-        console.print("[red]错误: spec_registry.json 不存在或格式错误[/red]")
-        console.print(f"[yellow]提示: 确认工作空间路径正确: {app_ctx.workspace_root}[/yellow]")
-        ctx.exit(1)
-
-    # 解析 Spec Snapshot 表格
-    snapshot = parse_spec_snapshot(pm_session_path)
-    if not snapshot:
-        console.print(
-            f"[yellow]PM_SESSION 缺少 Spec Snapshot 表格: {os.path.basename(pm_session_path)}[/yellow]"
-        )
-        console.print(
-            "[yellow]提示: 请先使用 `auto-pm project retrofit` 补全 Spec Snapshot 区块[/yellow]"
-        )
-        ctx.exit(1)
-
-    # 对比版本
-    drifts = compare_versions(snapshot, registry)
-
-    if not drifts:
-        if output_json:
-            click.echo(json.dumps({"drifts": [], "updated": False}, ensure_ascii=False))
-        else:
-            console.print("[green]Spec Snapshot 已是最新，无需更新[/green]")
-        return
-
-    # 有漂移：构造漂移详情
-    drift_details = [
-        {
-            "spec_id": d.spec_id,
-            "snapshot_version": d.snapshot_version,
-            "registry_version": d.registry_version,
-            "drift_level": d.drift_level,
-        }
-        for d in drifts
-    ]
-
-    if dry_run:
-        if output_json:
-            click.echo(
-                json.dumps(
-                    {"drifts": drift_details, "updated": False, "dry_run": True},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-        else:
-            console.print(f"[yellow][DRY-RUN] 检测到 {len(drifts)} 条规范版本漂移:[/yellow]")
-            table = Table(title="Spec Snapshot 漂移预览")
-            table.add_column("规范ID", style="cyan")
-            table.add_column("当前版本", style="red")
-            table.add_column("最新版本", style="green")
-            table.add_column("漂移级别", style="yellow")
-            for d in drifts:
-                level_names = {
-                    "major": "主版本漂移",
-                    "minor": "次版本漂移",
-                    "patch": "补丁漂移",
-                }
-                table.add_row(
-                    d.spec_id,
-                    d.snapshot_version,
-                    d.registry_version,
-                    level_names.get(d.drift_level, d.drift_level),
-                )
-            console.print(table)
-        return
-
-    # 执行更新
-    success = update_spec_snapshot(pm_session_path, drifts)
-    if success:
-        if output_json:
-            click.echo(
-                json.dumps(
-                    {"drifts": drift_details, "updated": True},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-            )
-        else:
-            console.print(
-                f"[green]Spec Snapshot 已更新: {os.path.basename(pm_session_path)}[/green]"
-            )
-            console.print(f"  更新 {len(drifts)} 条规范版本:")
-            for d in drifts:
-                console.print(f"    {d.spec_id}: {d.snapshot_version} → {d.registry_version}")
+        result = SnapshotResult("unverified", f"项目不存在：{project_id}")
     else:
-        console.print("[red]错误: 更新失败（写入 PM_SESSION 失败或无内容变更）[/red]")
+        if apply_update:
+            require_runtime_identity(ctx, project_id)
+        try:
+            project = Path(proj.path).resolve()
+            session = select_pm_session(project, project_id)
+            if not session.resolve().is_relative_to(project):
+                raise ValueError(f"PM_SESSION 位于工程目录外：{session}")
+            result = check_project_snapshot(Path(app_ctx.workspace_root), session, apply=apply_update)
+        except (ValueError, OSError) as exc:
+            result = SnapshotResult("unverified", str(exc))
+    if output_json:
+        click.echo(json.dumps({**result.as_dict(), "dry_run": not apply_update}, ensure_ascii=False))
+    else:
+        if result.checks:
+            table = Table(title="工程规范基线")
+            for heading in ("规范编号", "工程版本", "登记版本", "正文版本", "核验结论"):
+                table.add_column(heading)
+            for check in result.checks:
+                table.add_row(check.spec_id, check.snapshot_version or "未知", check.registry_version or "未知",
+                              check.document_version or "—", check.detail)
+            console.print(table)
+        if result.detail:
+            click.echo(result.detail)
+        if result.updated:
+            click.echo("已采用规范库版本，旧基线与采用依据已记入 PM_SESSION。")
+        elif result.drifts:
+            click.echo("可用 --apply 明确采用版本，所有工程引用均须可核实。")
+    if result.status not in {"passed", "updated"}:
         ctx.exit(1)
-
-
 
 
 @project_group.command(name="import")

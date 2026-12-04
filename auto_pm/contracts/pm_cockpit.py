@@ -183,6 +183,7 @@ class PmCockpitPendingScopeCard(BaseModel):
     approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
     request_id: str = Field(min_length=1)
     plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+    spec_content_sha256: tuple[tuple[str, str], ...] = ()
     revision: int = Field(ge=1)
     objective: str = Field(min_length=1)
     acceptance_criteria: tuple[str, ...]
@@ -208,7 +209,7 @@ class PmCockpitPendingScopeCard(BaseModel):
 
 
 class PmCockpitBoardCard(BaseModel):
-    """One card on the four-column board; read-only, the id only travels for tracing (TD-071 card 4)."""
+    """One card on the project board; immutable identity and version accompany a focus request."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -217,10 +218,12 @@ class PmCockpitBoardCard(BaseModel):
     state_label: str
     note: str = ""
     stale: bool = False
+    version: int = 0
+    can_focus: bool = False
 
 
 class PmCockpitMissionBoard(BaseModel):
-    """A project's cards in the columns 在干 / 等你 / 搁着 / 已关; switching stays on the command line."""
+    """A project's cards in the columns 在干 / 等你 / 搁着 / 已关; a pending manual ticket may be selected by its owner."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 

@@ -24,6 +24,7 @@ $bundle = Join-Path $root 'SW008-Cockpit-Trial'
 $wheelDir = [IO.Directory]::CreateDirectory((Join-Path $bundle 'wheel')).FullName
 Copy-Item -LiteralPath $wheel.FullName,'requirements/windows-py312.txt' -Destination $wheelDir
 Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $bundle
+Copy-Item -LiteralPath 'auto_pm/contracts/agent-desk.md' -Destination (Join-Path $bundle 'Agent上班协议.md')
 Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $out
 Copy-Item -LiteralPath $summaryFile -Destination (Join-Path $out 'wheel-acceptance.json')
 Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/project-data-checks.xml') -Destination $out

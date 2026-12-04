@@ -309,7 +309,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                 "response_sha256": launches["response_sha256"], "challenge_nonce": launches["nonce"],
                 "inference_location": "external Codex Luna session", "github_hosted_inference": False,
                 "scope_origin": "installed CLI plan", "native_worker_launches": 1,
-                "gui_actions": ["save requirement", "approve scope and start", "final accept"],
+                "gui_actions": ["save requirement", "approve scope", "explicit start", "final accept"],
                 "approvals": "disposable synthetic reviewer only", "agent_steps": ["GUI-provided orient argv", "orient-provided plan argv and input schema"],
                 "baseline_value": 42, "verified_value": target, "approved_check_exit_codes": [check["exit_code"]],
                 "additional_checkout_check": {"command": "git diff --check", "exit_code": 0},
