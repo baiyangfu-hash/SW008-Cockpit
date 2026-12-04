@@ -702,6 +702,7 @@ class PmFacadeService:
         approver: str,
         approval_evidence_ref: str,
         approval_pin: str = "",
+        admission_release_ref: str = "",
     ) -> DecisionPackageDTO:
         """Bind one exact human approval to one real, immutable Decision.
 
@@ -721,6 +722,8 @@ class PmFacadeService:
             purpose="approve-scope",
             subject=actual_hash,
         )
+        release = self.prove_admission_release(card, admission_release_ref, approval_pin=approval_pin)
+        self.admission_check_for_card(card, release)
         return self._approve_proven_planning_scope_card(
             card, actual_hash=actual_hash, approver=approver, approval_evidence_ref=approval_evidence_ref
         )
@@ -736,6 +739,7 @@ class PmFacadeService:
                 actual_hash,
                 approval_evidence_ref,
             )
+            self._approve_planning_change(card, approver)
             decision_id = self._store.reserve_planning_draft_decision(
                 card.request_id,
                 card.change_id,
@@ -773,7 +777,7 @@ class PmFacadeService:
                 approval_evidence_ref=approval_evidence_ref,
             )
             return decision
-        except (ContinuityStoreError, DecisionError) as error:
+        except (ContinuityStoreError, DecisionError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
     def materialize_planning_mission(
@@ -1058,7 +1062,6 @@ class PmFacadeService:
                 actual_hash, expected_plan_hash
             ):
                 raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
-            self._approve_planning_change(card, approver)
             decision = self._approve_proven_planning_scope_card(
                 card, actual_hash=actual_hash, approver=approver, approval_evidence_ref=approval_evidence_ref
             )
@@ -1134,9 +1137,26 @@ class PmFacadeService:
     def _approve_planning_change(self, card: PlanningScopeCard, approver: str) -> None:
         """Advance the card's CHG to approved, resuming from whichever review step it reached."""
 
+        overview = next(
+            (entry for entry in self._store.list_planning_drafts(card.subject_project_id)
+             if entry.draft.request_id == card.request_id),
+            None,
+        )
+        if overview is None or overview.change_id != card.change_id:
+            raise PmFacadeError("范围卡与本项目的变更绑定不一致")
+        if overview.card_revision:
+            submitted = self._store.get_submitted_planning_scope_card(card.request_id, card.plan_hash)
+            if submitted.superseded or submitted.card != card:
+                raise PmFacadeError("范围卡与已保存的最新修订不一致")
+        elif (overview.draft.acceptance_criteria != card.acceptance_criteria
+              or self._store.get_planning_draft_specs(card.request_id) != card.spec_sources):
+            # Legacy requests predate scope revisions but still bind the CHG, criteria and specs.
+            raise PmFacadeError("范围卡与原有草稿或规范绑定不一致")
         change = self._changes.get_change_request(card.change_id, project_id=card.subject_project_id)
         if change is None or change.change_number != card.change_id:
             raise PmFacadeError("PlanningScopeCard 未绑定可读取的真实 CHG")
+        filing, item_id = self._planning_classification(card.request_id, card.subject_project_id, None, "")
+        self._validate_planning_change(overview.draft, card.change_id, change, filing, item_id)
         for state in _PLANNING_CHANGE_APPROVAL_STEPS.get(change.status, ()):
             change = self._changes.transition_status(
                 card.change_id,

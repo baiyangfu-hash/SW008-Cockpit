@@ -14,6 +14,16 @@ def personal_project_cabinet(state: Path, project_id: str) -> Path:
     return require_safe_workspace_path(state, state / "planning" / project_id, label="个人变更记录")
 
 
+def change_ledger_directory(
+    workspace: str | Path, project_id: str, project_path: str | Path, *, shared: bool = False
+) -> Path:
+    """Return the same private cabinet as planning, or the explicit/formal project ledger."""
+    state = personal_state_root(workspace)
+    if state is not None and not shared:
+        return personal_project_cabinet(state, project_id)
+    return Path(project_path)
+
+
 def planning_record_path(workspace: str | Path, *relative: str) -> Path:
     """Locate local evidence for a planning Run without changing the authority used to collect it."""
     state = personal_state_root(workspace)

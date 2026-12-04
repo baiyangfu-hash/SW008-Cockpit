@@ -24,6 +24,7 @@ from auto_pm.app_context import AppContext
 from auto_pm.application.core.chg_tracking_service import check_project_chg_tracking
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
+from auto_pm.infrastructure.personal_planning import change_ledger_directory
 from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity
 
 console = Console()
@@ -83,6 +84,7 @@ def ledger_group(ctx: click.Context) -> None:
 
 @ledger_group.command(name="reconcile")
 @click.argument("project_id")
+@click.option("--shared", is_flag=True, help="在个人工作区明确核对工程内的共享台账。")
 @click.option("--fix", "auto_fix", is_flag=True, help="自动补建缺失行 + 修复状态不一致")
 @click.option("--verbose", is_flag=True, help="提交跟踪警告列出全部文件（默认每类只列前 10 个）")
 @click.pass_context
@@ -91,6 +93,7 @@ def cmd_reconcile(
     project_id: str,
     auto_fix: bool,
     verbose: bool,
+    shared: bool,
 ) -> None:
     """对账：扫描项目 CHG 文件 vs 版本变更台账记录
 
@@ -117,12 +120,14 @@ def cmd_reconcile(
         # Only --fix writes the ledger; the plain report stays a read.
         require_runtime_identity(ctx, project_id)
 
+    directory = change_ledger_directory(app_ctx.workspace_root, project_id, project_path, shared=shared)
     reconciler = LedgerReconciler()
-    diff: ReconcileDiff = reconciler.reconcile(project_path)
+    diff: ReconcileDiff = reconciler.reconcile(str(directory))
 
     # 输出对账报告
     console.print()
     console.print(f"[bold cyan]═══ 台账对账报告: {project_id} ═══[/bold cyan]")
+    console.print(f"  台账目录: {directory}", markup=False)
     console.print(f"  [cyan]摘要:[/cyan] {diff.summary()}")
 
     if diff.missing_in_ledger:
@@ -155,9 +160,9 @@ def cmd_reconcile(
     if auto_fix and not diff.is_clean:
         console.print()
         console.print("[bold yellow]启动自动修复...[/bold yellow]")
-        reconciler.auto_fix(project_path, diff)
+        reconciler.auto_fix(str(directory), diff)
         # 修复后重新对账（孤儿记录无法自动修复，会保留）
-        new_diff = reconciler.reconcile(project_path)
+        new_diff = reconciler.reconcile(str(directory))
         console.print()
         console.print(f"[cyan]修复后对账:[/cyan] {new_diff.summary()}")
         if new_diff.is_clean:
@@ -180,4 +185,6 @@ def cmd_reconcile(
             f"状态不一致 {len(diff.status_mismatches)}）[/yellow]"
         )
         console.print("[dim]提示: 使用 --fix 自动补建缺失行和修复状态不一致（孤儿记录需人工处理）[/dim]")
-    exit_with_tracking(ctx, exit_code, Path(project_path), verbose=verbose)
+    if directory != Path(project_path):
+        ctx.exit(exit_code)  # Personal changes are deliberately kept outside the project commit.
+    exit_with_tracking(ctx, exit_code, directory, verbose=verbose)

@@ -60,8 +60,7 @@ from auto_pm.contracts.plan_checklist import (
     parse_acceptance_check,
 )
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PlanningScopeCard, PmIntent
-from auto_pm.domain.change.change_service import ChangeService
-from auto_pm.domain.change.constants import DOMAINS, TransitionGuardError
+from auto_pm.domain.change.constants import DOMAINS
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure import memory_gate_status
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
@@ -632,40 +631,6 @@ def _emit_plan_approval(card: PlanningScopeCard, work_state: str) -> None:
             indent=2,
         )
     )
-
-
-def _approve_planning_change(ctx: click.Context, card: PlanningScopeCard, approver: str) -> None:
-    app_ctx: AppContext = ctx.find_root().obj
-    changes = ChangeService(str(app_ctx.control_root))
-    change = changes.get_change_request(card.change_id, project_id=card.subject_project_id)
-    if change is None:
-        raise click.ClickException("PlanningScopeCard 绑定的 CHG 不存在")
-    remaining = {
-        "draft": ("submitted", "under_review", "approved"),
-        "submitted": ("under_review", "approved"),
-        "under_review": ("approved",),
-    }
-    try:
-        for state in remaining.get(change.status, ()):
-            change = changes.transition_status(
-                card.change_id,
-                state,
-                approver=approver,
-                comment=f"user approved planning scope {card.plan_hash}",
-                project_id=card.subject_project_id,
-            )
-    except (TransitionGuardError, ValueError) as error:
-        raise click.ClickException(str(error)) from error
-    if change is None or change.status not in {
-        "approved",
-        "implementing",
-        "pending_acceptance",
-        "accepting",
-        "completed",
-    }:
-        raise click.ClickException(
-            f"PlanningScopeCard 绑定的 CHG 不可批准: {change.status if change else '状态流转后读不到 CHG'}"
-        )
 
 
 @pm_group.command(name="plan")
@@ -1395,7 +1360,7 @@ def approve_pm(
         from_draft=False,
     )
     checklist = _plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx)
-    preview = _planning_scope_card(
+    card = _planning_scope_card(
         ctx,
         project_id=project_id,
         request_id=request_id,
@@ -1412,33 +1377,9 @@ def approve_pm(
         intake_item_id=intake_item_id,
         preview_only=True,
     )
-    if not hmac.compare_digest(preview.plan_hash, plan_hash):
+    if not hmac.compare_digest(card.plan_hash, plan_hash):
         raise click.ClickException("PlanningScopeCard plan_hash 已过期或内容发生漂移")
-    card = _planning_scope_card(
-        ctx,
-        project_id=project_id,
-        request_id=request_id,
-        objective=objective,
-        acceptance=acceptance,
-        scope_paths=scope_paths,
-        risks=risks,
-        non_goals=non_goals,
-        adapter=adapter,
-        approved_model=approved_model,
-        declared_dirty_paths=declared_dirty_paths,
-        plan_checklist=checklist,
-        classification=classification,
-        intake_item_id=intake_item_id,
-    )
     facade = _facade(ctx)
-    try:
-        admission_release_ref = facade.prove_admission_release(
-            card, admission_release_ref, approval_pin=approval_pin
-        )
-        facade.admission_check_for_card(card, admission_release_ref)
-    except PmFacadeError as error:
-        raise click.ClickException(str(error)) from error
-    _approve_planning_change(ctx, card, approver)
     try:
         facade.approve_planning_scope_card(
             card,
@@ -1446,6 +1387,10 @@ def approve_pm(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             approval_pin=approval_pin,
+            admission_release_ref=admission_release_ref,
+        )
+        admission_release_ref = facade.prove_admission_release(
+            card, admission_release_ref, approval_pin=approval_pin
         )
         facade.materialize_planning_mission(
             card, created_by="PM Facade", admission_release_ref=admission_release_ref
