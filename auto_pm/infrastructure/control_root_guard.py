@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import stat
 from collections.abc import Iterable
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 
@@ -417,6 +417,18 @@ def is_link_like(path: str | Path) -> bool:
     return False
 
 
+def _transient_drive_spelling(path: PurePath, resolved: PurePath) -> bool:
+    """ntpath.realpath may retain an extended drive prefix if its second OS lookup races a writer."""
+    return (
+        isinstance(path, PureWindowsPath)
+        and len(path.drive) == 2
+        and path.drive[1] == ":"
+        and path.drive[0].isascii() and path.drive[0].isalpha()
+        and resolved.drive.lower() == "\\\\?\\" + path.drive.lower()
+        and path.parts[1:] == resolved.parts[1:]
+    )
+
+
 def require_safe_workspace_path(
     workspace_root: str | Path,
     candidate: str | Path,
@@ -445,14 +457,20 @@ def require_safe_workspace_path(
         root_key.casefold() if os.name == "nt" else root_key
     ):
         raise ControlRootGuardError(f"{label} 位于 workspace 外")
-    cursor = root
-    for part in relative.parts:
-        if part in {"", ".", ".."} or "\x00" in part or ":" in part or part != part.rstrip(" ."):
-            raise ControlRootGuardError(f"{label} 包含非法路径段")
-        cursor /= part
-        if is_link_like(cursor):
-            raise ControlRootGuardError(f"{label} 不得经过 symlink/junction")
-    resolved = cursor.resolve(strict=False)
+    for attempt in range(2):
+        cursor = root
+        for part in relative.parts:
+            if part in {"", ".", ".."} or "\x00" in part or ":" in part or part != part.rstrip(" ."):
+                raise ControlRootGuardError(f"{label} 包含非法路径段")
+            cursor /= part
+            if is_link_like(cursor):
+                raise ControlRootGuardError(f"{label} 不得经过 symlink/junction")
+        resolved = cursor.resolve(strict=False)
+        # Repeat the complete reparse walk once; never strip a namespace prefix to authorize a path.
+        if attempt and resolved != cursor:
+            raise ControlRootGuardError(f"{label} 再次核验仍不能确认原路径")
+        if attempt or not _transient_drive_spelling(cursor, resolved):
+            break
     resolved_key = os.path.normcase(os.path.normpath(str(resolved)))
     try:
         resolved_common = os.path.commonpath((root_key, resolved_key))
