@@ -43,8 +43,8 @@ def test_public_release_is_bound_to_tag_and_asset(tmp_path, monkeypatch):
                  "git/ref/tags/v1.4.0": {"object": {"type": "commit", "sha": identity["commit"]}}}
     monkeypatch.setattr(qualification, "api", lambda endpoint, **kwargs: endpoints[endpoint])
 
-    def download(endpoint, path):
-        assert endpoint == "releases/assets/77"
+    def download(endpoint, path, *, accept):
+        assert endpoint == "releases/assets/77" and accept == "application/octet-stream"
         path.write_bytes((old / qualification.ZIP_NAME).read_bytes())
 
     monkeypatch.setattr(qualification, "download", download)
@@ -130,8 +130,8 @@ def test_bootstrap_requires_the_original_run_and_exact_outer_and_inner_bytes(tmp
     previous = {"expired": False, "workflow_run": {"id": 42}, "digest": bootstrap["outer_digest"]}
     def api(endpoint, **kwargs):
         return {"releases?per_page=100": [[]], "actions/artifacts/99": previous}[endpoint]
-    def download(endpoint, path):
-        assert endpoint == "actions/artifacts/99/zip"
+    def download(endpoint, path, *, accept):
+        assert endpoint == "actions/artifacts/99/zip" and accept == "application/vnd.github+json"
         path.write_bytes(outer.read_bytes())
     monkeypatch.setattr(qualification, "api", api)
     monkeypatch.setattr(qualification, "download", download)
@@ -145,3 +145,21 @@ def test_bootstrap_requires_the_original_run_and_exact_outer_and_inner_bytes(tmp
     outer.write_bytes(outer.read_bytes() + b"modified")
     with pytest.raises(ValueError, match="differs"):
         qualification.baseline(tmp_path / "different-outer")
+
+
+@pytest.mark.parametrize(("endpoint", "media"), [
+    ("actions/artifacts/99/zip", "application/vnd.github+json"),
+    ("releases/assets/77", "application/octet-stream"),
+])
+def test_download_passes_the_selected_media_type_and_streams_binary(tmp_path, monkeypatch, endpoint, media):
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/synthetic")
+    body = b"PK\x03\x04\x00\xff"
+
+    def github_cli(args, *, check, stdout):
+        assert check and args == ["gh", "api", "-H", f"Accept: {media}", f"repos/org/synthetic/{endpoint}"]
+        stdout.write(body)
+
+    monkeypatch.setattr(qualification.subprocess, "run", github_cli)
+    target = tmp_path / "download.zip"
+    qualification.download(endpoint, target, accept=media)
+    assert target.read_bytes() == body

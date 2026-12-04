@@ -42,9 +42,9 @@ def api(endpoint: str, *, pages: bool = False):
     return json.loads(subprocess.check_output(args))
 
 
-def download(endpoint: str, path: Path) -> None:
+def download(endpoint: str, path: Path, *, accept: str) -> None:
     with path.open("xb") as stream:
-        subprocess.run(["gh", "api", "-H", "Accept: application/octet-stream",
+        subprocess.run(["gh", "api", "-H", f"Accept: {accept}",
                         f"repos/{os.environ['GITHUB_REPOSITORY']}/{endpoint}"], check=True, stdout=stream)
 
 
@@ -95,7 +95,7 @@ def baseline(directory: Path) -> None:
         if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
             raise ValueError("Stable release asset has no GitHub SHA-256")
         expected = {"version": tag[1:], "commit": tag_commit(tag), "sha256": digest.removeprefix("sha256:")}
-        download(f"releases/assets/{asset['id']}", target)
+        download(f"releases/assets/{asset['id']}", target, accept="application/octet-stream")
         source = {"mode": "release", "tag": tag, "asset_id": asset["id"], "release_id": release["id"]}
     else:
         artifact = api(f"actions/artifacts/{M2['artifact_id']}")
@@ -103,7 +103,7 @@ def baseline(directory: Path) -> None:
                 or artifact["digest"] != M2["outer_digest"]):
             raise ValueError("The previous verified M2 installation is unavailable")
         outer = directory / "actions-artifact.zip"
-        download(f"actions/artifacts/{M2['artifact_id']}/zip", outer)
+        download(f"actions/artifacts/{M2['artifact_id']}/zip", outer, accept="application/vnd.github+json")
         if "sha256:" + sha256(outer) != M2["outer_digest"]:
             raise ValueError("The downloaded M2 artifact differs from the verified original")
         with zipfile.ZipFile(outer) as bundle, bundle.open(ZIP_NAME) as src, target.open("xb") as dst:
