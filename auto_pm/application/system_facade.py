@@ -68,22 +68,22 @@ class SystemFacade:
             return None
         return self._project_service.get_project(project_id)
 
-    def get_pm_session_view(self) -> QueryResult[PmSessionViewDTO | None]:
+    def get_pm_session_view(self, project_id: str = "") -> QueryResult[PmSessionViewDTO | None]:
         try:
             if not self._pm_session_service:
                 return QueryResult(success=False, message="No pm_session_service", payload=None)
-            view = self._pm_session_service.generate_view()
+            view = self._pm_session_service.generate_view(project_id)
             data = view if isinstance(view, dict) else {"raw": view}
             dto = PmSessionViewDTO(data=data)
             return QueryResult(success=True, message="Success", payload=dto)
         except Exception as e:
             return QueryResult(success=False, message=str(e), payload=None)
 
-    def run_pm_session_check(self) -> CommandResult[PmSessionCheckResultDTO | None]:
+    def run_pm_session_check(self, project_id: str = "") -> CommandResult[PmSessionCheckResultDTO | None]:
         try:
             if not self._pm_session_service:
                 return CommandResult(success=False, message="No pm_session_service", payload=None)
-            result = self._pm_session_service.check()
+            result = self._pm_session_service.check(project_id)
             data = result if isinstance(result, dict) else {"raw": result}
             dto = PmSessionCheckResultDTO(data=data)
             return CommandResult(success=True, message="Success", payload=dto)
@@ -202,6 +202,7 @@ class SystemFacade:
         section: str,
         keep_recent: int = 0,
         dry_run: bool = False,
+        project_id: str = "",
     ) -> CommandResult[PmSessionArchiveResultDTO | None]:
         """归档 PM_SESSION 指定章节的早期内容（M5 CHG-117 新增）
 
@@ -213,7 +214,7 @@ class SystemFacade:
         try:
             if not self._pm_session_service:
                 return CommandResult(success=False, message="No pm_session_service", payload=None)
-            result = self._pm_session_service.archive(section, keep_recent, dry_run)
+            result = self._pm_session_service.archive(section, keep_recent, dry_run, project_id)
             if "error" in result:
                 return CommandResult(success=False, message=result["error"], payload=None)
             dto = PmSessionArchiveResultDTO(

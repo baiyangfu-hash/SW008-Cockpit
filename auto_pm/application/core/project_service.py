@@ -18,10 +18,15 @@ M3-Iter1 重构：扫描/识别逻辑提取到 ProjectScanner，本类通过组�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+import sqlite3
+import tempfile
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -31,11 +36,17 @@ import yaml
 from auto_pm.application.core.constants import get_template_name
 from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
 from auto_pm.application.core.personal_project import personal_project_mapping
-from auto_pm.application.core.project_scanner import ProjectScanner
+from auto_pm.application.core.project_scanner import ProjectIdentityError, ProjectScanner
 from auto_pm.domain.models import ProjectInfo, ProjectListItem, ProjectRecord
 from auto_pm.domain.models.project import VALID_BUSINESS_LINES, extract_business_line
 from auto_pm.infrastructure.db.connection import DatabaseManager
 from auto_pm.infrastructure.db.repository import ChangeRequestRepository, ProjectRepository
+from auto_pm.infrastructure.git_hook_install import (
+    HookInstallError,
+    hook_contents,
+    install_owned_hooks,
+    project_hooks_directory,
+)
 from auto_pm.infrastructure.user_name import current_user_name
 from auto_pm.infrastructure.utils.file_utils import StaleFileError, get_mtime, write_file
 
@@ -221,7 +232,8 @@ class ProjectService:
         if self._repo is None:
             raise RuntimeError("未注入 DatabaseManager，无法使用缓存模式")
 
-        projects = self.list_projects_cached()
+        # An ID-keyed database cannot represent independent roots with the same legacy ID.
+        projects = self.list_projects()
         result: list[ProjectListItem] = []
         for p in projects:
             change_count = (
@@ -305,7 +317,7 @@ class ProjectService:
     # ── 内部辅助方法 ──────────────────────────────────────────
 
     def get_project(self, project_id: str) -> ProjectInfo | None:
-        """按 project_id 查询项目（优先 DB 缓存，降级文件扫描）
+        """按 project_id 核对磁盘上的工程根；同号不能用 DB 的唯一键消歧
 
         Args:
             project_id: 项目编号，如 DJ-2099-901
@@ -316,16 +328,12 @@ class ProjectService:
         if not project_id or not str(project_id).strip():
             return None
 
-        if self._repo is not None:
-            try:
-                cached = self.get_project_cached(project_id)
-                if cached is not None:
-                    return cached
-            except Exception as e:
-                log.warning("DB 缓存查询失败，降级到文件扫描: %s", e)
-        for proj in self.list_projects():
-            if proj.project_id == project_id:
-                return proj
+        matches = [project for project in self.list_projects() if project.project_id == project_id]
+        if len(matches) > 1:
+            locations = "、".join(sorted(project.path for project in matches))
+            raise ProjectIdentityError(f"项目编号 {project_id} 对应多个工程：{locations}。请打开所需工程目录。")
+        if matches:
+            return matches[0]
         log.debug("项目未找到: %s", project_id)
         return None
 
@@ -344,6 +352,42 @@ class ProjectService:
         return proj.path if proj else None
 
     # ── 项目导入/分类/搜索 ──────────────────────────────
+
+    def check_project_destination(
+        self, project_id: str, destination: str, *, replace: bool = False, moving_from: str | None = None
+    ) -> None:
+        """Reject independent same-ID roots, including projects at an explicit external destination."""
+        dest = Path(destination).resolve()
+        existing = self.list_projects()
+        if not dest.is_relative_to(Path(self.workspace_root).resolve()) and dest.parent.is_dir():
+            existing.extend(ProjectScanner(str(dest.parent)).scan())
+        allowed = {dest} if replace else set()
+        if moving_from:
+            allowed.add(Path(moving_from).resolve())
+        conflicts = sorted({item.path for item in existing
+                            if item.project_id == project_id and Path(item.path).resolve() not in allowed})
+        if conflicts:
+            raise ProjectIdentityError(f"项目编号 {project_id} 已被使用：{'、'.join(conflicts)}。请使用其他编号。")
+
+    @contextmanager
+    def reserve_project_destination(
+        self, project_id: str, destination: str, *, replace: bool = False, moving_from: str | None = None
+    ) -> Iterator[None]:
+        """Serialize local creates/imports. OS releases SQLite's reservation if the process exits."""
+        root_key = os.path.normcase(str(Path(self.workspace_root).resolve()))
+        digest = hashlib.sha256(os.fsencode(root_key)).hexdigest()
+        lock_path = Path(tempfile.gettempdir()) / f"sw008-project-create-{digest}.db"
+        with closing(sqlite3.connect(lock_path, timeout=15.0)) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as error:
+                raise ProjectIdentityError("另一次项目操作占用编号或无法取得编号锁，请稍后重试。") from error
+            self.check_project_destination(project_id, destination, replace=replace, moving_from=moving_from)
+            yield
+
+    def import_project_id(self, source: str) -> str:
+        project = self._scanner.try_identify_project(source)
+        return project.project_id if project else self._extract_id_from_dirname(source)
 
     def import_project(
         self,
@@ -383,23 +427,25 @@ class ProjectService:
         # D-344 同类：窗口导入和命令行 project import、project create 同一个落点函数（PLC 进 0100_PLC自动化，其余进 Python 在研目录）
         dest_path = os.path.join(resolve_project_destination(self.workspace_root, self.detect_stack(src)), dirname)
 
-        if os.path.exists(dest_path):
-            if not force:
-                raise FileExistsError(f"目标路径已存在: {dest_path}（使用 force=True 覆盖）")
-            shutil.rmtree(dest_path, ignore_errors=True)
+        project_id = self.import_project_id(src)
+        with self.reserve_project_destination(project_id, dest_path, replace=force, moving_from=src if move else None):
+            if os.path.exists(dest_path):
+                if not force:
+                    raise FileExistsError(f"目标路径已存在: {dest_path}（使用 force=True 覆盖）")
+                shutil.rmtree(dest_path, ignore_errors=True)
 
-        os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+            os.makedirs(os.path.dirname(dest_path), exist_ok=True)
 
-        if move:
-            shutil.move(src, dest_path)
-        else:
-            shutil.copytree(src, dest_path)
+            if move:
+                shutil.move(src, dest_path)
+            else:
+                shutil.copytree(src, dest_path)
 
-        # 补全 .copier-answers.yml
-        try:
-            self.retrofit_project_by_path(dest_path)
-        except FileExistsError:
-            pass  # 已有 .copier-answers.yml，正常
+            # 补全 .copier-answers.yml
+            try:
+                self.retrofit_project_by_path(dest_path)
+            except FileExistsError:
+                pass  # 已有 .copier-answers.yml，正常
 
         # 同步到 DB 缓存（如果 DB 已注入）
         if self.db is not None:
@@ -1098,31 +1144,41 @@ class ProjectService:
         return ProjectScanner.get_project_mtime(project_path)
 
     def is_git_hooks_installed(self, project_path: str) -> bool:
-        """检查指定项目是否已安装 auto-pm Git 提交门禁钩子"""
-        hook_path = os.path.join(project_path, ".git", "hooks", "pre-commit")
-        if not os.path.isfile(hook_path):
-            return False
+        """Check for the unmodified professional pre-commit hook."""
         try:
-            with open(hook_path, encoding="utf-8") as f:
-                content = f.read()
-            return "auto-pm pre-commit" in content
-        except Exception:
+            path = project_hooks_directory(Path(project_path)) / "pre-commit"
+            return hook_contents(path) == _project_hook_script() and os.access(path, os.X_OK)
+        except (HookInstallError, OSError):
             return False
 
     def install_git_hooks(self, project_path: str) -> dict[str, Any]:
-        """为指定项目安装离线 Git Pre-commit 提交门禁与自愈钩子"""
-        if not os.path.isdir(project_path):
-            return {"success": False, "message": f"项目目录不存在: {project_path}"}
+        """Install the existing offline quality checks while preserving a project's custom hooks."""
+        try:
+            directory = project_hooks_directory(Path(project_path))
+            install_owned_hooks(directory, {"pre-commit": _project_hook_script()})
+        except (HookInstallError, OSError) as error:
+            return {"success": False, "message": f"安装钩子失败：{error}"}
+        return {"success": True, "message": "Git 提交门禁钩子安装成功"}
 
-        git_dir = os.path.join(project_path, ".git")
-        if not os.path.isdir(git_dir):
-            return {"success": False, "message": "项目未初始化 Git 仓库，无法安装门禁"}
+    def uninstall_git_hooks(self, project_path: str) -> dict[str, Any]:
+        """Only remove the exact script installed by this professional project action."""
+        if not os.path.lexists(Path(project_path) / ".git"):
+            return {"success": True, "message": "该项目无独立的 Git 钩子可卸载"}
+        try:
+            path = project_hooks_directory(Path(project_path)) / "pre-commit"
+            current = hook_contents(path)
+            if current is None:
+                return {"success": True, "message": "钩子不存在，无需卸载"}
+            if current != _project_hook_script():
+                return {"success": False, "message": f"已保留现有的自定义 pre-commit 钩子：{path}"}
+            path.unlink()
+        except (HookInstallError, OSError) as error:
+            return {"success": False, "message": f"卸载钩子失败：{error}"}
+        return {"success": True, "message": "Git 提交门禁钩子已卸载"}
 
-        hooks_dir = os.path.join(git_dir, "hooks")
-        os.makedirs(hooks_dir, exist_ok=True)
-        hook_path = os.path.join(hooks_dir, "pre-commit")
 
-        hook_content = """#!/bin/sh
+def _project_hook_script() -> bytes:
+    return """#!/bin/sh
 # auto-pm pre-commit hook (automatically installed)
 PROJECT_ROOT=$(git rev-parse --show-toplevel)
 VENV_DIR=""
@@ -1218,41 +1274,4 @@ fi
 
 echo "✅ [auto-pm pre-commit] 门禁与自愈检查全部通过，允许提交！"
 exit 0
-"""
-
-        try:
-            with open(hook_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(hook_content)
-
-            # 设置可执行权限
-            try:
-                import stat
-                os.chmod(hook_path, os.stat(hook_path).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-            except Exception as e:
-                log.warning("设置钩子可执行权限失败: %s", e)
-
-            log.info("项目已安装 Git 提交门禁钩子: %s", hook_path)
-            return {"success": True, "message": "Git 提交门禁钩子安装成功"}
-        except Exception as e:
-            log.error("安装 Git 提交门禁钩子失败: %s", e)
-            return {"success": False, "message": f"安装钩子失败: {e}"}
-
-    def uninstall_git_hooks(self, project_path: str) -> dict[str, Any]:
-        """为指定项目卸载 Git Pre-commit 提交门禁钩子"""
-        hook_path = os.path.join(project_path, ".git", "hooks", "pre-commit")
-        if not os.path.isfile(hook_path):
-            return {"success": True, "message": "钩子不存在，无需卸载"}
-
-        try:
-            # 校验是否是 auto-pm 的钩子
-            with open(hook_path, encoding="utf-8") as f:
-                content = f.read()
-            if "auto-pm pre-commit" in content:
-                os.remove(hook_path)
-                log.info("项目已卸载 Git 提交门禁钩子: %s", hook_path)
-                return {"success": True, "message": "Git 提交门禁钩子卸载成功"}
-            else:
-                return {"success": False, "message": "检测到非 auto-pm 拥有的 pre-commit 钩子，已安全跳过以防覆盖"}
-        except Exception as e:
-            log.error("卸载 Git 提交门禁钩子失败: %s", e)
-            return {"success": False, "message": f"卸载钩子失败: {e}"}
+""".encode()

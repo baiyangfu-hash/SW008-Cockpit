@@ -21,7 +21,8 @@ Item {
     function openDeleteProject(pid, pname)       { deleteConfirmDialog.projectId = pid; deleteConfirmDialog.projectName = pname; deleteConfirmDialog.open() }
     function openApplyTemplate(pid, pname)       { templateApplyDialog.open(pid, pname) }
     function openPmInitializeConfirm()           { pmInitializeConfirmDialog._isOpen = true }
-    function openPmSessionArchive()              { pmSessionArchiveDialog.open() }
+    function openPmSessionArchive(pid)           { pmSessionArchiveDialog.open(pid) }
+    function closePmSessionArchive()             { pmSessionArchiveDialog.close() }
     function openSpecIndex()                     { specIndexDialog.open() }
     function openSpecReport()                    { specReportDialog.open() }
     function openSpecFrontmatter()               { specFrontmatterDialog.open() }

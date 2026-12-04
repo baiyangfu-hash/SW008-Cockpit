@@ -34,6 +34,8 @@ Rectangle {
     signal requestChangeWorkspaceFolder(url folder)
 
     // ── 内部状态 ────────────────────────────────────────
+    property string currentProjectId: ""
+    onCurrentProjectIdChanged: if (visible) loadData()
     property var settingsData: ({})
     property var pmSessionData: ({})
     property string errorMessage: ""
@@ -54,7 +56,7 @@ Rectangle {
         }
         // 加载 PM_SESSION 健康
         if (systemBridge.hasService) {
-            pmSessionData = systemBridge.runPmSessionCheck()
+            pmSessionData = systemBridge.runPmSessionCheck(root.currentProjectId)
         } else {
             pmSessionData = {"error": "未启用 PM_SESSION 服务"}
         }

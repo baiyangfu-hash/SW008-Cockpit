@@ -92,6 +92,8 @@ from auto_pm.ui.cli.worktree import worktree_group  # noqa: E402
 
 CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
 
+from auto_pm.application.core.project_scanner import ProjectIdentityError
+
 console = Console()
 
 
@@ -124,6 +126,8 @@ class _CliGroup(click.Group):
     def invoke(self, ctx: click.Context) -> object:
         try:
             return super().invoke(ctx)
+        except ProjectIdentityError as error:
+            raise click.ClickException(str(error)) from error
         except ContinuityStoreBindingError as error:
             click.echo(f"错误：{error}", err=True)
             ctx.exit(1)

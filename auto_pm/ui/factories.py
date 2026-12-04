@@ -148,6 +148,7 @@ def make_pm_session_service(workspace_root: str) -> Any | None:
             PmSessionCheckService,
             PmSessionParser,
             generate_view,
+            select_pm_session,
         )
 
         class _PmSessionViewAggregator:
@@ -156,21 +157,15 @@ def make_pm_session_service(workspace_root: str) -> Any | None:
             def __init__(self, workspace_root: str) -> None:
                 self._workspace_root = workspace_root
 
-            def _find_pm_session(self) -> Path | None:
-                """在工作空间根或一级子目录中查找 PM_SESSION_*.md"""
-                workspace = Path(self._workspace_root)
-                pm_session_files = list(workspace.glob("PM_SESSION_*.md"))
-                if not pm_session_files:
-                    for sub in workspace.iterdir():
-                        if sub.is_dir():
-                            pm_session_files.extend(sub.glob("PM_SESSION_*.md"))
-                            if pm_session_files:
-                                break
-                return pm_session_files[0] if pm_session_files else None
+            def _find_pm_session(self, project_id: str) -> Path | None:
+                try:
+                    return select_pm_session(Path(self._workspace_root), project_id, workspace=True)
+                except FileNotFoundError:
+                    return None
 
-            def generate_view(self) -> dict[str, Any]:
+            def generate_view(self, project_id: str = "") -> dict[str, Any]:
                 """生成 PM_SESSION 只读视图"""
-                file_path = self._find_pm_session()
+                file_path = self._find_pm_session(project_id)
                 if file_path is None:
                     return {"error": _NO_PM_SESSION_MESSAGE}
                 parser = PmSessionParser()
@@ -181,9 +176,9 @@ def make_pm_session_service(workspace_root: str) -> Any | None:
                     "view": view_str,
                 }
 
-            def check(self) -> dict[str, Any]:
+            def check(self, project_id: str = "") -> dict[str, Any]:
                 """运行 PM_SESSION 健康检查"""
-                file_path = self._find_pm_session()
+                file_path = self._find_pm_session(project_id)
                 if file_path is None:
                     return {"error": _NO_PM_SESSION_MESSAGE}
                 checker = PmSessionCheckService()
@@ -201,7 +196,7 @@ def make_pm_session_service(workspace_root: str) -> Any | None:
                     "is_healthy": result.is_healthy,
                 }
 
-            def archive(self, section: str, keep_recent: int = 0, dry_run: bool = False) -> dict[str, Any]:
+            def archive(self, section: str, keep_recent: int = 0, dry_run: bool = False, project_id: str = "") -> dict[str, Any]:
                 """归档指定章节的早期内容（M5 CHG-117 新增）
 
                 Args:
@@ -209,7 +204,7 @@ def make_pm_session_service(workspace_root: str) -> Any | None:
                     keep_recent: 保留最近 N 行（§8 表示保留最新 N 条 skill_handoff）
                     dry_run: 仅预览，不实际修改文件
                 """
-                file_path = self._find_pm_session()
+                file_path = self._find_pm_session(project_id)
                 if file_path is None:
                     return {"error": _NO_PM_SESSION_MESSAGE}
 
