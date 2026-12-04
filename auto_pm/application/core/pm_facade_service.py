@@ -719,12 +719,12 @@ class PmFacadeService:
         With a committed approver PIN the approval needs ``approval_pin``; the approver and evidence then come from it.
         """
 
-        self._require_card_checklist(card)
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash) or not hmac.compare_digest(
             actual_hash, expected_plan_hash
         ):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
+        self._require_card_checklist(card)
         approver, approval_evidence_ref = self.resolve_approval(
             approval_pin=approval_pin,
             approver=approver,

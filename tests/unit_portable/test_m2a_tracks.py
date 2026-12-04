@@ -81,6 +81,10 @@ def test_approval_independently_refuses_out_of_scope_declaration(tmp_path):
     received = reviewed.model_dump()
     received["execution_grant"]["declared_dirty_paths"] = (RULE,)
     card = PlanningScopeCard.model_validate(received)
+    with pytest.raises(PmFacadeError, match="plan_hash"):
+        facade.approve_planning_scope_card(card, expected_plan_hash=card.plan_hash, approver="", approval_evidence_ref="")
+    # A client can compute a matching digest. It still cannot declare a file outside the reviewed scope.
+    card = card.model_copy(update={"plan_hash": facade._planning_scope_card_hash(card)})
     with pytest.raises(PmFacadeError, match="可改范围未逐项点名"):
         facade.approve_planning_scope_card(card, expected_plan_hash=card.plan_hash, approver="", approval_evidence_ref="")
     assert not any(tmp_path.rglob("DEC-*.md"))
