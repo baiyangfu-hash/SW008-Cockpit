@@ -236,21 +236,24 @@ class WorkspaceContextService:
             development_root=mapping.development_root, read_set=tuple(evidence), evidence_id=identity,
         )
 
-    def registered_project_path(self, project_id: str) -> Path:
+    def registered_project_path(self, project_id: str, *, registry_text: str | None = None) -> Path:
         """Verify a repair target independently of the business ledger and runtime release."""
-        local = self._personal_mapping()
-        if local is not None:
-            return self._workspace_root / self._registered_local_mapping(local, project_id).project_root
-        _, mappings = self._load_registry()
+        if registry_text is None:
+            local = self._personal_mapping()
+            if local is not None:
+                return self._workspace_root / self._registered_local_mapping(local, project_id).project_root
+        _, mappings = self._load_registry() if registry_text is None else self._parse_registry(registry_text)
         mapping = self._mapping_for_id(project_id, mappings)
         path, _ = self._project_from_mapping(mapping)
         if self._mapped_directory(mapping.development_root, "development_root") != path:
             raise WorkspaceContextError("维修目标与已登记开发目录不符")
         return path
 
-    def registered_project_ids(self) -> tuple[str, ...]:
+    def registered_project_ids(self, *, registry_text: str | None = None) -> tuple[str, ...]:
         """Read-only list of the project ids the Workspace Registry declares."""
 
+        if registry_text is not None:
+            return tuple(self._parse_registry(registry_text)[1])
         local = self._personal_mapping()
         return tuple(p.project_id for p in self._local_mappings(local)) if local is not None else tuple(self._load_registry()[1])
 
@@ -261,8 +264,12 @@ class WorkspaceContextService:
             raise WorkspaceContextError(
                 f"Workspace Registry 不存在: {self._relative(self._registry_path)}"
             )
+        return self._parse_registry(self._read_text(self._registry_path))
+
+    @staticmethod
+    def _parse_registry(text: str) -> tuple[WorkspaceRegistry, dict[str, WorkspaceProjectMapping]]:
         try:
-            registry = WorkspaceRegistry.model_validate_json(self._read_text(self._registry_path))
+            registry = WorkspaceRegistry.model_validate_json(text)
         except ValueError as error:
             raise WorkspaceContextError("Workspace Registry schema 无效") from error
         mappings: dict[str, WorkspaceProjectMapping] = {}

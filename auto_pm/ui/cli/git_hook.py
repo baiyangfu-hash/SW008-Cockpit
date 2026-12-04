@@ -79,17 +79,13 @@ def cmd_pre_commit(ctx: click.Context) -> None:
 @click.pass_context
 def professional_mode(ctx: click.Context, project_path: Path) -> None:
     """Read the original workspace policy for the optional professional quality hook."""
-    from auto_pm.application.core.studio_state_service import studio_mode
-    from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+    from auto_pm.application.core.studio_state_service import professional_hook_paused
 
     root = _control_root(ctx).resolve()
     try:
-        if studio_mode(root) == "PAUSED":
-            context = WorkspaceContextService(str(root))
-            if any(context.registered_project_path(pid) == project_path.resolve()
-                   for pid in context.registered_project_ids()):
-                click.echo("PAUSED")
-                return
+        if professional_hook_paused(root, project_path):
+            click.echo("PAUSED")
+            return
     except (OSError, RuntimeError, ValueError) as error:
         raise click.ClickException(f"无法核实工程的自动检查状态：{error}") from error
     click.echo("RUN")

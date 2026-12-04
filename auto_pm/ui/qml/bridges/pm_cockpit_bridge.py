@@ -25,7 +25,7 @@ from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeSe
 from auto_pm.application.core.studio_state_service import (
     attach_window,
     pause_on_close,
-    studio_mode,
+    studio_operating_status,
     studio_registered,
     transition,
 )
@@ -277,7 +277,10 @@ class PmCockpitBridge(QObject):
         if self._window_session is None:
             return {"mode": ""}
         try:
-            state = {"mode": studio_mode(self._studio_root)}
+            status = studio_operating_status(self._studio_root)
+            state = {"mode": status["mode"]}
+            if status["recovery_pending"]:
+                state.update(recoveryHint=status["next_action"])
             if not (self._studio_root / ".git").exists():
                 state["workspaceHint"] = (
                     "可在这里登记工程、保存私人草稿。需暂停工作室、本人维修或让 Agent 领单时，"

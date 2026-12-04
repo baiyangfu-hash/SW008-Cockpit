@@ -81,6 +81,8 @@ for name, description in (
     ("pause", "本人暂停营业，保留在办工作与断点。"),
     ("resume", "本人显式恢复营业。"),
     ("repair-hook", "在限定维修中恢复驾驶舱项目钩子，保留已有第三方钩子。"),
+    ("disable-hook", "本人停用本次限定工程的驾驶舱专业钩子，保留团队钩子与账本。"),
+    ("abandon-maintenance", "暂停本次维修并冻结原现场。仍需原范围复核才能恢复营业。"),
     ("end-maintenance", "本人确认结束条件，复核账本和钩子后回到暂停。"),
 ):
     studio_group.add_command(_simple_owner_command(name, description))

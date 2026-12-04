@@ -268,3 +268,133 @@ def test_later_draft_retires_an_otherwise_valid_verified_backup(workspace):
     assert studio_mode(root) == "MAINTENANCE"
     # Keep the newer fixture available for independent investigation.
     assert original != backup.read_bytes()
+
+
+def test_owner_can_disable_only_the_declared_product_hook_and_commits_stay_frozen(workspace, monkeypatch):
+    from auto_pm.application.core.project_service import ProjectService
+    from auto_pm.application.core.studio_state_service import professional_hook_paused
+
+    root, _ = workspace
+    team = root / ".git/hooks/commit-msg"
+    team.write_bytes(b"#!/bin/sh\n# managed by fixture team\nexit 0\n")
+    team.chmod(0o755)
+    service = ProjectService(str(root))
+    assert service.install_git_hooks(str(root))["success"]
+    enter(workspace, "hooks")
+    expected_team = team.read_bytes()
+    # A normal staged change must never turn off its pre-commit guard merely because the owner entered repair.
+    (root / "sample.md").write_text("synthetic", encoding="utf-8")
+    git(root, "add", "sample.md")
+    with pytest.raises(StudioStateError, match="暂停普通提交"):
+        professional_hook_paused(root, root)
+    attempted = subprocess.run(["git", "-C", str(root), "commit", "-m", "Synthetic daily work"],
+                               capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+    assert attempted.returncode != 0 and "暂停普通提交" in attempted.stderr
+    monkeypatch.setenv("AUTO_PM_AGENT", "fixture-agent")
+    with pytest.raises(StudioStateError, match="Agent"):
+        action(workspace, "disable-hook")
+    monkeypatch.delenv("AUTO_PM_AGENT")
+    assert service.is_git_hooks_installed(str(root))
+    action(workspace, "disable-hook")
+    assert not (root / ".git/hooks/pre-commit").exists()
+    assert team.read_bytes() == expected_team
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+    assert studio_history(root)[-2]["action"] == "disable-hook"
+
+
+def test_unapproved_hook_removal_cannot_complete_repair(workspace):
+    from auto_pm.application.core.project_service import ProjectService
+
+    root, _ = workspace
+    service = ProjectService(str(root))
+    assert service.install_git_hooks(str(root))["success"]
+    enter(workspace, "hooks")
+    (root / ".git/hooks/pre-commit").unlink()
+    with pytest.raises(StudioStateError, match="钩子"):
+        action(workspace, "end-maintenance")
+
+
+def test_abandoned_repair_preserves_original_baseline_and_refuses_healthy_empty_replacement(workspace, tmp_path):
+    from auto_pm.application.core.studio_state_service import professional_hook_paused, studio_status
+
+    root, identifier = workspace
+    store = ContinuityStore(root)
+    store.initialize("2099-01-01T00:00:00+00:00", "synthetic initial business")
+    store.db_path.write_bytes(b"broken original ledger, no known backup")
+    enter(workspace, "ledger")
+    original = studio_history(root)[-1]["state"]["maintenance"]
+    other = tmp_path / "independent"
+    other.mkdir()
+    git(other, "init", "-q")
+    git(other, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--allow-empty", "-qm", "Independent synthetic ledger root")
+    register_personal_workspace(other)
+    foreign = ContinuityStore(other)
+    foreign.initialize("2099-02-02T00:00:00+00:00", "synthetic replacement")
+    shutil.copyfile(foreign.db_path, store.db_path)
+    hold_bytes = store.db_path.read_bytes()
+    assert action(workspace, "abandon-maintenance")["mode"] == "PAUSED"
+    status = studio_status(root)
+    assert status["recovery_pending"] and identifier in status["next_action"]
+    assert studio_history(root)[-1]["state"]["mode"] == "MAINTENANCE"  # older clients remain safely frozen
+    with pytest.raises(StudioStateError), business_operation(root, "start ordinary work"):
+        pytest.fail("ordinary work escaped the hold")
+    with pytest.raises(StudioStateError), draft_operation(root, "write private draft"):
+        pytest.fail("new work touched the preserved ledger")
+    with pytest.raises(StudioStateError, match="维修"):
+        professional_hook_paused(root, root)
+    with pytest.raises(StudioStateError, match="复核"):
+        action(workspace, "resume")
+    with pytest.raises(StudioStateError, match="目标"):
+        enter(workspace, "hooks")
+    with pytest.raises(StudioStateError, match="故障前"):
+        action(workspace, "end-maintenance")
+    enter(workspace, "ledger")
+    assert studio_history(root)[-1]["state"]["maintenance"]["before"] == original["before"]
+    with pytest.raises(StudioStateError, match="故障前"):
+        action(workspace, "end-maintenance")
+    assert store.db_path.read_bytes() == hold_bytes
+
+
+def test_dirty_team_roster_uses_original_project_only_for_owner_restrictions(workspace):
+    from auto_pm.application.core.personal_project import REGISTRY
+    from auto_pm.application.core.studio_state_service import professional_hook_paused
+    root, _ = workspace
+    member, new = "SW-2099-501", "SW-2099-502"
+    shared_rows = []
+    for pid in (member, new):
+        folder = root / (pid + "_Synthetic")
+        folder.mkdir()
+        (folder / ".copier-answers.yml").write_text(
+            json.dumps({"project_id": pid, "project_name": "Synthetic", "business_line": "SW", "stack": "python"}),
+            encoding="utf-8",
+        )
+        shared_rows.append({"project_id": pid, "project_root": folder.name, "development_root": folder.name})
+    registry = root / REGISTRY
+    registry.parent.mkdir(parents=True, exist_ok=True)
+    def roster(rows):
+        return json.dumps({"schema_version": "workspace-registry.v1", "projects": rows})
+    registry.write_text(roster(shared_rows[:1]), encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "Synthetic committed membership")
+    registry.write_text(roster(shared_rows[1:]), encoding="utf-8")
+    git(root, "add", REGISTRY.as_posix())
+    for op in ("pause", "enter-maintenance"):
+        with pytest.raises(StudioStateError, match="未登记"):
+            if op == "pause":
+                action((root, new), op)
+            else:
+                enter((root, new), "ledger")
+    assert action((root, member), "pause")["mode"] == "PAUSED"
+    assert professional_hook_paused(root, root / shared_rows[0]["project_root"])
+    assert not professional_hook_paused(root, root / shared_rows[1]["project_root"])
+    assert enter((root, member), "ledger")["mode"] == "MAINTENANCE"
+    assert studio_history(root)[-1]["project_path"] == str(root / shared_rows[0]["project_root"])
+    assert action((root, member), "end-maintenance")["mode"] == "PAUSED"
+    with pytest.raises(StudioStateError, match="HEAD"):
+        action((root, member), "resume")
+    registry.write_text(roster(shared_rows[:1]), encoding="utf-8")
+    with pytest.raises(StudioStateError, match="暂存"):
+        action((root, member), "resume")
+    git(root, "add", REGISTRY.as_posix())
+    assert action((root, member), "resume")["mode"] == "ACTIVE"

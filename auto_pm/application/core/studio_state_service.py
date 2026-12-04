@@ -119,24 +119,33 @@ def _state(conn, slot: Path) -> dict:
     return state
 
 
-def _operating_status(workspace_root: str | Path) -> dict:
+def studio_operating_status(workspace_root: str | Path) -> dict:
     slot = _slot(_authority_root(workspace_root) or workspace_root)
     with journal(slot, create=False) as conn:
         state = _state(conn, slot)
+        repair = state["maintenance"]
+        held = bool(repair and repair.get("awaiting_recovery"))
         return {
-            "mode": state["mode"],
+            "mode": "PAUSED" if held else state["mode"],
+            "recovery_pending": held,
             "windows": len(state["windows"]),
             "window_managed": state["window_managed"],
-            "maintenance": state["maintenance"],
+            "maintenance": repair,
+            "next_action": (
+                f"已暂停并保留原维修现场。请本人核实原账本和钩子，"
+                f"使用 studio end-maintenance --project {repair['project']} 复核原维修范围；"
+                "需继续处理时，以原工程和目标重新进入维修。"
+                if held else ""
+            ),
         }
 
 
 def studio_mode(workspace_root: str | Path) -> str:
-    return _operating_status(workspace_root)["mode"]
+    return studio_operating_status(workspace_root)["mode"]
 
 
 def studio_status(workspace_root: str | Path) -> dict:
-    status = _operating_status(workspace_root)
+    status = studio_operating_status(workspace_root)
     root = _authority_root(workspace_root)
     if root is None:
         status["owner"] = {"ready": False, "reason": "尚未登记工作室。"}
@@ -288,7 +297,7 @@ def _hook_snapshot(root: Path, project: Path) -> dict:
         "policy": "local",
         "pre-commit": _digest(hooks / "pre-commit"),
         "commit-msg": _digest(hooks / "commit-msg"),
-        "professional": ProjectService(str(root)).is_git_hooks_installed(str(project)),
+        "professional": ProjectService(str(root)).is_git_hooks_installed(str(project), include_earlier_portable=True),
     }
 
 
@@ -313,7 +322,8 @@ def _check_exit(root: Path, repair: dict, after: dict) -> dict:
     if prior_hooks != hooks:
         if (
             repair["target"] != "hooks"
-            or not hooks.get("professional")
+            or not (hooks.get("professional") or
+                    (repair.get("disabled_hooks") == hooks and prior_hooks.get("professional") and hooks.get("pre-commit") == "missing"))
             or prior_hooks.get("policy") != "local"
             or hooks.get("policy") != "local"
             or (not prior_hooks.get("professional") and prior_hooks.get("pre-commit") != "missing")
@@ -354,6 +364,52 @@ def _check_exit(root: Path, repair: dict, after: dict) -> dict:
         service.close_read_snapshot()
 
 
+def _committed_roster(root: Path, *, require_clean: bool) -> str | None:
+    """Use only the HEAD roster for a governed project. Private personal registrations are separate."""
+    working = root / REGISTRY
+    present = os.path.lexists(working)
+    if not (root / ".git").exists() and not present:
+        return None
+
+    def git(*args):
+        return run_git_bounded_strict_text(
+            ["git", "-C", str(root), *args], default_timeout=15, error_cls=StudioStateError,
+            where=root, env=clean_git_environment(), capture_output=True,
+        )
+
+    tracked = git("ls-tree", "HEAD", "--", REGISTRY.as_posix())
+    if tracked.returncode or tracked.stderr:
+        if not present:
+            return None  # Personal registration still requires a committed owner for every transition.
+        raise StudioStateError("无法核验已提交工程清单。")
+    if not tracked.stdout.strip():
+        if present:
+            raise StudioStateError("工程清单尚未提交，不能用它授予本人维修权限。")
+        return None
+    result = git("show", "HEAD:" + REGISTRY.as_posix())
+    if result.returncode or result.stderr:
+        raise StudioStateError("无法读取已提交工程清单。")
+    if require_clean:
+        if not present or json.loads(require_safe_workspace_path(root, working, label="工程清单").read_text(encoding="utf-8-sig")) != json.loads(result.stdout):
+            raise StudioStateError("恢复营业要求工程清单与治理仓库 HEAD 一致。")
+        staged = git("diff", "--cached", "--quiet", "HEAD", "--", REGISTRY.as_posix())
+        if staged.returncode or staged.stderr:
+            raise StudioStateError("工程清单有暂存改动，恢复营业须先按原治理流程核实名册。")
+    return result.stdout
+
+
+def professional_hook_paused(root: Path, project: Path) -> bool:
+    status = studio_operating_status(root)
+    if status["mode"] == "MAINTENANCE" or status["recovery_pending"]:
+        raise StudioStateError("本人维修或待复核期间暂停普通提交。请在原工程使用经本人验证的 studio 维修命令。")
+    if status["mode"] != "PAUSED":
+        return False
+    context = WorkspaceContextService(str(root))
+    roster = _committed_roster(root, require_clean=False)
+    return any(context.registered_project_path(pid, registry_text=roster) == project.resolve()
+               for pid in context.registered_project_ids(registry_text=roster))
+
+
 def transition(
     workspace_root: str | Path,
     *,
@@ -366,33 +422,19 @@ def transition(
 ) -> dict:
     require_owner_session()
     root = Path(workspace_root).resolve()
-    if action not in {"pause", "resume", "enter-maintenance", "end-maintenance", "repair-hook"}:
+    if action not in {"pause", "resume", "enter-maintenance", "end-maintenance", "abandon-maintenance", "repair-hook", "disable-hook"}:
         raise StudioStateError("不支持此工作室操作。")
     if action == "enter-maintenance" and (
         not reason.strip() or not condition.strip() or target not in ("hooks", "ledger")
     ):
         raise StudioStateError("本人维修须声明原因、结束条件及目标（hooks 或 ledger）。")
     try:
-        if _authority_root(root) != root:
+        roster = _committed_roster(root, require_clean=action == "resume")
+        authority = _authority_root(root)
+        if authority != root and not (authority is None and roster is not None and (root / ".git").is_dir()):
             raise StudioStateError("工作室状态须在已登记工作室原控制根变更。")
-        registry = root / REGISTRY
-        if os.path.lexists(registry):
-            registry = require_safe_workspace_path(root, registry, label="已登记工程清单")
-            result = run_git_bounded_strict_text(
-                ["git", "-C", str(root), "show", "HEAD:" + REGISTRY.as_posix()],
-                default_timeout=15,
-                error_cls=StudioStateError,
-                where=root,
-                env=clean_git_environment(),
-                capture_output=True,
-            )
-            if (
-                result.returncode
-                or result.stderr
-                or json.loads(result.stdout) != json.loads(registry.read_text(encoding="utf-8-sig"))
-            ):
-                raise StudioStateError("本人操作要求已登记工程的清单与治理仓库 HEAD 一致。")
-        project = WorkspaceContextService(str(root)).registered_project_path(project_id)
+        context = WorkspaceContextService(str(root))
+        project = context.registered_project_path(project_id, registry_text=roster)
         proof_service = ApprovalProofService(root)
         owner = proof_service.committed_studio_owner()
         slot = _slot(root)
@@ -417,6 +459,9 @@ def transition(
             # attest re-reads HEAD; rotation while the PIN was entered cannot select a different owner.
             if proof.key_id != owner.key_id or proof_service.committed_studio_owner() != owner:
                 raise StudioStateError("工作室负责人登记已改变。")
+            current_roster = _committed_roster(root, require_clean=action == "resume")
+            if current_roster != roster or context.registered_project_path(project_id, registry_text=current_roster) != project:
+                raise StudioStateError("登记范围在本人确认期间改变，请重新核实。")
             audit = {
                 "owner": proof.approver,
                 "key_id": proof.key_id,
@@ -426,12 +471,21 @@ def transition(
                 "reason": reason,
             }
             repair = state["maintenance"]
+            held = bool(repair and repair.get("awaiting_recovery"))
+            if repair and action not in ("pause", "resume") and (
+                repair["project"], repair["project_path"], repair["owner_key"]
+            ) != (project_id, str(project), proof.key_id):
+                raise StudioStateError("维修必须对应发起时的本人、工程编号和目录。")
             if action in ("pause", "resume"):
                 if repair:
-                    raise StudioStateError("请先按原范围结束本人维修。")
+                    raise StudioStateError("原维修现场尚待复核，请先按原范围结束本人维修。")
                 if action == "resume" and state["window_managed"] and not state["windows"]:
                     raise StudioStateError("请先重新打开已登记工作室，再显式恢复营业。")
                 state["mode"] = "PAUSED" if action == "pause" else "ACTIVE"
+            elif action == "enter-maintenance" and held:
+                if target != repair["target"]:
+                    raise StudioStateError("再次维修须接续原工程和目标，保留首次故障快照。")
+                del repair["awaiting_recovery"]
             elif action == "enter-maintenance":
                 if repair:
                     raise StudioStateError("已有本人维修进行中，请先核对并结束原维修。")
@@ -457,13 +511,16 @@ def transition(
                 }
                 state["mode"] = "MAINTENANCE"
             else:
-                if not repair or (
-                    repair["project"],
-                    repair["project_path"],
-                    repair["owner_key"],
-                ) != (project_id, str(project), proof.key_id):
-                    raise StudioStateError("维修必须对应发起时的本人、工程编号和目录。")
-                if action == "repair-hook":
+                if not repair:
+                    raise StudioStateError("当前工程尚未进入本人维修。")
+                if action == "abandon-maintenance":
+                    # Older clients must continue to see a closed maintenance gate. No new
+                    # baseline is minted until the original scope passes its normal exit check.
+                    repair["awaiting_recovery"] = True
+                    audit["health"] = {"pending": "已暂停；保留原维修证据，尚未通过恢复核验。"}
+                elif action in ("repair-hook", "disable-hook"):
+                    if held:
+                        raise StudioStateError("维修已暂停，请以原目标重新进入维修。")
                     if repair["target"] != "hooks":
                         raise StudioStateError("钩子超出本次维修范围。")
                     from auto_pm.application.core.project_service import ProjectService
@@ -475,10 +532,17 @@ def transition(
                         raise StudioStateError(
                             "仅可修复本产品的项目提交钩子，保留团队和第三方配置。"
                         )
-                    result = ProjectService(str(root)).install_git_hooks(str(project))
+                    service = ProjectService(str(root))
+                    result = (service.install_git_hooks(str(project)) if action == "repair-hook"
+                              else service.uninstall_git_hooks(str(project)))
                     if not result["success"]:
                         raise StudioStateError(result["message"])
-                    audit.update(before=before, after=_hook_snapshot(root, project))
+                    after = _hook_snapshot(root, project)
+                    if action == "disable-hook":
+                        repair["disabled_hooks"] = after
+                    else:
+                        repair.pop("disabled_hooks", None)
+                    audit.update(before=before, after=after)
                 else:
                     try:
                         audit["after"] = _maintenance_snapshot(root, project)
@@ -492,7 +556,7 @@ def transition(
         if failure:
             raise StudioStateError(failure)
         return {
-            "mode": state["mode"],
+            "mode": "PAUSED" if state["maintenance"] and state["maintenance"].get("awaiting_recovery") else state["mode"],
             "project": project_id,
             "action": action,
             "owner": proof.approver,

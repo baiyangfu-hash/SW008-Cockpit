@@ -1197,7 +1197,10 @@ class ProjectService:
             current = hook_contents(path)
             if current is None:
                 return {"success": True, "message": "钩子不存在，无需卸载"}
-            if current not in (_project_hook_script(), _scoped_project_hook_script(self.workspace_root)):
+            script = _scoped_project_hook_script(self.workspace_root)
+            if current not in (_project_hook_script(), script) and not earlier_portable_hook(
+                current, script, shlex.join(hook_launcher_argv()).encode("utf-8")
+            ):
                 return {"success": False, "message": f"已保留现有的自定义 pre-commit 钩子：{path}"}
             path.unlink()
         except (HookInstallError, OSError) as error:
