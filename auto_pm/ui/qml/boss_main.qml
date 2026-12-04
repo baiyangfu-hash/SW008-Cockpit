@@ -107,8 +107,9 @@ ApplicationWindow {
     property var snapshot: ({ projects: [], activities: [], notices: [] })
     property var planningDraft: null
     property string statusMessage: ""
-    // Failures stay up until dismissed or until the same action later succeeds; the 5 s snapshot refresh clears
-    // statusMessage, so a failure shown only there disappears before the user has read it.
+    property string lastDraftMessage: ""
+    property string snapshotProblem: ""
+    // Failed actions remain visible even when the user starts another action.
     property string actionAlert: ""
     property string actionAlertKey: ""
     // The standalone window owns its bridge: closing or destroying it seals the bridge for good. An embedding host sets this to false so that
@@ -117,12 +118,12 @@ ApplicationWindow {
 
     function refreshSnapshot() {
         if (typeof pmCockpitBridge === "undefined") {
-            statusMessage = "驾驶舱桥接尚未连接。"
+            snapshotProblem = "驾驶舱桥接尚未连接。"
             return
         }
         var response = pmCockpitBridge.requestSnapshot()
         if (!response.accepted && !response.busy) {
-            statusMessage = response.message || "无法读取驾驶舱状态。"
+            snapshotProblem = response.message || "无法读取驾驶舱状态。"
         }
     }
 
@@ -280,7 +281,7 @@ ApplicationWindow {
         planningWorkflow: root.snapshot.planning_workflow || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
-        statusMessage: root.statusMessage
+        statusMessage: [root.statusMessage, root.snapshotProblem].filter(function(s) { return s !== "" }).join("\n")
         actionAlert: root.actionAlert
         onScopeError: function(message) {
             if (message) root.raiseActionAlert("daily-scope", message)
@@ -294,12 +295,18 @@ ApplicationWindow {
         onCopyHandoffRequested: function(projectId, requestId) {
             root.statusMessage = pmCockpitBridge.copyPlanningHandoff(projectId, requestId)
         }
-        onDraftInputChanged: root.planningDraft = null
+        onDraftInputChanged: {
+            root.planningDraft = null
+            if (root.statusMessage === root.lastDraftMessage)
+                root.statusMessage = ""
+            root.lastDraftMessage = ""
+        }
         onPlanningDraftRequested: function(projectId, objective, acceptanceText, kind) {
             var response = pmCockpitBridge.createPlanningDraft(
                 projectId, objective, acceptanceText, kind
             )
-            root.statusMessage = response.message || "草稿未保存。"
+            root.lastDraftMessage = response.message || "草稿未保存。"
+            root.statusMessage = root.lastDraftMessage
             root.planningDraft = response.success ? response.draft : null
             if (response.success) root.refreshSnapshot()
         }
@@ -353,9 +360,9 @@ ApplicationWindow {
             root.refreshStudio()
             if (response.success) {
                 root.snapshot = response.snapshot
-                root.statusMessage = ""
+                root.snapshotProblem = ""
             } else {
-                root.statusMessage = response.message || "状态刷新失败；已保留上次可信结果。"
+                root.snapshotProblem = response.message || "状态刷新失败；已保留上次可信结果。"
             }
         }
         function onEvidenceFinished(response) {
