@@ -4,7 +4,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 
@@ -21,7 +21,12 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
-from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_control_root
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    _transient_drive_spelling,
+    require_control_root,
+    require_safe_workspace_path,
+)
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     enclosing_personal_workspace,
@@ -105,6 +110,52 @@ def test_replay_and_refuse_reused_number_or_replaced_directory(studio):
     assert any("替换" in notice for notice in snapshot.notices)
     assert context.resolve(b_id, start_path=b).subject_project_id == b_id
     assert context.resolve(start_path=b).subject_project_id == b_id
+
+
+def test_only_the_exact_local_drive_spelling_is_eligible_for_a_second_check():
+    original = PureWindowsPath("C:/studio/ledger.sqlite")
+    assert _transient_drive_spelling(original, PureWindowsPath("//?/C:/studio/ledger.sqlite"))
+    for alternate in (
+        "//?/D:/studio/ledger.sqlite", "//?/C:/other/ledger.sqlite", "//?/UNC/server/share/ledger.sqlite",
+        "//server/share/ledger.sqlite", "//./C:/studio/ledger.sqlite", "D:/studio/ledger.sqlite",
+    ):
+        assert not _transient_drive_spelling(original, PureWindowsPath(alternate))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows final-path lookups and NTFS junctions")
+@pytest.mark.parametrize("install_junction", (False, True), ids=("file-moved", "replaced-with-junction"))
+def test_studio_guard_rechecks_a_file_that_moves_between_windows_lookups(tmp_path, monkeypatch, install_junction):
+    import _winapi
+    import ntpath
+
+    root = tmp_path.resolve(strict=True)
+    container = root / "original"
+    container.mkdir()
+    file = container / "studio-state.sqlite"
+    file.write_bytes(b"synthetic")
+    saved = root / "saved"
+    original_lookup = ntpath._getfinalpathname
+    moved = False
+
+    def move_after_first_lookup(path):
+        nonlocal moved
+        result = original_lookup(path)
+        if not moved and Path(path) == file:
+            moved = True
+            container.rename(saved)
+            if install_junction:
+                _winapi.CreateJunction(str(saved), str(container))
+        return result
+
+    # CPython looks up the path a second time before removing the extended drive prefix.
+    monkeypatch.setattr(ntpath, "_getfinalpathname", move_after_first_lookup)
+    if install_junction:
+        with pytest.raises(ControlRootGuardError, match="symlink/junction"):
+            require_safe_workspace_path(root, file, label="工作室状态")
+    else:
+        assert require_safe_workspace_path(root, file, label="工作室状态") == file
+        assert not file.exists()
+    assert moved and (saved / file.name).read_bytes() == b"synthetic"
 
 
 def test_nested_git_or_team_registry_never_converts_into_a_plain_registration(studio):
