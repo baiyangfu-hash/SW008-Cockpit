@@ -25,6 +25,7 @@ from auto_pm.application.core.chg_tracking_service import check_project_chg_trac
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
 from auto_pm.infrastructure.personal_planning import change_ledger_directory
+from auto_pm.infrastructure.studio_guard import studio_write
 from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity
 
 console = Console()
@@ -160,7 +161,8 @@ def cmd_reconcile(
     if auto_fix and not diff.is_clean:
         console.print()
         console.print("[bold yellow]启动自动修复...[/bold yellow]")
-        reconciler.auto_fix(str(directory), diff)
+        with studio_write(app_ctx.workspace_root, "修复变更台账", click.ClickException):
+            reconciler.auto_fix(str(directory), diff)
         # 修复后重新对账（孤儿记录无法自动修复，会保留）
         new_diff = reconciler.reconcile(str(directory))
         console.print()

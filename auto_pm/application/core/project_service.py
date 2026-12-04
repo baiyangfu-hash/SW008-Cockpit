@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import sqlite3
 import tempfile
 from collections.abc import Iterator
@@ -44,9 +45,12 @@ from auto_pm.infrastructure.db.repository import ChangeRequestRepository, Projec
 from auto_pm.infrastructure.git_hook_install import (
     HookInstallError,
     hook_contents,
+    hook_launcher_argv,
     install_owned_hooks,
     project_hooks_directory,
 )
+from auto_pm.infrastructure.studio_guard import studio_action
+from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.infrastructure.user_name import current_user_name
 from auto_pm.infrastructure.utils.file_utils import StaleFileError, get_mtime, write_file
 
@@ -229,8 +233,8 @@ class ProjectService:
         Raises:
             RuntimeError: 未注入 DatabaseManager
         """
-        if self._repo is None:
-            raise RuntimeError("未注入 DatabaseManager，无法使用缓存模式")
+        if self._repo is None or not Path(self.db.db_path).is_file():
+            raise RuntimeError("工程索引尚不可用，请从工程目录读取清单")
 
         # An ID-keyed database cannot represent independent roots with the same legacy ID.
         projects = self.list_projects()
@@ -934,6 +938,7 @@ class ProjectService:
 
     # ── DB 缓存同步 ──────────────────────────────────────
 
+    @studio_action(lambda self: self.workspace_root, StudioStateError)
     def sync_to_cache(self, force_full: bool = False) -> dict[str, Any]:
         """同步文件系统项目到 DB 缓存
 
@@ -1147,7 +1152,9 @@ class ProjectService:
         """Check for the unmodified professional pre-commit hook."""
         try:
             path = project_hooks_directory(Path(project_path)) / "pre-commit"
-            return hook_contents(path) == _project_hook_script() and os.access(path, os.X_OK)
+            return hook_contents(path) in (
+                _project_hook_script(), _scoped_project_hook_script(self.workspace_root),
+            ) and os.access(path, os.X_OK)
         except (HookInstallError, OSError):
             return False
 
@@ -1155,7 +1162,10 @@ class ProjectService:
         """Install the existing offline quality checks while preserving a project's custom hooks."""
         try:
             directory = project_hooks_directory(Path(project_path))
-            install_owned_hooks(directory, {"pre-commit": _project_hook_script()})
+            install_owned_hooks(
+                directory, {"pre-commit": _scoped_project_hook_script(self.workspace_root)},
+                previous={"pre-commit": hashlib.sha256(_project_hook_script()).hexdigest()},
+            )
         except (HookInstallError, OSError) as error:
             return {"success": False, "message": f"安装钩子失败：{error}"}
         return {"success": True, "message": "Git 提交门禁钩子安装成功"}
@@ -1169,12 +1179,28 @@ class ProjectService:
             current = hook_contents(path)
             if current is None:
                 return {"success": True, "message": "钩子不存在，无需卸载"}
-            if current != _project_hook_script():
+            if current not in (_project_hook_script(), _scoped_project_hook_script(self.workspace_root)):
                 return {"success": False, "message": f"已保留现有的自定义 pre-commit 钩子：{path}"}
             path.unlink()
         except (HookInstallError, OSError) as error:
             return {"success": False, "message": f"卸载钩子失败：{error}"}
         return {"success": True, "message": "Git 提交门禁钩子已卸载"}
+
+
+def _scoped_project_hook_script(workspace_root: str) -> bytes:
+    # This optional project hook owns the formatter/restaging process.
+    # The separately installed workspace and team governance hooks keep their rules.
+    root = Path(workspace_root).resolve().as_posix()
+    command = shlex.join([*hook_launcher_argv(), "-w", root, "--control-root", root,
+                          "git-hook", "professional-mode"])
+    prefix = f'''MODE=$({command} "$PROJECT_ROOT") || exit 1
+case "$MODE" in
+    PAUSED) echo "[auto-pm] 工作室暂停，个人工程自动检查与暂存已停止。" >&2; exit 0 ;;
+    RUN) ;;
+    *) echo "[auto-pm] 无法核实工作室状态。" >&2; exit 1 ;;
+esac
+'''
+    return _project_hook_script().replace(b'VENV_DIR=""', prefix.encode() + b'VENV_DIR=""', 1)
 
 
 def _project_hook_script() -> bytes:

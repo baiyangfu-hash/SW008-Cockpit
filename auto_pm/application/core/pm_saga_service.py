@@ -28,6 +28,7 @@ from auto_pm.application.core.ai_handoff_service import (
     HandoffNotFoundError,
 )
 from auto_pm.infrastructure.personal_planning import planning_record_path
+from auto_pm.infrastructure.studio_guard import studio_action
 
 if TYPE_CHECKING:
     pass
@@ -120,6 +121,7 @@ class PmClosureSagaCoordinator:
         """读取指定 request_id 的 Saga 事务状态日志。"""
         return self._load_saga_log(request_id)
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def execute_saga(
         self,
         request_id: str,
@@ -180,6 +182,7 @@ class PmClosureSagaCoordinator:
             simulate_fail_at=simulate_fail_at,
         )
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def resume_saga(
         self,
         request_id: str,
@@ -226,6 +229,7 @@ class PmClosureSagaCoordinator:
             simulate_fail_at=simulate_fail_at,
         )
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def compensate_saga(
         self,
         request_id: str,

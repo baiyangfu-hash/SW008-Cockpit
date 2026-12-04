@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -32,6 +34,39 @@ REQUEST = "REQ-SYNTHETIC-ONLY-901"
 PROJECT = PID + "_Rehearsal"
 
 
+@contextmanager
+def resumed_studio(root: Path, pin: str, base: Path):
+    """After the draft window closes, reopen the installed cockpit using its real owner control."""
+    with tempfile.TemporaryDirectory(prefix="studio-sync-", dir=base) as temp:
+        sync = Path(temp)
+        probe = Path(__file__).with_name("installed_workflow_qt_probe.py").resolve()
+        log_path = sync / "studio.log"
+        with log_path.open("w", encoding="utf-8") as log, subprocess.Popen(
+            [sys.executable, "-I", "-X", "utf8", str(probe), "--resume-studio", str(root), PID, str(sync)],
+            cwd=root, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QML_DISABLE_DISK_CACHE": "1"},
+        ) as child:
+            try:
+                assert child.stdin is not None
+                child.stdin.write(pin + "\n")
+                child.stdin.close()
+                until = time.monotonic() + 60
+                while not (sync / "active").exists():
+                    if child.poll() is not None or time.monotonic() >= until:
+                        raise AssertionError(f"Studio did not resume: {log_path.read_text(encoding='utf-8')}")
+                    time.sleep(0.1)
+                yield
+            finally:
+                (sync / "stop").touch()
+                try:
+                    code = child.wait(timeout=25)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait(timeout=10)
+                    raise
+                assert code == 0, log_path.read_text(encoding="utf-8")
+
+
 def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None) -> None:
     assert Path(auto_pm.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     assert not any((p / ".git").exists() for p in (base, *base.parents))
@@ -50,7 +85,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
         "test_sample.py": "from sample import RESULT\n\n\ndef test_sample() -> None:\n    assert RESULT == 42\n",
     }
     target = 43 + secrets.randbelow(56) if luna else 43
-    with tempfile.TemporaryDirectory(prefix="sw008-scope-rehearsal-", dir=base) as temp:
+    with tempfile.TemporaryDirectory(prefix="sw008-scope-rehearsal-", dir=base) as temp, ExitStack() as windows:
         root = Path(temp).resolve()
 
         personal = scenario == "personal-resume" or luna
@@ -141,6 +176,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             )
             assert gui.returncode == 0, gui.stdout + gui.stderr
             assert "GUI_DRAFT_SAVED" in gui.stdout.splitlines()
+            windows.enter_context(resumed_studio(root, pin, base))
             if luna:
                 gui_argv, = [json.loads(line.removeprefix("GUI_ORIENT_ARGV=")) for line in gui.stdout.splitlines()
                              if line.startswith("GUI_ORIENT_ARGV=")]

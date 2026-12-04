@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from auto_pm import __version__
 from auto_pm.contracts.intake import (
     DISPOSITION_RANK,
     OPEN_INTAKE_STATUSES,
@@ -48,10 +49,15 @@ class IntakeStore(ContinuityStore):
     """Append-and-decide persistence for inbox items, with an event trail for every change."""
 
     @contextmanager
-    def _intake_transaction(self) -> Iterator[sqlite3.Connection]:
-        if not self.ledger_exists():
-            raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
-        with self._transaction() as conn:
+    def _intake_transaction(self, *, private_draft: bool = False) -> Iterator[sqlite3.Connection]:
+        if private_draft and self._personal_root is not None:
+            self._require_control_root()
+            transaction = self._pre_auth_draft_transaction(self._utc_now().isoformat())
+        else:
+            if not self.ledger_exists():
+                raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
+            transaction = self._transaction()
+        with transaction as conn:
             if not self._schema_versions(conn):
                 raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
             conn.execute(INTAKE_ITEMS_DDL)
@@ -136,7 +142,9 @@ class IntakeStore(ContinuityStore):
         """Record one raw note; a replay of the same request with the same content returns it with ``False``."""
 
         now = self._utc_now().isoformat()
-        with self._intake_transaction() as conn:
+        if self._personal_root is None and not self.ledger_exists():
+            self.initialize(now, __version__)
+        with self._intake_transaction(private_draft=True) as conn:
             seq = int(
                 conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM intake_notes WHERE project_id=?",
@@ -593,7 +601,7 @@ class IntakeStore(ContinuityStore):
         self, request_id: str, classification: IntakeClassification, item_id: str = ""
     ) -> IntakeClassification:
         """Retain the legacy store API; facade planning uses the atomic card submission."""
-        with self._intake_transaction() as conn:
+        with self._intake_transaction(private_draft=not item_id) as conn:
             return self._bind_planning_classification(
                 conn, request_id, classification, item_id, self._utc_now().isoformat()
             )
@@ -679,16 +687,10 @@ class IntakeStore(ContinuityStore):
         return classification
 
     def get_planning_classification(self, request_id: str) -> tuple[IntakeClassification, str] | None:
-        """Return the bound classification and inbox item id of a plan request, if any.
-
-        The lookup sits on the plan path, so it runs in a short write transaction like every other step
-        of that path instead of the strict read snapshot, which refuses while another connection holds
-        the database file open. It creates nothing.
-        """
-
+        """Read the draft classification without opening a writable transaction."""
         if not self.ledger_exists():
             return None
-        with self._transaction() as conn:
+        with self._read_connection() as conn:
             if not self._table_exists(conn, "planning_draft_intake_bindings"):
                 return None
             row = conn.execute(

@@ -111,6 +111,8 @@ from auto_pm.infrastructure.personal_workspace import (
     is_plain_personal_workspace,
     personal_state_root,
 )
+from auto_pm.infrastructure.studio_guard import studio_write
+from auto_pm.infrastructure.studio_journal import set_current_backup
 
 
 class ContinuityStoreError(RuntimeError):
@@ -1221,11 +1223,16 @@ class ContinuityStore:
                 statement = ""
 
     def initialize(self, now: str, tool_version: str) -> None:
+        self._check_binding_unchanged()
+        with studio_write(self.workspace_root, "initialize", ContinuityStoreError):
+            self._initialize_schema(now, tool_version)
+
+    def _initialize_schema(self, now: str, tool_version: str, *, private_draft: bool = False) -> None:
         self._require_control_root()
         db_path = self._validated_db_path()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         migrated = False
-        with self._transaction() as conn:
+        with self._transaction(private_draft=private_draft) as conn:
             versions = self._schema_versions(conn)
             if versions and not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
                 rendered = ", ".join(sorted(versions))
@@ -1350,19 +1357,25 @@ class ContinuityStore:
             raise ContinuityStoreError("Continuity Store schema_meta 为空，拒绝推断迁移")
         return versions
 
-    def _transaction(self) -> AbstractContextManager[sqlite3.Connection]:
+    def _transaction(self, *, private_draft: bool = False) -> AbstractContextManager[sqlite3.Connection]:
         self._require_control_root()
-        return self._validated_transaction()
+        return self._validated_transaction(private_draft=private_draft)
 
     @contextmanager
-    def _validated_transaction(self) -> Iterator[sqlite3.Connection]:
+    def _validated_transaction(self, *, private_draft: bool = False) -> Iterator[sqlite3.Connection]:
         """Acquire the validated bound DB lock after the caller has checked write authority."""
+        caller = sys._getframe(2).f_code.co_name
+        with studio_write(self.workspace_root, caller, ContinuityStoreError, private_draft=private_draft):
+            with self._sqlite_transaction(caller) as conn:
+                yield conn
+
+    @contextmanager
+    def _sqlite_transaction(self, caller: str) -> Iterator[sqlite3.Connection]:
         db_path = self._validated_db_path()
         if not db_path.exists():
             self._new_personal_ledger()
         conn = sqlite3.connect(db_path, timeout=_WRITE_LOCK_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
-        caller = sys._getframe(2).f_code.co_name  # the method that wrote ``with self._transaction()``
         asked = time.monotonic()
         acquired: float | None = None
         try:
@@ -1374,8 +1387,13 @@ class ContinuityStore:
             acquired = time.monotonic()
             self._require_intact_before_first_write(conn)
             self._validated_db_path()
+            # Content and schema changes retire the last recovery receipt before commit.
+            # A crash can make a good backup unavailable, never make a stale one look current.
+            schema_version = conn.execute("PRAGMA schema_version").fetchone()
             yield conn
             self._validated_db_path()
+            if conn.total_changes or conn.execute("PRAGMA schema_version").fetchone() != schema_version:
+                set_current_backup(db_path.parent, "")
             conn.commit()
         except Exception:
             conn.rollback()
@@ -1740,8 +1758,9 @@ class ContinuityStore:
         """Allow only the creation/replay of a PRE_AUTH draft in an unversioned personal folder."""
         if self._personal_root is None or not is_plain_personal_workspace(self.workspace_root):
             if self._personal_root is not None and not (self._personal_root / "ledger-established").exists():
-                self.initialize(now, __version__)
-            with self._transaction() as conn:
+                with studio_write(self.workspace_root, "create_planning_draft", ContinuityStoreError, private_draft=True):
+                    self._initialize_schema(now, __version__, private_draft=True)
+            with self._transaction(private_draft=self._personal_root is not None) as conn:
                 yield conn
             return
 
@@ -1749,7 +1768,7 @@ class ContinuityStore:
         db = self._validated_db_path()
         self._new_personal_ledger()
         db.parent.mkdir(parents=True, exist_ok=True)
-        with self._validated_transaction() as conn:
+        with self._validated_transaction(private_draft=True) as conn:
             versions = self._schema_versions(conn)
             if not versions and not (self._personal_root / "ledger-established").exists():
                 self._create_schema_tables(conn)

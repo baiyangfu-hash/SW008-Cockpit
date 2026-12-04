@@ -26,6 +26,8 @@ internal static class Launch
             foreach (DictionaryEntry item in start.EnvironmentVariables)
             {
                 string key = ((string)item.Key).ToUpperInvariant();
+                // Keep the caller's identity even when clearing workspace overrides.
+                if (key == "AUTO_PM_AGENT") continue;
                 if (key.StartsWith("AUTO_PM_") || key.StartsWith("GIT_") ||
                     key.StartsWith("PYTHON") || key.StartsWith("QT_") || key.StartsWith("QML"))
                     remove.Add((string)item.Key);
@@ -39,7 +41,13 @@ internal static class Launch
             using (var process = Process.Start(start))
             {
                 process.WaitForExit();
-                if (process.ExitCode != 0) throw new InvalidOperationException("GUI exit code " + process.ExitCode);
+                if (process.ExitCode != 0)
+                {
+                    string message = "GUI exit code " + process.ExitCode
+                        + " (0x" + process.ExitCode.ToString("X8") + ")";
+                    File.AppendAllText(Path.Combine(data, "startup.log"), message + Environment.NewLine);
+                    throw new InvalidOperationException(message);
+                }
             }
             return 0;
         }

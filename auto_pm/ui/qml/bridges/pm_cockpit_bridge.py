@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
@@ -12,12 +13,20 @@ from pydantic import ValidationError
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
     PmCockpitService,
     closure_failure_message,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.studio_state_service import (
+    attach_window,
+    pause_on_close,
+    studio_mode,
+    studio_registered,
+    transition,
+)
 from auto_pm.contracts.intake import IntakeKind
 from auto_pm.contracts.pm_cockpit import (
     PmCockpitCompletionState,
@@ -25,6 +34,8 @@ from auto_pm.contracts.pm_cockpit import (
     PmCockpitSnapshot,
 )
 from auto_pm.contracts.pm_facade import PmIntent
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
+from auto_pm.infrastructure.studio_window import StudioWindowSession
 from auto_pm.ui.agent_handoff import installed_cli_argv
 
 log = logging.getLogger(__name__)
@@ -194,6 +205,7 @@ class _EvidenceWorker(QRunnable):
 class PmCockpitBridge(QObject):
     """Expose the planning draft and explicit user confirmations to QML."""
 
+    studioChanged = Signal()
     startFinished = Signal(str, bool, str)
     snapshotFinished = Signal(cast(type[object], "QVariant"))
     evidenceFinished = Signal(cast(type[object], "QVariant"))
@@ -214,6 +226,8 @@ class PmCockpitBridge(QObject):
         if type(snapshot_interval_ms) is not int or not 1_000 <= snapshot_interval_ms <= 60_000:
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
+        self._studio_root = Path(control_root or workspace_root)
+        self._window_session: StudioWindowSession | None = None
         self._cli_argv = installed_cli_argv(workspace_root, control_root or workspace_root)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
         self._facade = facade or (
@@ -223,7 +237,8 @@ class PmCockpitBridge(QObject):
         )
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._owns_thread_pool = thread_pool is None
+        self._thread_pool = QThreadPool(self) if thread_pool is None else thread_pool
         self._start_workers: dict[str, _StartWorker] = {}
         self._start_poll_timer = QTimer(self)
         self._start_poll_timer.setInterval(50)
@@ -250,6 +265,51 @@ class PmCockpitBridge(QObject):
         self._snapshot_refresh_timer.setInterval(snapshot_interval_ms)
         self._snapshot_refresh_timer.timeout.connect(self.requestSnapshot)
         self.destroyed.connect(self._disable_snapshot_delivery)
+
+    def open_studio_window(self) -> None:
+        """Bind only a successfully loaded daily window in a registered workspace."""
+        if self._closing or self._window_session is not None or not studio_registered(self._studio_root):
+            return
+        window = StudioWindowSession(runtime_data_root(self._studio_root))
+        try:
+            attach_window(self._studio_root, window.token)
+        except BaseException:
+            window.close()
+            raise
+        self._window_session = window
+        self.studioChanged.emit()
+
+    @Slot(result="QVariant")
+    def studioInfo(self) -> dict[str, str]:
+        if self._window_session is None:
+            return {"mode": ""}
+        try:
+            return {"mode": studio_mode(self._studio_root)}
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"mode": "ERROR", "message": str(error)}
+
+    @Slot(result=str)
+    def studioResumeProblem(self) -> str:
+        """Only prompt for a PIN when this workspace has a verifiable enrolled person."""
+        try:
+            ApprovalProofService(self._studio_root).committed_studio_owner()
+        except ApprovalProofError as error:
+            if not (self._studio_root / ".git").exists():
+                return (f"{error} 普通文件夹仍可保存私人草稿；办理正式任务时请打开已登记的 Git 工程。")
+            return str(error)
+        return ""
+
+    @Slot(str, str, str, result="QVariant")
+    def setStudioMode(self, project_id: str, action: str, pin: str) -> dict[str, Any]:
+        if self._closing or self._window_session is None or action not in ("pause", "resume"):
+            return {"success": False, "message": "当前窗口不能切换工作室状态。"}
+        try:
+            result = transition(self._studio_root, project_id=project_id, action=action, pin=pin,
+                                reason="本人在日常窗口操作")
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"success": False, "message": str(error)}
+        self.studioChanged.emit()
+        return {"success": True, "mode": result["mode"]}
 
     @Slot(result="QVariant")
     def loadSnapshot(self) -> dict[str, Any]:
@@ -300,7 +360,17 @@ class PmCockpitBridge(QObject):
     def beginShutdown(self) -> None:
         """Seal the cockpit for good: no new work from any entry and no start again; never waits, never deletes anything, safe to repeat."""
         self._closing = True
-        self.stopSnapshotRefresh()
+        self._disable_snapshot_delivery()
+        window = self._window_session
+        if window is not None:
+            self._window_session = None
+            try:
+                pause_on_close(self._studio_root, window.token)
+            except (OSError, RuntimeError, ValueError):
+                log.exception("无法记录正常关窗，工作室将按窗口锁已释放处理")
+            finally:
+                window.close()
+
 
     @Slot(str, result="QVariant")
     def requestEvidence(self, project_id: str) -> dict[str, Any]:
@@ -621,11 +691,17 @@ class PmCockpitBridge(QObject):
     def shutdown(self, timeout_ms: int = 60_000) -> bool:
         """Refuse new work, then wait (bounded) for the tasks already running; never touches the shared pool."""
         self.beginShutdown()
-        deadline = time.monotonic() + timeout_ms / 1000
-        while self.pending_tasks():
-            if time.monotonic() >= deadline:
+        if self._owns_thread_pool:
+            # A runnable publishes its result before Qt returns from its native
+            # callback. Join this window's pool before destroying the engine/bridge.
+            if not self._thread_pool.waitForDone(timeout_ms):
                 return False
-            time.sleep(0.02)
+        else:
+            deadline = time.monotonic() + timeout_ms / 1000
+            while self.pending_tasks():
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
         self._disable_snapshot_delivery()
         return True
 

@@ -22,6 +22,7 @@ from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
     is_link_like,
 )
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class MicrotaskProjectionError(RuntimeError):
@@ -48,6 +49,7 @@ class MicrotaskProjectionService:
         self._store = store or ContinuityStore(self._root)
         self._now = now or (lambda: datetime.now(UTC))
 
+    @studio_action(lambda self: self._store.workspace_root, MicrotaskProjectionIndeterminateError)
     def project(
         self,
         operation_id: str,

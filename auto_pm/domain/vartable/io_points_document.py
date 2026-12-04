@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from auto_pm.domain.vartable.parsers.io_points_parser import REQUIRED_COLUMNS
 from auto_pm.domain.vartable.utils.encoding import detect_bytes_encoding
+
+# csv.reader supplies decoded values. Keep the original spelling of fields such
+# as "001" when another cell in the same record changes.
+_CSV_FIELD = re.compile(r'(?:^|,)("(?:[^"]|"")*"|[^,\r\n]*)')
 
 
 @dataclass
@@ -60,11 +65,17 @@ class IoPointsDocument:
         for index, original, edited in zip(self.row_positions, self.rows, edits, strict=True):
             if all(edited[k] == original[k] for k in REQUIRED_COLUMNS):
                 continue
-            values = original | edited
             raw = records[index]
-            ending = raw[len(raw.rstrip("\r\n")) :]
-            output = io.StringIO(newline="")
-            writer = csv.DictWriter(output, fieldnames=self.columns, lineterminator="\r\n")
-            writer.writerow(values)
-            records[index] = output.getvalue().removesuffix("\r\n") + ending
+            body = raw.rstrip("\r\n")
+            fields = _CSV_FIELD.findall(body)
+            if len(fields) != len(self.columns) or ",".join(fields) != body:
+                raise ValueError("无法无损保留原行的字段格式")
+            for i, name in enumerate(self.columns):
+                if name not in edited or edited[name] == original[name]:
+                    continue
+                value = edited[name]
+                if fields[i].startswith('"') or any(ch in value for ch in ',"\r\n'):
+                    value = '"' + value.replace('"', '""') + '"'
+                fields[i] = value
+            records[index] = ",".join(fields) + raw[len(body):]
         return (self.bom + "".join(records)).encode(self.encoding)

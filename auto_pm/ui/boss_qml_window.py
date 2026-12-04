@@ -68,6 +68,12 @@ def run_boss_cockpit(workspace_root: str, debug: bool = False, *, control_root: 
         if debug:
             sys.stderr.write("[ERROR] 老板驾驶舱 QML 加载失败\n")
         return 1
+    try:
+        bridge.open_studio_window()
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.stderr.write(f"[ERROR] 无法核验工作室窗口：{error}\n")
+        shutdown_cockpit(engine, bridge)
+        return 1
     exit_code = app.exec()
     if not shutdown_cockpit(engine, bridge):
         sys.stderr.write("[WARN] 仍有后台任务未完成，已保留现场、没有强行结束（真正的取消要等运行回收能力 V04-R1）。\n")

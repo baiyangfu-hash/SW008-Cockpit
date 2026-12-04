@@ -14,6 +14,7 @@ from auto_pm.domain.change.constants import APPROVING_STATUSES
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
 from auto_pm.domain.models import ChangeRequest, ChangeSummary
 from auto_pm.infrastructure.personal_planning import change_ledger_directory
+from auto_pm.infrastructure.studio_guard import studio_write
 from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.ui.contracts.commands.change_commands import (
     CreateChangeCommand,
@@ -277,7 +278,8 @@ class ChangeFacade:
             if self._workspace_root:
                 project_path = str(change_ledger_directory(self._workspace_root, project_id, project_path))
             if auto_fix:
-                self._ledger_reconciler.auto_fix(project_path)
+                with studio_write(self._workspace_root or project_path, "修复变更台账", RuntimeError):
+                    self._ledger_reconciler.auto_fix(project_path)
             diff: ReconcileDiff = self._ledger_reconciler.reconcile(project_path)
 
             dto = LedgerReconcileResultDTO(

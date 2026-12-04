@@ -25,9 +25,13 @@ Rectangle {
     property string lastValidationError: ""
 
     readonly property var tableModel: typeof varTableModel !== "undefined" ? varTableModel : null
+    property TextField activeCellEditor: null
+    readonly property bool hasProjectEdits: !!tableModel && !!tableModel.boundProjectId &&
+        (tableModel.dirty || (!!activeCellEditor && activeCellEditor.text !== activeCellEditor.originalText))
 
     function loadProjectTable() {
         if (!visible || !tableModel || typeof deliveryBridge === "undefined" || !deliveryBridge) return
+        if (activeCellEditor) activeCellEditor.commitCell()
         selectedRows = []
         lastValidationError = ""
         deliveryBridge.loadVarTable(projectId, tableModel)
@@ -101,6 +105,7 @@ Rectangle {
                 type: "primary"
                 enabled: root.projectId !== "" && root.tableModel && root.tableModel.boundProjectId === root.projectId
                 onClicked: {
+                    if (root.activeCellEditor && !root.activeCellEditor.commitCell()) return
                     root.lastValidationError = ""
                     deliveryBridge.saveVarTable(root.projectId, root.tableModel)
                 }
@@ -129,7 +134,7 @@ Rectangle {
             // 加载示例数据按钮（演示用）
             PrimaryButton {
                 text: "加载示例"
-                enabled: root.tableModel && !(root.tableModel.boundProjectId && root.tableModel.dirty)
+                enabled: root.tableModel && !root.hasProjectEdits
                 type: "primary"
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) {
@@ -155,7 +160,7 @@ Rectangle {
             // 万行压测按钮
             PrimaryButton {
                 text: "万行压测"
-                enabled: root.tableModel && !(root.tableModel.boundProjectId && root.tableModel.dirty)
+                enabled: root.tableModel && !root.hasProjectEdits
                 type: "ghost"
                 onClicked: {
                     if (typeof varTableModel !== "undefined" && varTableModel) {
@@ -258,7 +263,9 @@ Rectangle {
                 anchors.fill: parent
                 onDoubleClicked: {
                     if (column !== 0) {
+                        if (root.activeCellEditor && !root.activeCellEditor.commitCell()) return
                         editLoader.active = true
+                        root.activeCellEditor = editLoader.item
                         editLoader.item.forceActiveFocus()
                     }
                 }
@@ -287,23 +294,35 @@ Rectangle {
                 id: editComponent
                 TextField {
                     property int startedOn: -1
-                    Component.onCompleted: startedOn = root.tableModel.generation
+                    property int editedRow: -1
+                    property int editedColumn: -1
+                    property string originalText: ""
+                    Component.onCompleted: {
+                        startedOn = root.tableModel.generation
+                        editedRow = row
+                        editedColumn = column
+                        originalText = text
+                    }
                     text: display || ""
                     anchors.fill: parent
                     font.pixelSize: Theme.fontSizeSm
                     selectByMouse: true
-                    onEditingFinished: {
-                        if (root.tableModel && startedOn === root.tableModel.generation) {
-                            var ok = root.tableModel.setCell(row, column, text)
-                            if (!ok) {
-                                root.lastValidationError = "校验失败：值不合法"
-                            }
+                    function commitCell() {
+                        if (root.activeCellEditor !== this) return false
+                        if (startedOn !== root.tableModel.generation) return false
+                        if (text !== originalText && !root.tableModel.setCell(editedRow, editedColumn, text)) {
+                            root.lastValidationError = "校验失败：请修改当前单元格，或按 Esc 取消"
+                            return false
                         }
+                        root.activeCellEditor = null
                         editLoader.active = false
+                        return true
                     }
-                    Keys.onEnterPressed: focus = false
-                    Keys.onReturnPressed: focus = false
+                    onEditingFinished: commitCell()
+                    Keys.onEnterPressed: commitCell()
+                    Keys.onReturnPressed: commitCell()
                     Keys.onEscapePressed: {
+                        root.activeCellEditor = null
                         editLoader.active = false
                     }
                 }
@@ -352,7 +371,7 @@ Rectangle {
             text: "重新载入工程表"
             enabled: !!root.projectId && !!root.tableModel
             onClicked: {
-                if (root.tableModel.boundProjectId && root.tableModel.dirty) reloadDialog._isOpen = true
+                if (root.hasProjectEdits) reloadDialog._isOpen = true
                 else root.loadProjectTable()
             }
         }

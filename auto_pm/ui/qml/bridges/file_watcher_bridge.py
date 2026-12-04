@@ -20,7 +20,6 @@ import logging
 import os
 import time
 from datetime import datetime
-from typing import TYPE_CHECKING
 
 from PySide6.QtCore import (
     QFileSystemWatcher,
@@ -32,9 +31,7 @@ from PySide6.QtCore import (
     Slot,
 )
 
-if TYPE_CHECKING:
-    pass
-
+from auto_pm.application.core.studio_state_service import StudioStateError, studio_mode
 from auto_pm.delivery.constants import DIR_DELIVERY, DIR_PACKAGE
 
 log = logging.getLogger(__name__)
@@ -83,7 +80,6 @@ class _SyncWorker(QRunnable):
             from auto_pm.db.connection import DatabaseManager
 
             db = DatabaseManager(self._workspace_root)
-            db.init_schema()
             svc = ProjectService(workspace_root=self._workspace_root, db=db)
             result = svc.sync_to_cache()
 
@@ -189,6 +185,8 @@ class FileWatcherBridge(QObject):
     syncError = Signal(str)
     watcherToggled = Signal(bool)
     pathsRefreshed = Signal(int)
+    studioHoldChanged = Signal(str)
+    syncSettled = Signal()
 
     def __init__(self, workspace_root: str, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -205,6 +203,13 @@ class FileWatcherBridge(QObject):
         self._pending_sync = False
         self._reload_pending = False
         self._watcher_enabled = False
+        self._watcher_requested = False
+        self._hold_reason = ""
+        self._generation = 0
+        self._worker_generation = 0
+        self._studio_timer = QTimer(self)
+        self._studio_timer.setInterval(2000)
+        self._studio_timer.timeout.connect(self._refresh_studio)
         self._last_sync_time = ""
         # 持有当前 worker 引用，防止 Python wrapper 被 GC
         self._current_worker: _SyncWorker | None = None
@@ -230,7 +235,9 @@ class FileWatcherBridge(QObject):
         若 sync 进行中，标记 pending，完成后补一次。
         """
         if self._reload_pending:
-            log.debug("reload_pending，忽略 syncNow")
+            return
+        if not self._refresh_studio():
+            self.syncError.emit(self._hold_reason)
             return
         if self._sync_in_progress:
             self._pending_sync = True
@@ -239,10 +246,28 @@ class FileWatcherBridge(QObject):
 
     @Slot(bool)
     def toggleWatcher(self, enabled: bool) -> None:
-        """开关文件监听（Watcher 开关）"""
+        """Remember this window's watcher choice; a studio hold takes precedence."""
+        self._watcher_requested = enabled
+        self._studio_timer.start()
+        self._refresh_studio()
+
+    def _refresh_studio(self) -> bool:
+        if self._reload_pending:
+            return False
+        try:
+            mode = studio_mode(self._workspace_root)
+            reason = {"ACTIVE": "", "PAUSED": "工作室已暂停，监听和同步已停止。",
+                      "MAINTENANCE": "本人维修中，监听和同步已停止。"}[mode]
+        except StudioStateError as error:
+            reason = str(error)
+        if reason != self._hold_reason:
+            self._hold_reason = reason
+            self.studioHoldChanged.emit(reason)
+        enabled = self._watcher_requested and not reason
         if enabled and not self._watcher_enabled:
             self._watcher_enabled = True
             self._refresh_paths_impl()
+            self.watcherToggled.emit(True)
             log.info("文件监听已启用")
         elif not enabled and self._watcher_enabled:
             self._watcher_enabled = False
@@ -251,8 +276,10 @@ class FileWatcherBridge(QObject):
             if dirs:
                 self._watcher.removePaths(dirs)
             self._debounce_timer.stop()
+            self._pending_sync = False
+            self.watcherToggled.emit(False)
             log.info("文件监听已暂停")
-        self.watcherToggled.emit(self._watcher_enabled)
+        return not reason
 
     @Slot()
     def refreshPaths(self) -> None:
@@ -285,6 +312,9 @@ class FileWatcherBridge(QObject):
         （_reload_pending 使 in-flight worker 完成后不触发 refresh）。
         """
         self._reload_pending = True
+        self._generation += 1
+        self._studio_timer.stop()
+        self._pending_sync = False
         self._debounce_timer.stop()
         dirs = self._watcher.directories()
         if dirs:
@@ -293,10 +323,14 @@ class FileWatcherBridge(QObject):
 
     def rebuild(self, new_workspace_root: str) -> None:
         """切换工作空间后调用：更新路径并重建监听"""
+        self.prepareForReload()
         self._workspace_root = new_workspace_root
         self._reload_pending = False
-        if self._watcher_enabled:
-            self._refresh_paths_impl()
+        self._watcher_enabled = False
+        self.watcherToggled.emit(False)
+        self._last_sync_time = ""
+        self._refresh_studio()
+        self._studio_timer.start()
         log.info("FileWatcherBridge 已重建，工作空间: %s", new_workspace_root)
 
     # ── 内部方法 ──────────────────────────────────────────
@@ -354,7 +388,7 @@ class FileWatcherBridge(QObject):
         """去抖超时 → 触发 sync（含并发控制）"""
         if self._reload_pending:
             return
-        if not self._watcher_enabled:
+        if not self._refresh_studio() or not self._watcher_enabled:
             # 监听已关闭：QFileSystemWatcher.removePaths 在 Windows 上对部分路径
             # 会失败（directories() 残留），残留路径仍可能触发 fileChanged →
             # debounce。此处拦截，确保 toggleWatcher(False) 后绝不触发 sync。
@@ -369,6 +403,7 @@ class FileWatcherBridge(QObject):
         """启动后台 sync worker"""
         self._sync_in_progress = True
         self.syncStarted.emit()
+        self._worker_generation = self._generation
         worker = _SyncWorker(self._workspace_root, self)
         # 持有引用，防止 worker wrapper 被 GC
         self._current_worker = worker
@@ -390,6 +425,13 @@ class FileWatcherBridge(QObject):
         self._poll_timer.stop()
         result = worker.result
         self._current_worker = None  # 释放 worker 引用
+        if self._worker_generation != self._generation or self._reload_pending:
+            self._sync_in_progress = False
+            self.syncSettled.emit()
+            if self._pending_sync and not self._reload_pending:
+                self._pending_sync = False
+                self.syncNow()
+            return
         if result is not None:
             projects, changes, ms, error_msg = result
             self._on_sync_finished(projects, changes, ms, error_msg)

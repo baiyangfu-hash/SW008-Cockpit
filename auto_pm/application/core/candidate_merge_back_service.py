@@ -30,6 +30,7 @@ from auto_pm.application.core.evidence_collection_service import (
 from auto_pm.contracts.continuity import CheckpointItem, RunItem
 from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class CandidateMergeBackError(RuntimeError):
@@ -109,6 +110,7 @@ class CandidateMergeBackService:
             raise CandidateMergeBackError("无法核对控制根: Git 输出的路径不是合法 UTF-8") from error
         return tuple(item for item in listing.split("\0") if item)
 
+    @studio_action(lambda self: self._control_root, CandidateMergeBackError)
     def merge_back(self, run: RunItem, checkpoint: CheckpointItem) -> MergeBackReceipt:
         if not self.is_isolated(run):
             return MergeBackReceipt(written=(), already_present=())

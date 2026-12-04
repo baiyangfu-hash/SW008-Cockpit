@@ -229,6 +229,12 @@ def verify(base: Path) -> dict[str, object]:
         assert submitted["next_action"] == "AWAIT_HUMAN_SCOPE_REVIEW"
         assert status["human_proof"]["status"] == "LEGACY_CONFIRMATION"
         assert status["agent_handoffs"] == {}
+        marked_env = {**shell_env, "AUTO_PM_AGENT": "synthetic-unregistered"}
+        note = json.loads(run([
+            *handoff, "pm", "inbox", "note", "--project-id", PID, "--title", "Synthetic note",
+            "--original-words", "Keep the identity of the calling terminal.",
+        ], base, marked_env))
+        assert note["note"]["recorded_by"] == "unknown-agent"
         portable_handoff = "PASS"
     assert git(remote, alice, "show-ref") == baseline, "Planning updated remote refs"
     changed = git(a, alice, "status", "--porcelain", "--ignored", "--untracked-files=all")

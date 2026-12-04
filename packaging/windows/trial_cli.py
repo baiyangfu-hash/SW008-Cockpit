@@ -12,6 +12,8 @@ if __name__ == "__main__":
     # As in Launch.cs, use the selected installation and its workspace, even if
     # the calling shell was previously configured for a different checkout.
     for key in list(os.environ):
+        if key.upper() == "AUTO_PM_AGENT":
+            continue  # The selected workspace can change, the caller's identity cannot.
         if key.upper().startswith(("AUTO_PM_", "GIT_", "PYTHON", "QT_", "QML")):
             del os.environ[key]
     os.environ["PATH"] = os.pathsep.join((str(git_dir), str(bundle / "runtime"), os.environ.get("PATH", "")))

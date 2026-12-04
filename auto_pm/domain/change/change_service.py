@@ -51,6 +51,7 @@ from auto_pm.core.paths import PG_MONITORING_DIR
 from auto_pm.db.connection import DatabaseManager
 from auto_pm.db.repository import ChangeRequestRepository, ProjectRepository
 from auto_pm.domain.change.status_journal import record_transition
+from auto_pm.infrastructure.studio_guard import studio_action
 from auto_pm.models import ApprovalRecord
 from auto_pm.models.change import ImpactAnalysis
 from auto_pm.models.project import ProjectRecord
@@ -257,6 +258,7 @@ class ChangeService:
             current = os.path.dirname(current)
         return None
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def create_change_request(
         self,
         project_id: str,
@@ -684,6 +686,7 @@ class ChangeService:
             self._guard.check(change, target, approver, comment)
             current = target
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def transition_status(
         self,
         change_number: str,
@@ -967,6 +970,7 @@ class ChangeService:
         )
         return sorted(changes, key=lambda c: c.change_number)
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def update_change_request(
         self,
         change_number: str,
@@ -1133,6 +1137,7 @@ class ChangeService:
 
         return updated
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def delete_change_request(
         self, change_number: str, project_id: str | None = None
     ) -> bool:

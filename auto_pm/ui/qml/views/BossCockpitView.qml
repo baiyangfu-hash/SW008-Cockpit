@@ -22,6 +22,7 @@ Item {
     // A failed action (start, approval, acceptance, closure) stays on screen until the user dismisses it;
     // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
     property string actionAlert: ""
+    readonly property string selectedProjectId: planningProject.currentValue || ""
     signal copyHandoffRequested(string projectId, string requestId)
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
     signal recheckRequested()

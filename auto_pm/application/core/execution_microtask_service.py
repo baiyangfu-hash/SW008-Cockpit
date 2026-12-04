@@ -26,6 +26,7 @@ from auto_pm.infrastructure.control_root_guard import (
 from auto_pm.infrastructure.git_timeout import run_git_bounded
 from auto_pm.infrastructure.personal_planning import microtask_repository_path, planning_record_path
 from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class ExecutionMicrotaskError(RuntimeError):
@@ -50,6 +51,7 @@ class ExecutionMicrotaskService:
             self._store.workspace_root if personal_state_root(self._store.workspace_root) is not None else self._root
         )
 
+    @studio_action(lambda self: self._store.workspace_root, ExecutionMicrotaskError)
     def prepare(self, operation_id: str) -> ExecutionMicrotaskMaterialization:
         """Reserve the exact plan, then create or strictly validate its repository."""
 

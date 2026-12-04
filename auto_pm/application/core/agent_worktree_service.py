@@ -40,6 +40,7 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
+from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
 # WS-001 station and branch prefix table: the five agents built in.  Any other AI is registered by the user on this machine
 # (CHG-SCPT-2026-712, the board's "登记新 AI" button or ``main.py agent register <名字>``) and lives in the ledger table
@@ -648,6 +649,7 @@ class AgentWorktreeService:
         finally:
             os.close(handle)
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def open(self, agent: str, card: str, *, fetch: bool = True) -> Station:
         with self._stations_lock():
             return self._open_locked(agent, card, fetch=fetch)
@@ -794,6 +796,7 @@ class AgentWorktreeService:
             return {}
         return loaded if isinstance(loaded, dict) else {}
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def release(self, agent: str, *, via: str = "release") -> ReleaseResult:
         """对话结束时回收自己的别名工位：先把工位里的一切（含未提交、未跟踪的文件）存成救援引用，再收目录。
 
@@ -915,6 +918,7 @@ class AgentWorktreeService:
                 temp_index.unlink()
         return ref
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def touch_heartbeat(self, agent: str, *, min_interval_seconds: float = 0.0) -> bool:
         """刷新别名工位的心跳（并把持有进程号更新成当前这个对话的）。没有这个工位的记录就什么都不做，返回 False。
 
@@ -1002,7 +1006,8 @@ class AgentWorktreeService:
     def reclaim_stale(self, *, apply: bool = False) -> list[tuple[str, str]]:
         """列出（加 ``apply`` 则回收）持有者已不在的别名工位和孤儿持有者记录；工位回收走 release，所以一样先存救援引用。"""
 
-        with self._stations_lock():
+        admission = studio_write(self._root, "reclaim_stale", StationRefusedError) if apply else contextlib.nullcontext()
+        with admission, self._stations_lock():
             stale = self.stale_aliases()
             orphans = self.orphan_records()
             if apply:
@@ -1186,6 +1191,7 @@ class AgentWorktreeService:
 
     # ── close ────────────────────────────────────────────────────────
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def close(self, agent: str, *, fetch: bool = True) -> CloseResult:
         with self._stations_lock():
             return self._close_locked(agent, fetch=fetch)
@@ -1325,7 +1331,7 @@ class AgentWorktreeService:
             return report
         # D-74: removal must not interleave with a concurrent ``open``/``release``/``close``; ``_remove_station`` re-reads the
         # station just before deleting, but only under the same lock that those commands take.
-        with self._stations_lock():
+        with studio_write(self._root, "sweep", StationRefusedError), self._stations_lock():
             for item, station in plans:
                 if not item.remove:
                     continue

@@ -200,6 +200,27 @@ def register_personal_workspace(workspace_root: str | Path) -> Path:
         raise PersonalWorkspaceError(f"无法绑定个人工作区：{error}") from error
 
 
+def private_checkout_root(path: Path) -> Path | None:
+    """Resolve a control slot or managed station back to the original enrolled checkout."""
+    registry = _path_bucket(path).parent
+    if not path.is_relative_to(registry):
+        return None
+    parts = path.relative_to(registry).parts
+    if len(parts) < 2:
+        raise PersonalWorkspaceError("请选择原工程，不能从个人数据上级目录发起业务操作。")
+    slot = registry.joinpath(*parts[:2])
+    owner = _identity_record(slot).get("checkout")
+    if not isinstance(owner, str) or not Path(owner).is_absolute() or Path(owner).is_relative_to(registry):
+        raise PersonalWorkspaceError("个人账本无法关联到原工程。")
+    if personal_state_root(owner) != slot:
+        raise PersonalWorkspaceError("个人账本与当前工程检出身份不符。")
+    if path != slot:
+        if len(parts) < 5 or parts[2:4] != (".auto-pm", "worktrees"):
+            raise PersonalWorkspaceError("不能从账本的内部目录发起业务操作。")
+        _managed_worktree_slot(registry.joinpath(*parts[:5]), registry)
+    return Path(owner)
+
+
 def runtime_data_root(workspace_root: str | Path) -> Path:
     """Directory for checkout-owned runtime files; existing team roots retain their layout."""
     root = Path(workspace_root).resolve()

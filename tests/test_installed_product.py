@@ -1,28 +1,44 @@
 """Direct acceptance harness: installed wheel only; no source-tree product imports."""
 from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+M1_SUITES = (
+    "vartable", "implementation_privacy", "change_ledger", "project_identity",
+    "delivery_selection", "hooks", "intake_roots", "studio_state", "studio_gate", "studio_ui",
+    "studio_cli", "workbench_pause",
+)
 
 RUN_REQUIRED_TESTS = """
 import sys
+from pathlib import Path
 import xml.etree.ElementTree as ET
 import pytest
 
 suite, report = sys.argv[1:]
+if Path(suite).is_dir():
+    # Local imports between disposable fixtures. Product imports still use the installed wheel.
+    sys.path.append(str(Path(suite).resolve()))
 status = pytest.main(["-q", "-ra", "--import-mode=importlib", "--junitxml", report, suite])
 if status:
     sys.exit(status)
 cases = ET.parse(report).findall(".//testcase")
 if not cases or any(case.find("skipped") is not None for case in cases):
     sys.exit("Required installed-product cases were skipped or missing")
+if Path(suite).is_dir():
+    reported = {part for case in cases for part in case.attrib["classname"].split(".")}
+    missing = {module.stem for module in Path(suite).glob("test_*.py")} - reported
+    if missing:
+        sys.exit(f"No installed-product results for {sorted(missing)}")
 """
 
 PROBE = r"""
@@ -267,8 +283,7 @@ def main() -> int:
                 # Keep the protection tests outside the checkout so all product imports come from the wheel.
                 protection_tests = trial / "project-data-tests"
                 protection_tests.mkdir()
-                for name in ("vartable", "implementation_privacy", "change_ledger", "project_identity",
-                             "delivery_selection", "hooks"):
+                for name in M1_SUITES:
                     test_file = f"test_m1_{name}.py"
                     (protection_tests / test_file).write_bytes(
                         (source / "tests/unit_portable" / test_file).read_bytes()
@@ -276,7 +291,7 @@ def main() -> int:
                 stage("08-project-data-protection", [
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
-                ], 240)
+                ], 360)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",
@@ -309,6 +324,9 @@ def main() -> int:
                               "Offscreen QML startup/normal shutdown is not manual usability acceptance.",
                               "No product mutations, migrations, or old-state operations; only synthetic test fixtures.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
+        protection_report = reports / "project-data-checks.xml"
+        if protection_report.is_file():
+            summary["project_data_checks_sha256"] = hashlib.sha256(protection_report.read_bytes()).hexdigest()
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1 if any(step["result"] != "PASS" for step in steps) else 0

@@ -142,15 +142,19 @@ def test_window_save_preserves_project_and_demo_is_isolated(tmp_path):
         }
     )
     env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QML_DISABLE_DISK_CACHE="1")
-    subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), str(tmp_path / "workspace")],
-        check=True,
-        env=env,
-        timeout=90,
-    )
+    workspace = tmp_path / "workspace"
+    _, a = make_project(workspace, "DJ-2099-821", (HEADER + ROW + OTHER).encode("utf-8-sig"))
+    _, b = make_project(workspace, "DJ-2099-822", (HEADER + OTHER).encode("utf-8"))
+    for mode in ("edit", "reopen"):
+        subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), str(workspace), str(a), str(b), mode],
+            check=True,
+            env=env,
+            timeout=90,
+        )
 
 
-def exercise_window(workspace):
+def exercise_window(workspace, a, b, mode):
     from PySide6.QtCore import QPoint, Qt, QTimer
     from PySide6.QtGui import QGuiApplication
     from PySide6.QtQml import QQmlEngine
@@ -160,9 +164,8 @@ def exercise_window(workspace):
     from auto_pm.ui.qml_main_window import run_qml_gui
 
     pid_a, pid_b = "DJ-2099-821", "DJ-2099-822"
-    original = (HEADER + ROW).encode("utf-8-sig")
-    _, a = make_project(workspace, pid_a, original)
-    _, b = make_project(workspace, pid_b, (HEADER + OTHER).encode("utf-8"))
+    original = (HEADER + ROW + OTHER).encode("utf-8-sig")
+    new_comment = '复核, "合格"'
     app = QGuiApplication([])
     errors = []
 
@@ -197,55 +200,64 @@ def exercise_window(workspace):
 
             window.switchToProjectTab(pid_a, "Audit", 4)
             QTest.qWait(100)
-            assert model.rowCountQml() == 1
+            assert model.rowCountQml() == 2
+            if mode == "reopen":
+                assert model.getCell(0, 7) == new_comment
+                window.switchToProjectTab(pid_b, "Audit", 4)
+                QTest.qWait(80)
+                assert model.rowCountQml() == 1 and model.getCell(0, 4) == "OnlyB"
+                return
             click("保存")
             assert a.read_bytes() == original
             table = window.findChild(QQuickItem, "projectVariableTable")
-            cells = table.property("contentItem").childItems()
-            label = next(
-                (
-                    kid
-                    for item in cells
-                    for kid in item.childItems()
-                    if kid.property("text") == "First"
-                ),
-                None,
-            )
-            assert label is not None, [
-                (
-                    it.metaObject().className(),
-                    it.x(),
-                    it.width(),
-                    [(c.metaObject().className(), c.property("text")) for c in it.childItems()],
+            table.setProperty("contentX", max(0.0, table.property("contentWidth") - table.width()))
+            QTest.qWait(80)
+            def edit_cell(old, new):
+                label = next(
+                    cell
+                    for delegate in table.property("contentItem").childItems()
+                    for cell in delegate.childItems()
+                    if cell.property("text") == old
                 )
-                for it in cells
-            ]
-            point = label.mapToScene(label.boundingRect().center())
-            position = QPoint(round(point.x()), round(point.y()))
-            QTest.mouseDClick(window, Qt.LeftButton, Qt.NoModifier, position)
-            QTest.qWait(50)
-            editor = window.activeFocusItem()
-            assert editor.property("text") == "First"
-            editor.setProperty("text", "EditedFromGUI")
-            QTest.keyClick(window, Qt.Key_Return)
-            QTest.qWait(50)
-            assert model.getCell(0, 4) == "EditedFromGUI"
+                point = label.mapToScene(label.boundingRect().center())
+                assert 0 < point.x() < window.width() and 0 < point.y() < window.height()
+                position = QPoint(round(point.x()), round(point.y()))
+                QTest.mouseDClick(window, Qt.LeftButton, Qt.NoModifier, position)
+                QTest.qWait(50)
+                editor = window.activeFocusItem()
+                assert editor.property("text") == old
+                editor.setProperty("text", new)
+
+            edit_cell("多行\n注释", new_comment)
+            assert not button("加载示例").isEnabled()
             click("保存")
             saved = a.read_bytes()
-            assert b"EditedFromGUI" in saved
+            assert model.getCell(0, 7) == new_comment
+            assert saved == original.replace('"多行\n注释"'.encode(), '"复核, ""合格"""'.encode())
+            click("重新载入工程表")
+            assert model.getCell(0, 7) == new_comment
             click("加载示例")
             assert model.rowCountQml() == 100 and not button("保存").isEnabled()
             window.switchToProjectTab(pid_b, "Audit", 4)
             QTest.qWait(80)
             assert model.rowCountQml() == 1 and model.getCell(0, 4) == "Second"
-            assert model.setCell(0, 4, "OnlyB")
+            table.setProperty("contentX", 0.0)
+            QTest.qWait(50)
+            edit_cell("Second", "invalid tag")
+            click("保存")
+            assert model.getCell(0, 4) == "Second"
+            assert not model.dirty and b.read_bytes() == (HEADER + OTHER).encode()
+            QTest.keyClick(window, Qt.Key_Escape)
+            edit_cell("Second", "OnlyB")
+            QTest.keyClick(window, Qt.Key_Return)
+            assert model.getCell(0, 4) == "OnlyB"
             click("保存")
             assert b"OnlyB" in b.read_bytes() and a.read_bytes() == saved
-            assert model.setCell(0, 4, "UnsavedB")
+            edit_cell("OnlyB", "UnsavedB")
             assert not button("加载示例").isEnabled()
             window.switchToProjectTab(pid_a, "Audit", 4)
             QTest.qWait(60)
-            assert model.getCell(0, 4) == "EditedFromGUI"
+            assert model.getCell(0, 7) == new_comment
             window.switchToProjectTab(pid_b, "Audit", 4)
             QTest.qWait(60)
             assert model.getCell(0, 4) == "UnsavedB"
@@ -265,4 +277,4 @@ if __name__ == "__main__":
     import sys
 
     assert Path(auto_pm.__file__).resolve().parent.parent == Path(os.environ["PYTHONPATH"])
-    exercise_window(Path(sys.argv[1]))
+    exercise_window(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4])

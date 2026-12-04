@@ -197,6 +197,20 @@ class WorkspaceContextService:
             development_root=".", read_set=tuple(evidence), evidence_id=identity,
         )
 
+    def registered_project_path(self, project_id: str) -> Path:
+        """Verify a repair target independently of the business ledger and runtime release."""
+        local = self._personal_mapping()
+        if local is not None:
+            if project_id != local.project_id:
+                raise WorkspaceContextError("维修工程编号与已登记个人工程不符")
+            return self._workspace_root
+        _, mappings = self._load_registry()
+        mapping = self._mapping_for_id(project_id, mappings)
+        path, _ = self._project_from_mapping(mapping)
+        if self._mapped_directory(mapping.development_root, "development_root") != path:
+            raise WorkspaceContextError("维修目标与已登记开发目录不符")
+        return path
+
     def registered_project_ids(self) -> tuple[str, ...]:
         """Read-only list of the project ids the Workspace Registry declares."""
 

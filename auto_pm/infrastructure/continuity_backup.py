@@ -46,6 +46,8 @@ from auto_pm.infrastructure.control_root_guard import (
     is_link_like,
     require_safe_workspace_path,
 )
+from auto_pm.infrastructure.studio_guard import studio_action
+from auto_pm.infrastructure.studio_journal import set_current_backup
 
 BACKUP_RELATIVE_DIR = Path(".auto-pm") / "backups" / "continuity"
 MANIFEST_SCHEMA = "continuity-backup.v1"
@@ -272,6 +274,7 @@ class ContinuityBackupService(ContinuityStore):
     def __init__(self, workspace_root: str | Path, backup_dir: str | Path | None = None) -> None:
         super().__init__(workspace_root)
         backup_root = self._personal_root or self.workspace_root
+        self._record_studio_backup = backup_dir is None
         selected = Path(backup_dir) if backup_dir is not None else backup_root / BACKUP_RELATIVE_DIR
         try:
             self.backup_dir = require_safe_workspace_path(
@@ -284,6 +287,20 @@ class ContinuityBackupService(ContinuityStore):
     def backup(self, *, keep: int | None = None, now: datetime | None = None) -> tuple[Path, LedgerReport]:
         """Take a consistent online copy of the live ledger, verify it, then publish it atomically."""
 
+        # Export staging copies can be redacted or removed. They are never recovery sources.
+        if not self._record_studio_backup:
+            return self._verified_backup(keep=keep, now=now)
+        from auto_pm.application.core.studio_state_service import StudioStateError, studio_backup
+
+        try:
+            with studio_backup(self.workspace_root) as record:
+                path, report = self._verified_backup(keep=keep, now=now)
+                record(report)
+                return path, report
+        except StudioStateError as error:
+            raise ContinuityBackupError(str(error)) from error
+
+    def _verified_backup(self, *, keep: int | None, now: datetime | None) -> tuple[Path, LedgerReport]:
         self._require_control_root()
         if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在，无可备份: {self.db_path}")
@@ -363,6 +380,7 @@ class ContinuityBackupService(ContinuityStore):
             return inspect_connection(conn, self.db_path, "", self.db_path.stat().st_size)
 
     # ---------------------------------------------------------------- restore
+    @studio_action(lambda self: self.workspace_root, ContinuityBackupError)
     def restore(self, backup: str | Path, *, now: datetime | None = None) -> RestoreResult:
         """Replace the live ledger with a verified backup; the replaced files are moved aside, never deleted."""
 
@@ -384,6 +402,7 @@ class ContinuityBackupService(ContinuityStore):
         replaced_dir: Path | None = None
         try:
             with self._exclusive_quiesce(db_path):
+                set_current_backup(db_path.parent, "")
                 replaced_dir = self._move_aside(db_path, stamp)
                 os.replace(staged, db_path)
         finally:

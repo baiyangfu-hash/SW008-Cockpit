@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -48,6 +48,7 @@ from auto_pm.infrastructure.continuity_internal.codec import lease_token_fingerp
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.git_timeout import run_git_bounded
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
 STATE_MANIFEST_SCHEMA = "state-backup.v1"
 MARKER_SCHEMA = "state-backup-marker.v1"
@@ -340,20 +341,22 @@ class StateBackupService:
 
     # ---- push
     def push(self, *, dry_run: bool = False, now: datetime | None = None) -> PushResult:
-        config = self._config()
-        taken_at = (now or datetime.now(UTC)).astimezone(UTC)
-        snapshot = _build_snapshot(self.workspace_root, taken_at)
-        try:
-            events = int(str(snapshot.manifest["events"]))
-            redacted = int(str(snapshot.manifest["redacted_lease_tokens"]))
-            gz_size = int(str(snapshot.manifest["gz_size"]))
-            if dry_run:
-                return PushResult(snapshot.base, events, redacted, gz_size, "", True)
-            commit = self._publish(config, snapshot, taken_at)
-        finally:
-            shutil.rmtree(snapshot.stage, ignore_errors=True)
-        self._write_marker(taken_at, snapshot.base, snapshot.manifest, commit)
-        return PushResult(snapshot.base, events, redacted, gz_size, commit, False)
+        admission = nullcontext() if dry_run else studio_write(self.workspace_root, "state_backup_push", StateBackupError)
+        with admission:
+            config = self._config()
+            taken_at = (now or datetime.now(UTC)).astimezone(UTC)
+            snapshot = _build_snapshot(self.workspace_root, taken_at)
+            try:
+                events = int(str(snapshot.manifest["events"]))
+                redacted = int(str(snapshot.manifest["redacted_lease_tokens"]))
+                gz_size = int(str(snapshot.manifest["gz_size"]))
+                if dry_run:
+                    return PushResult(snapshot.base, events, redacted, gz_size, "", True)
+                commit = self._publish(config, snapshot, taken_at)
+            finally:
+                shutil.rmtree(snapshot.stage, ignore_errors=True)
+            self._write_marker(taken_at, snapshot.base, snapshot.manifest, commit)
+            return PushResult(snapshot.base, events, redacted, gz_size, commit, False)
 
     def _publish(self, config: StateBackupConfig, snapshot: _Snapshot, taken_at: datetime) -> str:
         repo = self._sync_repo(config)
@@ -399,6 +402,7 @@ class StateBackupService:
         os.replace(partial, marker)
 
     # ---- pull
+    @studio_action(lambda self: self.workspace_root, StateBackupError)
     def pull(self, name: str | None = None) -> PullResult:
         config = self._config()
         repo = self._sync_repo(config)
