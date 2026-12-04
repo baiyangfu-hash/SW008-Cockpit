@@ -27,6 +27,7 @@ Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $b
 Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $out
 Copy-Item -LiteralPath $summaryFile -Destination (Join-Path $out 'wheel-acceptance.json')
 Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/project-data-checks.xml') -Destination $out
+Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/quality-outcomes.xml') -Destination $out
 $zip = Join-Path $out 'SW008-Cockpit-Windows-x64.zip'
 & python -I -m zipfile -c $zip $bundle
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }

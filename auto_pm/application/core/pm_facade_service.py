@@ -49,7 +49,11 @@ from auto_pm.application.core.mission_admission import (
     admission_verdict,
     release_problem,
 )
-from auto_pm.application.core.mission_service import MissionService, MissionServiceError
+from auto_pm.application.core.mission_service import (
+    MissionService,
+    MissionServiceError,
+    planning_source_fingerprint,
+)
 from auto_pm.application.core.planning_change_service import planning_changes
 from auto_pm.application.core.pm_intake_service import (
     PlanningDomainRequiredError,
@@ -1389,15 +1393,33 @@ class PmFacadeService:
     def _approved_acceptance_checks(self, mission: Mission) -> tuple[AcceptanceCheck, ...] | None:
         """The acceptance commands the user approved with the plan; None for a mission approved without any."""
 
-        decision_id = getattr(getattr(mission, "authority", None), "decision_id", "")
-        if not decision_id:
-            return None
+        decision_id = mission.authority.decision_id
         try:
-            approval = self._decisions.get_decision(decision_id).metadata.get("planning_approval")
-        except DecisionError:
+            plan_hash = self._store.approved_plan_hash_for_decision(decision_id)
+            decisions = self._decisions if plan_hash else DecisionService(self._workspace_root)
+            decision = decisions.get_decision(decision_id)
+        except (OSError, DecisionError, ContinuityStoreError) as error:
+            raise PmFacadeError(f"批准凭据无法核验，请恢复原审批记录：{error}") from error
+        if decision.project_id != mission.subject_project_id or decision.change_id != mission.authority.change_id:
+            raise PmFacadeError("批准凭据与当前任务的工程或变更单不符")
+        if decision.decision_conclusion not in {"approved", "conditionally_approved"}:
+            raise PmFacadeError("批准凭据没有有效的批准结论")
+        approval = decision.metadata.get("planning_approval")
+        if plan_hash is not None:
+            if planning_source_fingerprint(decision, plan_hash) != mission.authority.audit.source_fingerprint:
+                raise PmFacadeError("批准凭据与创建任务时的原始记录不符，请恢复后重验")
+        if approval is None and plan_hash is None:
+            return None  # a readable, non-planning legacy Decision
+        if not isinstance(approval, dict):
+            raise PmFacadeError("批准凭据缺少原始范围记录")
+        if approval.get("schema_version") == "planning-approval.v1" and "execution_grant" not in approval:
             return None
-        grant = approval.get("execution_grant") if isinstance(approval, dict) else None
-        raw = grant.get("plan_checklist") if isinstance(grant, dict) else None
+        grant = approval.get("execution_grant")
+        if plan_hash is None or approval.get("plan_hash") != plan_hash:
+            raise PmFacadeError("批准凭据缺少原账本的范围绑定")
+        if approval.get("schema_version") != "planning-approval.v2" or not isinstance(grant, dict):
+            raise PmFacadeError("批准凭据的执行授权无效，请恢复原记录")
+        raw = grant.get("plan_checklist")
         if raw is None:
             return None
         try:
@@ -1446,7 +1468,10 @@ class PmFacadeService:
         control root), ``AUTO_PM_RUN_WORKTREE`` and the ``{worktree}`` placeholder serve pytest and scripts.
         """
 
-        checks = self._approved_acceptance_checks(mission)
+        try:
+            checks = self._approved_acceptance_checks(mission)
+        except PmFacadeError as error:
+            return str(error), True
         if checks is None:
             return "批准时没有登记验收命令（旧批准），验收命令未执行", False
         if not checks:
@@ -1858,6 +1883,7 @@ class PmFacadeService:
 
         if not mission.root_work_id:
             raise PmFacadeError("Mission 缺少根 Work，不能执行验收")
+        self._approved_acceptance_checks(mission)  # refuse a changed or missing approval after verification
         work = self._work(mission.root_work_id)
         runs = self._store.list_runs(work.work_id, include_terminal=True)
         if not runs:

@@ -293,6 +293,13 @@ class ParseResult:
     block_table: BlockTable | None = None
     channel_table: ChannelTable | None = None
 
+    source_path: str = ""
+
+    @property
+    def fully_parsed(self) -> bool:
+        """A strict check only passes when the parser accepted every row."""
+        return self.success and not self.errors
+
     @property
     def error_count(self) -> int:
         """错误数"""

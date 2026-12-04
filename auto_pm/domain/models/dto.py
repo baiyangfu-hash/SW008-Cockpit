@@ -125,6 +125,9 @@ class DashboardSummaryDTO(BaseModel):
     # CHG-106 新增：测试通过率（读取 .pytest_cache）
     test_pass_rate: float = Field(0.0, description="自动化测试通过率（0-100）")
     test_total: int = Field(0, description="自动化测试总数")
+    test_passed: int = 0
+    test_failed: int = 0
+    test_skipped: int = 0
 
 
 class AssetSummaryViewDTO(BaseModel):

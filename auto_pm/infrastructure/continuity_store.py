@@ -2048,6 +2048,14 @@ class ContinuityStore:
                 "SELECT 1 FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
             ).fetchone() is not None
 
+    def approved_plan_hash_for_decision(self, decision_id: str) -> str | None:
+        """The original approval hash, also for team ledgers and imported legacy Decisions."""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT plan_hash FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
+            ).fetchone()
+        return str(row["plan_hash"]) if row is not None else None
+
     def get_planning_draft_decision_id(
         self, request_id: str, change_id: str, plan_hash: str
     ) -> str:

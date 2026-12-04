@@ -145,24 +145,17 @@ class WorkflowEngine:
     ) -> None:
         action = step.action
 
-        if action == "guard":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
+        if action in {"guard", "verify", "check_encoding"}:
+            target = file_path or (Path(params["file"]) if params and params.get("file") else None)
+            if target is None or not target.is_file():
+                raise RuntimeError(f"{action} 需要一个存在的目标文件")
+            if action == "guard":
                 self._guard.take_snapshot(target)
-
-        elif action == "verify":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
-                res = self._guard.verify_snapshot(target)
-                if not res.get("verified", False):
+            elif action == "verify":
+                if not self._guard.verify_snapshot(target).get("verified", False):
                     raise RuntimeError(f"文件快照验证失败: {target}")
-
-        elif action == "check_encoding":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
-                res = self._guard.check_encoding(target)
-                if not res["is_healthy"]:
-                    raise RuntimeError(f"编码检查失败: {target}")
+            elif not self._guard.check_encoding(target)["is_healthy"]:
+                raise RuntimeError(f"编码检查失败: {target}")
 
         elif action == "run_cmd":
             cmd = step.command
