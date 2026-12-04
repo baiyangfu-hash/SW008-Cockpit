@@ -116,6 +116,11 @@ def _parse_with_format(file_path: str, fmt_value: str | None) -> ParseResult:
     )
 
 
+def _validation_payload(result: ParseResult, source: str) -> dict:
+    return {**result.to_dict(), "success": result.fully_parsed,
+            "partial": result.success and bool(result.errors), "source_path": source}
+
+
 @click.group(name="vartable")
 def vartable_group() -> None:
     """变量表管理 - 解析/编码检测/格式识别（V2.3 吸收 SW-2026-001）"""
@@ -153,12 +158,14 @@ def parse_command(file_path: str, fmt: str | None, output_fmt: str) -> None:
 
     if output_fmt == "json":
         # JSON 输出禁止任何非 JSON 文本污染 stdout（日志走 stderr）
-        click.echo(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        click.echo(json.dumps(_validation_payload(result, file_path), ensure_ascii=False, indent=2))
+        if not result.fully_parsed:
+            raise SystemExit(1)
         return
 
     # 表格输出
-    if not result.success:
-        console.print("[red]解析失败[/red]")
+    if not result.fully_parsed:
+        console.print(f"[red]解析失败[/red] {escape(file_path)}")
         for err in result.errors:
             console.print(
                 f"  [red]L{err.line_number}[/red] {escape(err.field)}: {escape(err.message)}"
@@ -549,29 +556,31 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
         console.print(f"[red]错误: {escape(str(exc))}[/red]")
         raise SystemExit(1) from exc
 
+    success_count = sum(1 for result in results if result.fully_parsed)
+    failure_count = len(results) - success_count
     if output_fmt == "json":
         payload = {
             "dir_path": dir_path,
             "recursive": recursive,
             "total_files": len(results),
-            "success_count": sum(1 for r in results if r.success),
-            "failure_count": sum(1 for r in results if not r.success),
-            "results": [r.to_dict() for r in results],
+            "success_count": success_count,
+            "failure_count": failure_count,
+            "results": [_validation_payload(r, r.source_path) for r in results],
         }
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if failure_count or not results:
+            raise SystemExit(1)
         return
 
     # 表格输出
     icon = "✅" if _supports_unicode_output() else "[OK]"
-    success_count = sum(1 for r in results if r.success)
-    failure_count = len(results) - success_count
     console.print(f"{icon} 批量解析完成: {len(results)} 个文件（成功 {success_count} / 失败 {failure_count}）")
     console.print(f"   目录: {escape(dir_path)}")
     console.print(f"   递归: {'是' if recursive else '否'}")
 
     if not results:
         console.print("[yellow]   未找到支持的变量表文件[/yellow]")
-        return
+        raise SystemExit(1)
 
     detail_table = Table(title="批量解析结果", expand=True)
     detail_table.add_column("#", style="cyan", justify="right", no_wrap=True)
@@ -583,7 +592,7 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
 
     for idx, result in enumerate(results, start=1):
         # 从 result 提取文件路径和格式信息
-        source_path = ""
+        source_path = result.source_path
         source_format = ""
         if result.var_table is not None:
             source_path = result.var_table.source_path
@@ -595,13 +604,13 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
             source_path = result.channel_table.source_path
             source_format = result.channel_table.source_format
 
-        status = "✅ 成功" if result.success else "❌ 失败"
+        status = "✅ 成功" if result.fully_parsed else "❌ 失败"
         if not _supports_unicode_output():
-            status = "[OK]" if result.success else "[FAIL]"
+            status = "[OK]" if result.fully_parsed else "[FAIL]"
 
         # 仅显示文件名（完整路径太长）
         display_path = Path(source_path).name if source_path else "(未知)"
-        entry_count = str(result.entry_count) if result.success else "-"
+        entry_count = str(result.entry_count) if result.fully_parsed else "-"
         warn_info = ""
         if result.warnings:
             warn_info = f"警告 {result.warning_count}"
@@ -619,3 +628,5 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
 
     wide_console = Console(width=max(console.width, 200))
     wide_console.print(detail_table)
+    if failure_count:
+        raise SystemExit(1)

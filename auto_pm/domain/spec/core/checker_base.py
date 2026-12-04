@@ -721,6 +721,13 @@ class VersionConsistencyChecker(BaseChecker):
         return results
 
 
+JUNIT_REPORT_PATHS = (
+    "coverage/junit/test-results.xml",
+    "test_reports/junit.xml",
+    "test-results/junit.xml",
+)
+
+
 class TestCountConsistencyChecker(BaseChecker):
     """SHC-012: 测试数一致性检查（CHG-SCPT-2026-145）
 
@@ -731,11 +738,7 @@ class TestCountConsistencyChecker(BaseChecker):
     _PASSED_RE = re.compile(r'pytest\s+(\d+)\s+passed')
     _SECTION_3_RE = re.compile(r'^##\s*3\.?\s', re.MULTILINE)
     _NEXT_SECTION_RE = re.compile(r'^##\s*\d', re.MULTILINE)
-    _JUNIT_CANDIDATES = [
-        "coverage/junit/test-results.xml",
-        "test_reports/junit.xml",
-        "test-results/junit.xml",
-    ]
+
 
     def _extract_section_3(self, content: str) -> str:
         m = self._SECTION_3_RE.search(content)
@@ -749,7 +752,7 @@ class TestCountConsistencyChecker(BaseChecker):
         return content[start:]
 
     def _read_junit_test_count(self, project_root: Path) -> int | None:
-        for rel_path in self._JUNIT_CANDIDATES:
+        for rel_path in JUNIT_REPORT_PATHS:
             junit_path = project_root / rel_path
             if not junit_path.exists():
                 continue
@@ -802,7 +805,7 @@ class TestCountConsistencyChecker(BaseChecker):
                         message="未找到 junit xml 测试结果文件",
                         details=(
                             f"PM文件: {pm_file.name}, §3声明: {declared_count} passed, "
-                            f"查找路径: {', '.join(self._JUNIT_CANDIDATES)}"
+                            f"查找路径: {', '.join(JUNIT_REPORT_PATHS)}"
                         ),
                         fix_suggestion="运行 pytest 生成 junit xml，或配置 --junitxml 参数",
                     )

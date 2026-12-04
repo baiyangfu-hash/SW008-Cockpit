@@ -6,24 +6,26 @@ Provides prototype bundle, check, archive, and init commands for the PM governan
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
 import click
 from rich.console import Console
 
+from auto_pm.application.core.project_scanner import ProjectIdentityError
+from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.prototype_service import PrototypeService
 from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity
 
 console = Console()
 
 def _resolve_project_dir(workspace_root: str, pid: str) -> str:
-    """Find project folder by PID or name"""
-    ws = Path(workspace_root)
-    # Search for folder with PID or match directly
-    for item in ws.glob(f"**/*{pid}*"):
-        if item.is_dir() and not item.name.startswith("."):
-            return str(item)
-    return str(ws)
+    try:
+        project = ProjectService(workspace_root).get_project(pid)
+    except ProjectIdentityError as error:
+        raise click.ClickException(str(error)) from error
+    if project is None:
+        raise click.ClickException(f"项目不存在: {pid}")
+    return project.path
+
 
 @click.group(name="prototype", help="通用原型管理命令组 (PM 治理角色使用)")
 def prototype_cmd() -> None:
@@ -49,6 +51,7 @@ def bundle_cmd(ctx: click.Context, pid: str, version: str | None, output: str | 
         console.print(f"[green]✓ 原型打包成功: {res.output_path}[/green]")
     else:
         console.print(f"[red]✗ 原型打包失败: {res.message}[/red]")
+        ctx.exit(1)
 
 @prototype_cmd.command(name="check", help="校验原型完整性、BOM 及 PLC 变量映射")
 @click.option("--pid", "-p", required=True, help="项目 ID (如 DJ-2099-901)")
@@ -73,6 +76,7 @@ def check_cmd(ctx: click.Context, pid: str) -> None:
         console.print("[green]✓ 原型检查全部通过[/green]")
     else:
         console.print("[red]✗ 原型检查发现未通过项[/red]")
+        ctx.exit(1)
 
 @prototype_cmd.command(name="archive", help="快照归档当前原型")
 @click.option("--pid", "-p", required=True, help="项目 ID")
@@ -92,6 +96,7 @@ def archive_cmd(ctx: click.Context, pid: str, version: str) -> None:
         console.print(f"[green]✓ 原型版本 {version} 归档成功: {res.output_path}[/green]")
     else:
         console.print(f"[red]✗ 原型归档失败: {res.message}[/red]")
+        ctx.exit(1)
 
 @prototype_cmd.command(name="init", help="初始化全新的原型脚手架骨架")
 @click.option("--pid", "-p", required=True, help="项目 ID")
@@ -117,4 +122,5 @@ def init_cmd(ctx: click.Context, pid: str, template: str, topology: str) -> None
         console.print(f"[green]✓ 原型脚手架初始化成功: {res.output_path}[/green]")
     else:
         console.print(f"[red]✗ 初始化失败: {res.message}[/red]")
+        ctx.exit(1)
 

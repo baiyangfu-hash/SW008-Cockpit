@@ -598,6 +598,21 @@ def _run_ledger_gate(
     projects = ps.list_projects()
     related = set(related_project_ids or ())
     global_gate = related_project_ids is None
+    if global_gate:
+        from auto_pm.application.core.workspace_registry_service import WorkspaceRegistryService
+
+        registry = WorkspaceRegistryService(workspace_root).registry()
+        registered = [entry for entry in registry.projects if entry.status != "deleted"]
+        if not registered:
+            print("❌ [auto-pm ledger gate] 未登记任何可核验工程，不能发布")
+            return 1
+        for entry in registered:
+            roots = [p for p in projects if _project_id(p) == entry.project_id]
+            scanned = _project_root(roots[0]) if len(roots) == 1 else None
+            expected = (workspace_root / entry.project_root).resolve()
+            if scanned is None or not expected.is_relative_to(workspace_root.resolve()) or scanned.resolve() != expected:
+                print(f"❌ [auto-pm ledger gate] 无法唯一核对登记工程目录: {entry.project_id}")
+                return 1
     reconciler = LedgerReconciler()
     has_blocking_error = False
 

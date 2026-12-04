@@ -300,6 +300,12 @@ def main() -> int:
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
                 ], 480)
+                quality_suite = trial / "test_m2c_quality.py"
+                quality_suite.write_bytes((source / "tests/unit_portable" / quality_suite.name).read_bytes())
+                stage("08-quality-outcomes", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(quality_suite), str(reports / "quality-outcomes.xml"),
+                ], 180)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",
@@ -308,7 +314,7 @@ def main() -> int:
                     "r = unittest.TextTestRunner().run(suite); sys.exit(not r.wasSuccessful() or bool(r.skipped))",
                     str(source / "tests/unit_portable/test_personal_planning.py"),
                 ], 120)
-                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume"):
+                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume", "quality-cases"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
                         str(trial), scenario,
@@ -335,6 +341,9 @@ def main() -> int:
         protection_report = reports / "project-data-checks.xml"
         if protection_report.is_file():
             summary["project_data_checks_sha256"] = hashlib.sha256(protection_report.read_bytes()).hexdigest()
+        quality_report = reports / "quality-outcomes.xml"
+        if quality_report.is_file():
+            summary["quality_outcomes_sha256"] = hashlib.sha256(quality_report.read_bytes()).hexdigest()
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1 if any(step["result"] != "PASS" for step in steps) else 0

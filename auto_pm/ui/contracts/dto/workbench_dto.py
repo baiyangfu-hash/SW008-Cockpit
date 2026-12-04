@@ -26,6 +26,9 @@ class DashboardSnapshotDTO:
     tech_debt_total: int = 0
     test_pass_rate: float = 0.0
     test_total: int = 0
+    test_passed: int = 0
+    test_failed: int = 0
+    test_skipped: int = 0
 
 @dataclass(frozen=True)
 class ProjectCardDTO:

@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -309,7 +310,7 @@ def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]
         directory = planning_record_path(control_root, *REPORT_DIRECTORY)
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        path = directory / f"{run_id}-{stamp}.json"
+        path = directory / f"{run_id}-{stamp}-{uuid.uuid4().hex}.json"
         payload = {
             "schema_version": "acceptance-run.v1",
             "run_id": run_id,
@@ -317,5 +318,10 @@ def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]
             "all_passed": all(run.passed for run in runs),
             "checks": [run.as_dict() for run in runs],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged = path.with_suffix(".tmp")
+        try:
+            staged.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
         return path

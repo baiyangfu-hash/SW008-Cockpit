@@ -25,8 +25,9 @@ def readback(directory: Path, expected_commit: str) -> None:
     assert archive.stat().st_size == package["portable_zip_bytes"]
     passed_stages = {step["stage"] for step in wheel["steps"] if step["result"] == "PASS"}
     assert {"08-personal-plain-drafts", "08-personal-scope-identity", "08-workflow-personal-resume",
-            "08-project-data-protection"} <= passed_stages
+            "08-project-data-protection", "08-quality-outcomes", "08-workflow-quality-cases"} <= passed_stages
     assert hashlib.sha256((directory / "project-data-checks.xml").read_bytes()).hexdigest() == wheel["project_data_checks_sha256"]
+    assert hashlib.sha256((directory / "quality-outcomes.xml").read_bytes()).hexdigest() == wheel["quality_outcomes_sha256"]
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]
     checks = {row["stage"]: row for row in desktop["checks"]}

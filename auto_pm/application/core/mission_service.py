@@ -51,6 +51,13 @@ _TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
 }
 
 
+def planning_source_fingerprint(decision: DecisionPackageDTO, plan_hash: str) -> str:
+    """Canonical snapshot retained by the Mission when its approved Decision is materialized."""
+    payload = {"decision": decision.to_dict(), "plan_hash": plan_hash}
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class MissionService:
     """Create and advance one explicit, user-authorized Mission at a time."""
 
@@ -255,18 +262,6 @@ class MissionService:
         instant = self._instant()
         if approved_at > instant:
             raise MissionServiceError("Decision approved_at 晚于当前时间，拒绝物化 Mission")
-        source_payload = {
-            "decision": decision.to_dict(),
-            "plan_hash": plan_hash,
-        }
-        source_hash = hashlib.sha256(
-            json.dumps(
-                source_payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()
         envelope_hash = hashlib.sha256(
             f"{draft.request_id}\n{decision.decision_id}\n{plan_hash}".encode()
         ).hexdigest()
@@ -294,7 +289,7 @@ class MissionService:
                 created_at=instant,
                 approved_by=decision.approver,
                 approved_at=approved_at,
-                source_fingerprint=f"sha256:{source_hash}",
+                source_fingerprint=planning_source_fingerprint(decision, plan_hash),
             ),
         )
         return self.create(
