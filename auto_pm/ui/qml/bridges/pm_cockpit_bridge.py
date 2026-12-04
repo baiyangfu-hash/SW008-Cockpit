@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -509,7 +510,7 @@ class PmCockpitBridge(QObject):
     def createPlanningDraft(
         self, project_id: str, objective: str, acceptance_text: str, kind: str
     ) -> dict[str, Any]:
-        """Persist only a validated, classified PRE_AUTH draft; keep its request key internal."""
+        """Return the saved identity of the validated, classified PRE_AUTH draft."""
         if self._closing:
             return {"success": False, "message": "驾驶舱正在关闭。"}
         project_id = project_id.strip()
@@ -538,12 +539,15 @@ class PmCockpitBridge(QObject):
             self._planning_input = current_input
             self._planning_request_id = request_id
             draft = self._facade.create_classified_planning_draft(intent, intake_kind)
+        except sqlite3.Error as error:
+            return {"success": False, "message": f"无法确认草稿写入，请核对账本：{error}"}
         except (PmCockpitError, PmFacadeError, ValidationError, OSError, ValueError) as error:
             return {"success": False, "message": f"草稿未保存：{error}"}
         return {
             "success": True,
             "message": "规划草稿已保存，范围待规划。",
             "draft": {
+                "request_id": draft.request_id,
                 "project_id": draft.subject_project_id,
                 "objective": draft.objective,
                 "acceptance_criteria": list(draft.acceptance_criteria),

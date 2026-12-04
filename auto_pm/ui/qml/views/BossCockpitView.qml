@@ -19,8 +19,7 @@ Item {
     property var boards: []
     property var approveBusyByRequest: ({})
     property string statusMessage: ""
-    // A failed action (start, approval, acceptance, closure) stays on screen until the user dismisses it;
-    // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
+    // Action failures have their own dismissible notice.
     property string actionAlert: ""
     property string selectedProjectId: ""
     property var projectChoices: []
@@ -326,9 +325,12 @@ Item {
                         visible: root.planningDraft !== null
                         Layout.fillWidth: true
                         Text {
+                            objectName: "planningDraftReceipt"
                             text: root.planningDraft
-                                  ? "项目：" + root.planningDraft.project_id : ""
+                                  ? "项目：" + root.planningDraft.project_id + " · 草稿号：" + root.planningDraft.request_id : ""
                             color: Theme.textPrimary
+                            wrapMode: Text.WrapAnywhere
+                            Layout.fillWidth: true
                         }
                         Text {
                             text: root.planningDraft
@@ -361,6 +363,7 @@ Item {
                 implicitHeight: message.implicitHeight + Theme.spacingSm * 2
                 Text {
                     id: message
+                    objectName: "cockpitStatusMessage"
                     anchors.fill: parent
                     anchors.margins: Theme.spacingSm
                     text: root.statusMessage
