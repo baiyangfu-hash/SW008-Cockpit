@@ -483,7 +483,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
         assert launch_count.read_text() == "1"
         if quality:
             checks = load_probe("installed_m2c_quality_probe")
-            checks.refuse_bad_candidates(fresh, store, root, approved.mission_id, receipt.run_id, lease_token, table)
+            failed_path = checks.refuse_bad_candidates(fresh, store, root, approved.mission_id, receipt.run_id, lease_token, table)
         out, reason = fresh.verify_for_acceptance_with_reason(approved.mission_id, lease_token=lease_token)
         assert out.verified, reason
         assert out.run_id == receipt.run_id and launch_count.read_text() == "1"
@@ -509,6 +509,8 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             fresh.accept(approved.mission_id, approval_pin=pin)
         final_state = store.get_mission(approved.mission_id).state.value
         assert final_state == ("CLOSED" if scenario in {"gui-accept", "personal-resume"} else "ACCEPTED")
+        if quality and evidence_dir is not None:
+            checks.export_receipts(evidence_dir, store, root, card, approved.mission_id, receipt.run_id, out.checkpoint_id, failed_path)
         if personal:
             assert not (root / ".auto-pm" / "continuity.db").exists()
             assert request_id.encode() not in git("diff", "HEAD").stdout

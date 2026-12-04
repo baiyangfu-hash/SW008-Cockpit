@@ -29,6 +29,7 @@ from auto_pm.contracts.acceptance_command import (
 )
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
+from auto_pm.infrastructure.job_environment import without_credentials
 from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.infrastructure.studio_guard import studio_write
 
@@ -126,10 +127,7 @@ def execution_environment(base: Mapping[str, str] | None = None) -> dict[str, st
     made *inside* a script (not only a top-level ``git`` command) also prints Chinese paths as they are.
     """
 
-    env = {
-        key: value for key, value in (os.environ if base is None else base).items()
-        if "LEASE" not in key.upper() and not key.upper().startswith("AUTO_PM_DESK_CREDENTIAL")
-    }
+    env = without_credentials(os.environ if base is None else base)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"

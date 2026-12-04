@@ -1,5 +1,7 @@
 """Negative evidence for one synthetic, properly authorized Mission in the installed wheel."""
+import hashlib
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -64,6 +66,35 @@ def refuse_bad_candidates(facade, store, root, mission_id, run_id, lease_token, 
         assert "声明了却未改动" in reason and candidate_test.name in reason, reason
     finally:
         candidate_test.write_bytes(modified_test)
+    return reports[0]
+
+
+def export_receipts(directory, store, root, card, mission_id, run_id, checkpoint_id, failed_path):
+    """Copy the two native command reports without reserializing them; the PIN and ledger stay in the fixture."""
+    mission = store.get_mission(mission_id)
+    run = store.get_run(run_id)
+    checkpoint = store.latest_checkpoint(run_id)
+    assert mission.state.value == "ACCEPTED" and mission.root_work_id == run.work_id
+    assert checkpoint.run_id == run_id and checkpoint.checkpoint_id == checkpoint_id
+    reports = set(root.joinpath(*REPORT_DIRECTORY).glob(f"{run_id}-*.json"))
+    assert failed_path in reports and len(reports) == 2, reports
+    passed_path, = reports - {failed_path}
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, source in (("failed.json", failed_path), ("passed.json", passed_path)):
+        shutil.copyfile(source, directory / name)
+    (directory / "checkpoint.json").write_bytes(checkpoint.model_dump_json().encode("utf-8"))
+    (directory / "run.json").write_bytes(run.model_dump_json().encode("utf-8"))
+    check, = card.execution_grant.plan_checklist.acceptance_checks
+    manifest = {
+        "schema_version": "synthetic-quality-evidence.v1", "request_id": card.request_id,
+        "mission_id": mission.mission_id, "mission_state": mission.state.value,
+        "work_id": run.work_id, "run_id": run.run_id, "checkpoint_id": checkpoint.checkpoint_id,
+        "approved_command": check.command, "expected_exit_code": check.expected_exit_code,
+        "output_evidence": "The native reports retain a normalized output tail and the producer's SHA-256 and byte count for the full output. The full output stream is not archived.",
+        "sha256": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
+                   for name in ("failed.json", "passed.json", "run.json", "checkpoint.json")},
+    }
+    (directory / "manifest.json").write_bytes(json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
 
 
 def refuse_changed_delivery(facade, store, root, mission_id, run_id, table, pin):

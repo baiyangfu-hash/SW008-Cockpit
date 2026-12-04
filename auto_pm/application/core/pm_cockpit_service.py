@@ -710,9 +710,14 @@ class PmCockpitService:
             if proof.status == "BLOCKED":
                 action, next_action = CockpitUserAction.NONE, proof.reason
                 blocked = True
-            elif proof.status == "PIN_REQUIRED":
-                acceptance_pin_required = True
-                next_action = "本人输入口令，确认最终验收"
+            else:
+                currency, reason = self._evidence_currency(mission)
+                if currency is not PmCockpitEvidenceCurrency.CURRENT:
+                    action, next_action = CockpitUserAction.REVIEW_ESCALATION, reason
+                    blocked = True
+                elif proof.status == "PIN_REQUIRED":
+                    acceptance_pin_required = True
+                    next_action = "本人输入口令，确认最终验收"
         if repair_acceptance:
             milestone, progress = "最终验收", "终验签署暂不可用"
             verification = "验证记录已保存"

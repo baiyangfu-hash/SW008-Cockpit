@@ -317,7 +317,7 @@ def main() -> int:
                 for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume", "quality-cases"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
-                        str(trial), scenario,
+                        str(trial), scenario, *([str(reports / "mission-quality")] if scenario == "quality-cases" else []),
                     ], 240)
     finally:
         # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
@@ -344,6 +344,9 @@ def main() -> int:
         quality_report = reports / "quality-outcomes.xml"
         if quality_report.is_file():
             summary["quality_outcomes_sha256"] = hashlib.sha256(quality_report.read_bytes()).hexdigest()
+        quality_manifest = reports / "mission-quality" / "manifest.json"
+        if quality_manifest.is_file():
+            summary["mission_quality_manifest_sha256"] = hashlib.sha256(quality_manifest.read_bytes()).hexdigest()
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1 if any(step["result"] != "PASS" for step in steps) else 0

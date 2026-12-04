@@ -180,3 +180,69 @@ def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_pa
     assert desk(req_b, "submit")["checkpoint_id"] == receipt["checkpoint_id"]
     assert (root / PROJECT / "b.py").read_text() == "VALUE = 0\n"
     assert "lease_token" not in json.dumps(receipt)
+
+
+def test_long_job_keeps_credentials_out_of_spec_and_real_worker_child(tmp_path, monkeypatch):
+    import sys
+
+    from auto_pm.infrastructure import long_run_core as jobs
+    from auto_pm.infrastructure import memory_preflight
+
+    # A synthetic child reports only booleans and one ordinary setting, never any credential value.
+    check = (
+        "import json, os; "
+        "keys = [k.upper() for k in os.environ]; "
+        "print(json.dumps([any('LEASE' in k or k.startswith('AUTO_PM_DESK_CREDENTIAL') for k in keys), "
+        "os.environ.get('SW008_CHECK_LABEL'), os.environ.get('PYTEST_ADDOPTS')]))"
+    )
+    for key in ("AUTO_PM_DESK_CREDENTIAL", "AUTO_PM_DESK_CREDENTIAL_FILE", "AUTO_PM_LEASE_TOKEN"):
+        monkeypatch.setenv(key, "synthetic-parent-value")
+    monkeypatch.setenv("SW008_CHECK_LABEL", "original")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "private-account"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "private-account"))
+    overrides = {
+        "auto_pm_desk_credential": "synthetic-override-value",
+        "AUTO_PM_DESK_CREDENTIAL_FILE": "synthetic-override-location",
+        "auto_pm_lease_token": "synthetic-override-lease",
+        "SW008_CHECK_LABEL": "approved override",
+        "PYTEST_ADDOPTS": "-k synthetic",
+    }
+    # Delay launching until we restore a pre-fix spec fixture. Exercise the actual worker below.
+    monkeypatch.setattr(jobs, "launch_detached", lambda *_args: 1)
+    monkeypatch.setattr(memory_preflight, "require_headroom", lambda: None)
+    jobs.start(tmp_path, "fixture", [sys.executable, "-I", "-c", check], cwd=tmp_path, env=overrides)
+    directory = jobs.run_directory(tmp_path, "fixture")
+    spec_file = directory / "spec.json"
+    spec = json.loads(spec_file.read_bytes())
+    assert spec["env"] == {"SW008_CHECK_LABEL": "approved override", "PYTEST_ADDOPTS": "-k synthetic"}
+    spec["env"] = overrides
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", jobs.__file__, "worker", str(directory)],
+        cwd=tmp_path, capture_output=True, timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads((directory / "run.log").read_bytes()) == [False, "approved override", None]
+    assert json.loads((directory / "status.json").read_bytes())["state"] == "DONE"
+
+
+def test_detached_worker_and_guard_environment_excludes_credentials(tmp_path, monkeypatch):
+    import sys
+    import time
+
+    from auto_pm.infrastructure.long_run_core import launch_detached
+
+    for key in ("AUTO_PM_DESK_CREDENTIAL", "AUTO_PM_DESK_CREDENTIAL_FILE", "AUTO_PM_LEASE_TOKEN"):
+        monkeypatch.setenv(key, "synthetic marker")
+    monkeypatch.setenv("SW008_CHECK_LABEL", "ordinary value")
+    check = (
+        "import json, os; print(json.dumps(["
+        "'AUTO_PM_DESK_CREDENTIAL' in os.environ, 'AUTO_PM_DESK_CREDENTIAL_FILE' in os.environ, "
+        "'AUTO_PM_LEASE_TOKEN' in os.environ, os.environ.get('SW008_CHECK_LABEL')]))"
+    )
+    log = tmp_path / "detached.log"
+    launch_detached([sys.executable, "-I", "-c", check], log, tmp_path)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not log.read_bytes().endswith(b"\n"):
+        time.sleep(0.05)
+    assert json.loads(log.read_bytes()) == [False, False, False, "ordinary value"]

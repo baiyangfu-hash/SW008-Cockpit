@@ -147,6 +147,19 @@ def test_approved_bytes_guard_issue_focus_claim_submit_and_independent_verificat
     with pytest.raises(PmFacadeError, match="规范原文"):
         facade.verify_for_acceptance(signed.mission_id, lease_token=token)
     monkeypatch.delenv("AUTO_PM_AGENT")
+    cockpit = PmCockpitService(root)
+    denied = cockpit.evidence(pid)
+    assert denied.resume.user_action != "CONFIRM_ACCEPTANCE"
+    assert "规范原文" in denied.evidence_currency_reason
+    denied_home = cockpit.snapshot().projects[0]
+    assert denied_home.blocked and denied_home.user_action == "REVIEW_ESCALATION"
+    assert denied_home.next_user_action == denied.evidence_currency_reason == facade.acceptance_gate_reason(signed.mission_id)
     with pytest.raises(PmFacadeError, match="规范原文"):
         facade.accept(signed.mission_id, approval_pin=pin)
     assert store.get_mission(signed.mission_id).state.value == "ACCEPTANCE_PENDING"
+    spec.write_bytes(changed)
+    ready = cockpit.evidence(pid)
+    assert ready.resume.user_action == "CONFIRM_ACCEPTANCE"
+    assert ready.evidence_currency_reason == facade.acceptance_gate_reason(signed.mission_id) == ""
+    ready_home = cockpit.snapshot().projects[0]
+    assert not ready_home.blocked and ready_home.user_action == "CONFIRM_ACCEPTANCE" and ready_home.acceptance_pin_required

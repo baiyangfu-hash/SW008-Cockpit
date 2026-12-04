@@ -3,8 +3,59 @@
 import argparse
 import hashlib
 import json
+import re
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+
+def readback_mission_quality(directory: Path, manifest_sha256: str) -> None:
+    manifest_bytes = (directory / "manifest.json").read_bytes()
+    assert hashlib.sha256(manifest_bytes).hexdigest() == manifest_sha256
+    manifest = json.loads(manifest_bytes)
+    assert manifest["schema_version"] == "synthetic-quality-evidence.v1"
+    assert manifest["request_id"] == "REQ-SYNTHETIC-ONLY-901" and manifest["mission_state"] == "ACCEPTED"
+    assert manifest["mission_id"].startswith("MISSION-") and manifest["work_id"].startswith("WORK-")
+    names = {"failed.json", "passed.json", "checkpoint.json", "run.json"}
+    assert set(manifest["sha256"]) == names
+    records = {}
+    for name in names:
+        raw = (directory / name).read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == manifest["sha256"][name], name
+        records[name] = json.loads(raw)
+    cp = records["checkpoint.json"]
+    run = records["run.json"]
+    run_id = manifest["run_id"]
+    assert run["run_id"] == run_id and run["work_id"] == manifest["work_id"]
+    assert set(cp["dirty_paths"]) == set(run["declared_dirty_paths"])
+    assert cp["run_id"] == run_id and cp["checkpoint_id"] == manifest["checkpoint_id"] == f"CP-{run_id}-VERIFY"
+    serialized, = cp["evidence"]
+    envelope = json.loads(serialized)
+    digest = envelope.pop("envelope_hash")
+    canonical = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    assert hashlib.sha256(canonical).hexdigest() == digest
+    quality, collection = envelope["quality_receipt"], envelope["collection"]
+    assert quality["status"] == "PASS" and quality["evidence_current"]
+    assert quality["run_id"] == collection["run_id"] == run_id
+    assert quality["baseline_git_head"] == collection["baseline_git_head"] == cp["git_head"] == run["git_head"]
+    assert quality["candidate_path"] == collection["worktree_path"] == run["worktree_path"]
+    target = PureWindowsPath(collection["worktree_path"]) / "SW-2099-901_Rehearsal" / "io_points.csv"
+    for name, passed, code in (("failed.json", False, 1), ("passed.json", True, 0)):
+        report = records[name]
+        assert report["schema_version"] == "acceptance-run.v1" and report["run_id"] == run_id
+        assert report["all_passed"] is passed
+        row, = report["checks"]
+        assert row["command"] == manifest["approved_command"] and "{worktree}" in row["command"]
+        assert row["argv"][1:-1] == ["-I", "-B", "-X", "utf8", "-m", "auto_pm", "vartable", "parse", "--output-format", "json"]
+        assert PureWindowsPath(row["argv"][-1]) == target
+        assert row["passed"] is passed and row["exit_code"] == code
+        assert row["expected_exit_code"] == manifest["expected_exit_code"] == 0 and not row["error"]
+        # The native receipt keeps only a normalized tail. Its full-stream hash is a producer assertion.
+        assert row["output_tail"] and row["output_bytes"] >= len(row["output_tail"].encode("utf-8"))
+        assert re.fullmatch(r"[0-9a-f]{64}", row["output_sha256"])
+    failed, = records["failed.json"]["checks"]
+    succeeded, = records["passed.json"]["checks"]
+    assert json.loads(failed["output_tail"])["success"] is False
+    assert failed["argv"] == succeeded["argv"] and failed["output_sha256"] != succeeded["output_sha256"]
 
 
 def readback(directory: Path, expected_commit: str) -> None:
@@ -28,6 +79,7 @@ def readback(directory: Path, expected_commit: str) -> None:
             "08-project-data-protection", "08-quality-outcomes", "08-workflow-quality-cases"} <= passed_stages
     assert hashlib.sha256((directory / "project-data-checks.xml").read_bytes()).hexdigest() == wheel["project_data_checks_sha256"]
     assert hashlib.sha256((directory / "quality-outcomes.xml").read_bytes()).hexdigest() == wheel["quality_outcomes_sha256"]
+    readback_mission_quality(directory / "mission-quality", wheel["mission_quality_manifest_sha256"])
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]
     checks = {row["stage"]: row for row in desktop["checks"]}

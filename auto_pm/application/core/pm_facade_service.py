@@ -1881,8 +1881,6 @@ class PmFacadeService:
         """
         mission = self._mission(mission_id)
         if mission.state is MissionState.ACCEPTANCE_PENDING:
-            if mission.authority.routing.allowed_providers:
-                self.recover_planning_scope_card(mission_id)
             self._require_current_acceptance_checkpoint(mission)
             try:
                 proof = ApprovalProofService(self._workspace_root).require(
@@ -1931,6 +1929,8 @@ class PmFacadeService:
         work was actually verified.
         """
 
+        if mission.authority.routing.allowed_providers:
+            self.recover_planning_scope_card(mission.mission_id)
         if not mission.root_work_id:
             raise PmFacadeError("Mission 缺少根 Work，不能执行验收")
         self._approved_acceptance_checks(mission)  # refuse a changed or missing approval after verification
