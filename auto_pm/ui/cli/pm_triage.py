@@ -73,7 +73,7 @@ def triage_pm(ctx: click.Context, project_id: str, as_json: bool) -> None:
 
     app_ctx: AppContext = ctx.find_root().obj
     try:
-        report = PmTriageService(app_ctx.control_root).report(project_id)
+        report = PmTriageService(app_ctx.control_root, workspace_root=app_ctx.workspace_root).report(project_id)
     except PmTriageError as error:
         raise click.ClickException(str(error)) from error
     click.echo(report.model_dump_json(indent=2) if as_json else render_text(report))

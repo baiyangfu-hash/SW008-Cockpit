@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,8 +42,10 @@ from auto_pm.application.core.release_deploy_check import (
     exact_tree_ok,
 )
 from auto_pm.application.core.release_ledger import PROJECT_ID, DeployPlan, LedgerError, pick_change
+from auto_pm.application.core.studio_state_service import StudioStateError, business_operation
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.control_root_guard import managed_worktree_path
+from auto_pm.infrastructure.studio_guard import studio_action
 
 COMMAND_TIMEOUT_SECONDS = 300
 HELP_COMMANDS = (
@@ -196,11 +198,13 @@ class CockpitLedgerPort:
             raise
         return True
 
+    @studio_action(lambda self: self._root, LedgerError)
     def ensure_station(self, path: Path) -> None:
         if (Path(path) / ".git").exists():
             return
         self._open_station(Path(path))
 
+    @studio_action(lambda self: self._root, LedgerError)
     def cleanup_station(self, path: Path) -> str:
         """Best-effort removal of the clean detached ``deploy-<release_id>`` worktree after books close."""
         return self._clean_station(Path(path))
@@ -515,7 +519,12 @@ def real_deploy(
     """Assemble the real ports and run a release only after a green preflight."""
     if not report.ok:
         raise rd.DeployError("发布预检未通过", pointers_moved=False)
-    with _deployment_lock(root):
+    with ExitStack() as deployment:
+        try:
+            with business_operation(root, "release_deploy"):
+                deployment.enter_context(_deployment_lock(root))
+        except StudioStateError as error:
+            raise rd.DeployError(str(error), pointers_moved=report.resume_after_switch) from error
         return _deploy_locked(
             root, report, approver=approver, confirm_ref=confirm_ref, card_file=card_file, drill_script=drill_script
         )

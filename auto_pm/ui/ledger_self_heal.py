@@ -7,6 +7,7 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Protocol
 
+from auto_pm.application.core.studio_state_service import StudioStateError, business_operation, studio_mode
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
@@ -28,11 +29,11 @@ def heal_project_ledgers(workspace_root: str, projects: Iterable[_Project], reco
     """
 
     try:
-        if personal_state_root(workspace_root) is not None:
+        if personal_state_root(workspace_root) is not None or studio_mode(workspace_root) != "ACTIVE":
             # Opening a personal workspace may refresh the private index. Repairing
             # a tracked team ledger requires an explicit maintenance operation.
             return
-    except PersonalWorkspaceError as error:
+    except (PersonalWorkspaceError, StudioStateError) as error:
         sys.stderr.write(f"[WARNING] {phase}自动对账已跳过：{error}\n")
         return
     projects = list(projects)
@@ -57,6 +58,7 @@ def heal_project_ledgers(workspace_root: str, projects: Iterable[_Project], reco
             )
             continue
         try:
-            reconciler.auto_fix(project.path)
+            with business_operation(workspace_root, "自动修复工程台账"):
+                reconciler.auto_fix(project.path)
         except Exception as error:
             sys.stderr.write(f"[WARNING] 项目 {project.project_id} {phase}自动对账失败: {error}\n")

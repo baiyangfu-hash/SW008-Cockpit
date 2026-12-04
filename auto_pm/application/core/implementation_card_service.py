@@ -34,6 +34,7 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class ImplementationCardError(RuntimeError):
@@ -261,6 +262,7 @@ class ImplementationCardService:
         markdown.write_text(rendered, encoding="utf-8")
         return target, markdown
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def approve(self, card_id: str, *, approver: str, approval_evidence: str) -> ImplementationCard:
         """Record supplied external user approval; an agent cannot sign itself."""
         card, raw = self._read(card_id)
@@ -334,6 +336,7 @@ class ImplementationCardService:
             raise ImplementationCardError("candidate has drifted from immutable base")
         return worktree, store
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def dispatch(
         self,
         card_id: str,
@@ -411,6 +414,7 @@ class ImplementationCardService:
             if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
                 raise ImplementationCardError(f"Checkpoint byte evidence stale: {path}")
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def verify(self, card_id: str, *, checkpoint_id: str, final_commit: str) -> ImplementationCard:
         """Require terminal canonical evidence and current bytes, without release actions."""
         card, raw = self._read(card_id)

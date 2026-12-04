@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from auto_pm.infrastructure.personal_planning import planning_record_path
+from auto_pm.infrastructure.studio_guard import studio_action
 
 if TYPE_CHECKING:
     from auto_pm.application.core.pm_saga_service import PmClosureSagaCoordinator
@@ -121,6 +122,7 @@ class AiHandoffService:
         """Return the ignored evidence directory for failed Saga attempts."""
         return planning_record_path(self._workspace_root, ".auto-pm", "reports", "dogfood", "handoff-saga")
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def create_request(
         self,
         project_id: str,
@@ -353,6 +355,7 @@ class AiHandoffService:
             event="heartbeat",
         )
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def submit_result(
         self,
         request_id: str,
@@ -400,6 +403,7 @@ class AiHandoffService:
             reason=reason,
         )
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def expire_stale_requests(self, project_id: str = "") -> list[dict[str, Any]]:
         """Mark elapsed execution leases as expired and return affected requests."""
         expired: list[dict[str, Any]] = []
@@ -418,6 +422,7 @@ class AiHandoffService:
                 expired.append(request)
         return expired
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def requeue_request(self, request_id: str, *, pm_id: str, reason: str) -> dict[str, Any]:
         """Return a stale or failed request to PM-controlled pending dispatch."""
         self._validate_request_id(request_id)
@@ -572,6 +577,7 @@ class AiHandoffService:
             actor=actor,
         )
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def close_request(
         self,
         request_id: str,
@@ -746,6 +752,7 @@ class AiHandoffService:
 
         return {"valid": len(warnings) == 0, "warnings": warnings}
 
+    @studio_action(lambda self: self._workspace_root, HandoffError)
     def _transition_execution(
         self,
         request_id: str,

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -12,6 +13,22 @@ from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
 
 class HookInstallError(ValueError):
     pass
+
+
+def hook_launcher_argv() -> list[str]:
+    """Use the cockpit installation that owns the hook, even in a business checkout."""
+    python = Path(sys.executable)
+    if python.name.lower() == "pythonw.exe":
+        python = python.with_name("python.exe")
+    if sys.platform == "win32" and python.parent.name == "runtime":
+        bundled = python.parent.parent / "trial_cli.py"
+        if (python.parent / "python312._pth").is_file() and bundled.is_file():
+            return [python.as_posix(), "-I", "-B", "-X", "utf8", bundled.as_posix()]
+    package_root = Path(__file__).resolve().parents[2]
+    source = package_root / "main.py"
+    if source.is_file() and (package_root / "pyproject.toml").is_file():
+        return [python.as_posix(), "-E", source.as_posix()]
+    return [python.as_posix(), "-E", "-P", "-m", "auto_pm.ui.cli"]
 
 
 def project_hooks_directory(project: Path) -> Path:

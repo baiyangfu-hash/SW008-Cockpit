@@ -50,6 +50,7 @@ from auto_pm.domain.change.path_resolver import LEGACY_MONITORING_DIR
 from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.executable_lookup import find_on_path
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text, run_git_bounded_text
+from auto_pm.infrastructure.studio_guard import studio_action
 
 UNKNOWN_CALLER = "?"  # what caller_agent() returns when the markers name nobody on the roster
 # Whitelist: the only accepted form is CHG-<PROJECT>-YYYY-NNN in ASCII.  Any other mention of "CHG"
@@ -271,6 +272,7 @@ class PrOpenService:
 
     # ── open ─────────────────────────────────────────────────────────
 
+    @studio_action(lambda self: self._root, PrOpenRefusedError)
     def open(self, plan: PrPlan) -> PrOpened:
         auth = self._gh(["auth", "status"], None)
         if auth.returncode != 0:

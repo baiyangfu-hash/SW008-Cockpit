@@ -40,6 +40,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 
 from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.core.project_service import ProjectService
 from auto_pm.ui.factories import (
     make_asset_summary_service,
@@ -102,6 +103,8 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # 2.1 自动执行增量索引同步（自愈机制，解决文件变更后 GUI 缓存状态不符问题）
     try:
         project_service.sync_to_cache()
+    except StudioStateError as error:
+        log.info("保留原索引并打开工作台：%s", error)
     except Exception as exc:
         sys.stderr.write(f"[WARNING] 启动时自动同步数据库索引失败: {exc}\n")
 
@@ -204,15 +207,19 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
             # 1. 先在旁路构建新运行态，成功后再切换，避免旧运行态半失效
             from auto_pm.db.connection import DatabaseManager
             new_db = DatabaseManager(new_path)
-            new_db.init_schema()
 
             # 2. 重新创建所有 Services
             new_project_service = ProjectService(workspace_root=new_path, db=new_db)
             new_change_service = planning_changes(Path(new_path), db=new_db)
             # 项目列表使用索引。同步失败时继续使用原工作空间。
-            sync_result = new_project_service.sync_to_cache()
-            if sync_result.get("status") == "failed":
-                raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
+            try:
+                sync_result = new_project_service.sync_to_cache()
+            except StudioStateError as error:
+                # A held studio can still be opened for inspection.
+                log.info("保留原索引并打开工作台：%s", error)
+            else:
+                if sync_result.get("status") == "failed":
+                    raise RuntimeError(f"项目索引同步失败：{sync_result.get('message') or '未知错误'}")
 
             # 自动对账自愈
             try:
@@ -341,6 +348,7 @@ def run_qml_gui(workspace_root: str, debug: bool = False) -> int:
     # 7.5 启动文件监听（用户要求：每次启动 GUI 时开始监听业务文件变化）
     # 2.1 已完成首次阻塞式 sync_to_cache 保证缓存新鲜，此处仅启用监听处理运行时变更。
     file_watcher_bridge.toggleWatcher(True)
+    app.aboutToQuit.connect(file_watcher_bridge.prepareForReload)
     if debug:
         sys.stderr.write(
             f"[DEBUG] 文件监听已启用，监听目录数: "

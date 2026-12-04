@@ -185,6 +185,26 @@ class ApprovalProofService:
             raise ApprovalProofError(problem)
         return keys
 
+    def committed_studio_owner(self) -> ApproverKey:
+        """A single enrolled owner, or the unique key designated by the same committed policy."""
+        keys = self.committed_keys()
+        if not keys:
+            raise ApprovalProofError("尚未登记本人口令；可保留私人草稿。受管营业须先在原控制根登记并提交批准口令。")
+        try:
+            shown = self._git("show", f"HEAD:{REGISTRY_RELATIVE_PATH}")
+            content = shown.stdout.decode("utf-8")
+            if shown.returncode or parse_registry(content) != keys:
+                raise ApprovalProofError("已提交的工作室负责人登记在核验期间变化。")
+            registry = json.loads(content)
+            if "studio_owner_key_id" not in registry and len(keys) == 1:
+                return keys[0]
+            selected = [key for key in keys if key.key_id == registry.get("studio_owner_key_id")]
+            if len(selected) == 1:
+                return selected[0]
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            raise ApprovalProofError("无法核验已提交的工作室负责人登记。") from error
+        raise ApprovalProofError("多人登记须在原 Git 审批登记中提交唯一的 studio_owner_key_id。")
+
     def committed_state(self) -> tuple[list[ApproverKey] | None, str]:
         """(keys or None, '') when the state is clear; (None, reason) when approvals must be refused."""
 
@@ -295,7 +315,14 @@ class ApprovalProofService:
 
     def write_working_keys(self, keys: list[ApproverKey]) -> Path:
         self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-        self.registry_path.write_text(registry_text(keys), encoding="utf-8", newline="\n")
+        content = registry_text(keys)
+        if self.registry_path.is_file():
+            previous = json.loads(self.registry_path.read_text(encoding="utf-8"))
+            if "studio_owner_key_id" in previous:
+                payload = json.loads(content)
+                payload["studio_owner_key_id"] = previous["studio_owner_key_id"]
+                content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        self.registry_path.write_text(content, encoding="utf-8", newline="\n")
         return self.registry_path
 
     # ------------------------------------------------------------------ verification

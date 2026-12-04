@@ -29,6 +29,7 @@ from auto_pm.contracts.acceptance_command import (
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
 from auto_pm.infrastructure.personal_planning import planning_record_path
+from auto_pm.infrastructure.studio_guard import studio_write
 
 __all__ = [
     "CONTROL_ROOT_ENV",
@@ -222,19 +223,23 @@ def _run_one(
         return _failed(check, argv, differs, f"找不到命令 {argv[0]}（在 {cwd} 下、按 PATH 查找）")
     started = time.monotonic()
     try:
-        done = subprocess.run(  # noqa: S603 - argument list, never a shell string
-            [executable, *argv[1:]],
-            cwd=cwd,
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
-        )
+        # Start the approved command while admission is held. The operator
+        # can still pause while the command runs; each later launch rechecks.
+        with studio_write(cwd, "run_acceptance_check", ValueError):
+            process = subprocess.Popen(  # noqa: S603 - argument list, never a shell string
+                [executable, *argv[1:]], cwd=cwd, env=dict(env),
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+        with process:
+            try:
+                output, _ = process.communicate(timeout=timeout)
+            except BaseException:
+                process.kill()
+                process.communicate()
+                raise
     except subprocess.TimeoutExpired:
         return _failed(check, argv, differs, f"超过 {timeout} 秒没有结束，已终止", time.monotonic() - started)
-    except OSError as error:
+    except (ValueError, OSError) as error:
         return _failed(check, argv, differs, f"无法启动：{error}", time.monotonic() - started)
     seconds = time.monotonic() - started
     return CheckRun(
@@ -242,12 +247,12 @@ def _run_one(
         argv=argv,
         argv_differs=differs,
         expected_exit_code=check.expected_exit_code,
-        exit_code=done.returncode,
-        passed=done.returncode == check.expected_exit_code,
+        exit_code=process.returncode,
+        passed=process.returncode == check.expected_exit_code,
         seconds=round(seconds, 3),
-        output_tail=_tail(_decode(done.stdout)),
-        output_sha256=hashlib.sha256(done.stdout).hexdigest(),
-        output_bytes=len(done.stdout),
+        output_tail=_tail(_decode(output)),
+        output_sha256=hashlib.sha256(output).hexdigest(),
+        output_bytes=len(output),
     )
 
 
@@ -298,16 +303,17 @@ def mismatch_lines(runs: Sequence[CheckRun]) -> tuple[str, ...]:
 def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]) -> Path:
     """Persist what was executed; the file name carries the Run and the UTC second."""
 
-    directory = planning_record_path(control_root, *REPORT_DIRECTORY)
-    directory.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    path = directory / f"{run_id}-{stamp}.json"
-    payload = {
-        "schema_version": "acceptance-run.v1",
-        "run_id": run_id,
-        "executed_at": stamp,
-        "all_passed": all(run.passed for run in runs),
-        "checks": [run.as_dict() for run in runs],
-    }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    with studio_write(control_root, "write_acceptance_report", OSError):
+        directory = planning_record_path(control_root, *REPORT_DIRECTORY)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        path = directory / f"{run_id}-{stamp}.json"
+        payload = {
+            "schema_version": "acceptance-run.v1",
+            "run_id": run_id,
+            "executed_at": stamp,
+            "all_passed": all(run.passed for run in runs),
+            "checks": [run.as_dict() for run in runs],
+        }
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path

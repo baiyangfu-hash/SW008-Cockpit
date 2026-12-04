@@ -17,8 +17,14 @@ ApplicationWindow {
     title: "我的驾驶舱"
     color: Theme.background
 
+    property var studio: ({ mode: "" })
+
+    function refreshStudio() {
+        studio = pmCockpitBridge.studioInfo()
+    }
+
     header: ToolBar {
-        visible: typeof personalWorkspacePicker !== "undefined"
+        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode
         height: visible ? implicitHeight : 0
         RowLayout {
             anchors.fill: parent
@@ -28,7 +34,34 @@ ApplicationWindow {
                 text: typeof personalWorkspacePath !== "undefined" ? personalWorkspacePath : ""
                 elide: Text.ElideMiddle
             }
+            Label {
+                visible: !!root.studio.mode
+                text: ({ ACTIVE: "工作室营业中", PAUSED: "已暂停 · 可保存私人草稿",
+                         MAINTENANCE: "本人维修中", ERROR: "状态无法核验" })[root.studio.mode] || ""
+                ToolTip.visible: modeHover.hovered && !!root.studio.message
+                ToolTip.text: root.studio.message || ""
+                HoverHandler { id: modeHover }
+            }
             Button {
+                objectName: "studioModeButton"
+                visible: root.studio.mode === "ACTIVE" || root.studio.mode === "PAUSED"
+                enabled: !!cockpitView.selectedProjectId
+                text: root.studio.mode === "ACTIVE" ? "暂停营业" : "恢复营业"
+                Accessible.name: text
+                onClicked: {
+                    var action = root.studio.mode === "ACTIVE" ? "pause" : "resume"
+                    if (action === "resume") {
+                        var problem = pmCockpitBridge.studioResumeProblem()
+                        if (problem) {
+                            root.raiseActionAlert("studio", problem)
+                            return
+                        }
+                    }
+                    proofDialog.request(action, cockpitView.selectedProjectId, "")
+                }
+            }
+            Button {
+                visible: typeof personalWorkspacePicker !== "undefined"
                 text: "切换工程"
                 Accessible.name: text
                 onClicked: personalWorkspacePicker.chooseWorkspace()
@@ -116,7 +149,7 @@ ApplicationWindow {
         modal: true
         closePolicy: Popup.CloseOnEscape
         anchors.centerIn: parent
-        title: action === "scope" ? "批准范围并开始" : "确认最终验收"
+        title: ({ scope: "批准范围并开始", accept: "确认最终验收", pause: "暂停工作室", resume: "恢复工作室营业" })[action] || ""
         property string action
         property string targetId
         property string targetHash
@@ -153,6 +186,14 @@ ApplicationWindow {
                 root.submitScope(id, hash, pin)
             else if (kind === "accept")
                 root.submitAcceptance(id, pin)
+            else if (kind === "pause" || kind === "resume") {
+                var outcome = pmCockpitBridge.setStudioMode(id, kind, pin)
+                if (outcome.success)
+                    root.clearActionAlert("studio")
+                else
+                    root.raiseActionAlert("studio", outcome.message || "工作室状态切换失败。")
+                root.refreshStudio()
+            }
             pin = ""
         }
 
@@ -248,7 +289,9 @@ ApplicationWindow {
 
     Connections {
         target: pmCockpitBridge
+        function onStudioChanged() { root.refreshStudio() }
         function onSnapshotFinished(response) {
+            root.refreshStudio()
             if (response.success) {
                 root.snapshot = response.snapshot
                 root.statusMessage = ""

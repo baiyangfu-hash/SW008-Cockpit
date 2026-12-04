@@ -288,7 +288,7 @@ class VarTableModel(QAbstractTableModel):
         self._undo_stack.push(
             UndoAction(row=index.row(), col=col, old_value=old_value, new_value=new_value)
         )
-        self.dataChanged.emit(index, index, [role])
+        self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, role])
         return True
 
     def flags(self, index: QModelIndex | QPersistentModelIndex) -> Qt.ItemFlag:
@@ -419,7 +419,7 @@ class VarTableModel(QAbstractTableModel):
                 UndoAction(row=row, col=col, old_value=old_value, new_value=value)
             )
             idx = self.index(row, col)
-            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.EditRole])
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
             count += 1
         return count
 
@@ -460,7 +460,7 @@ class VarTableModel(QAbstractTableModel):
         if 0 <= action.row < len(self._rows) and 0 <= action.col < len(COLUMNS):
             self._rows[action.row][action.col] = action.old_value
             idx = self.index(action.row, action.col)
-            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.EditRole])
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
             return True
         return False
 
@@ -473,7 +473,7 @@ class VarTableModel(QAbstractTableModel):
         if 0 <= action.row < len(self._rows) and 0 <= action.col < len(COLUMNS):
             self._rows[action.row][action.col] = action.new_value
             idx = self.index(action.row, action.col)
-            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.EditRole])
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
             return True
         return False
 

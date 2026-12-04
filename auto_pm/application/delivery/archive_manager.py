@@ -33,6 +33,7 @@ from auto_pm.application.delivery.constants import (
 )
 from auto_pm.application.delivery.payload import BUILD_OUTPUTS, check_component, check_local
 from auto_pm.infrastructure.control_root_guard import is_link_like
+from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
 _PACKAGE = re.compile(r".+_V[^/]+_\d{8}(?:~\d+)?\.zip\Z", re.IGNORECASE)
 
@@ -99,25 +100,27 @@ class ArchiveManager:
     @contextmanager
     def mutation_lock(self) -> Iterator[None]:
         """Serialize mutations of the shared delivery folder; a process exit releases the lock."""
-        check_local(self._delivery_dir).mkdir(parents=True, exist_ok=True)
-        path = check_local(self._delivery_dir / ".delivery.lock")
-        with path.open("a+b") as handle:
-            handle.seek(0)
-            try:
-                if os.name == "nt":
-                    import msvcrt
+        with studio_write(self._project_root, "delivery", ValueError):
+            check_local(self._delivery_dir).mkdir(parents=True, exist_ok=True)
+            path = check_local(self._delivery_dir / ".delivery.lock")
+            with path.open("a+b") as handle:
+                handle.seek(0)
+                try:
+                    if os.name == "nt":
+                        import msvcrt
 
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
 
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as error:
-                raise ValueError("交付目录正在执行其他操作，请稍后重试") from error
-            yield
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as error:
+                    raise ValueError("交付目录正在执行其他操作，请稍后重试") from error
+                yield
 
     # ── 交付物归档 ──────────────────────────────────────
 
+    @studio_action(lambda self: self._project_root, ValueError)
     def archive_delivery(
         self, old_version: str, new_version: str, summary: str = ""
     ) -> Path | None:
@@ -174,6 +177,7 @@ class ArchiveManager:
 
         return Path(archive_dest)
 
+    @studio_action(lambda self: self._project_root, ValueError)
     def archive_package(
         self, old_version: str, new_version: str, summary: str = "", *,
         package_path: Path | None = None, retain_source: bool = False,
@@ -221,6 +225,7 @@ class ArchiveManager:
             source.unlink()
         return dest
 
+    @studio_action(lambda self: self._project_root, ValueError)
     def publish_package(self, prepared: Path, destination: Path, product_name: str, version: str, summary: str) -> None:
         """Publish under the delivery lock. Legacy or replaced live files keep their names."""
         live = _managed_packages(self._package_dir, recover_switch=True)
@@ -316,6 +321,7 @@ class ArchiveManager:
 
         return results
 
+    @studio_action(lambda self: self._project_root, ValueError)
     def restore_delivery(self, version: str) -> bool:
         """将指定归档版本恢复到 06_交付物/ 根目录。
 

@@ -17,7 +17,7 @@ from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 def exercise(
     root: Path, pin: str, pid: str, action: str, mission_id: str = "", *, objective: str = "", acceptance: str = "",
-    trace: Callable[[str], None] | None = None,
+    trace: Callable[[str], None] | None = None, studio_sync: Path | None = None,
 ) -> None:
     app = QGuiApplication(["synthetic installed Qt"])
     entry = next(e for e in md.distribution("auto-pm").entry_points if e.name == "auto-pm")
@@ -65,6 +65,27 @@ def exercise(
                 assert 0 < pos.y() < window.height()
                 QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
                                  QPoint(round(pos.x()), round(pos.y())))
+
+            if action == "resume-studio":
+                assert studio_sync is not None
+                assert until(lambda: find("studioModeButton")).property("text") == "恢复营业"
+                button = until(lambda: item if (item := find("studioModeButton")) and item.isEnabled() else None)
+                click(button)
+                field = until(lambda: find("humanProofInput"))
+                field.setProperty("text", pin)
+                assert field.property("displayText") != pin
+                click(until(lambda: find("humanProofSubmit")))
+                until(lambda: button.property("text") == "暂停营业")
+                (studio_sync / "active").touch()
+
+                def watch_stop():
+                    if (studio_sync / "stop").exists():
+                        window.close()
+                    else:
+                        QTimer.singleShot(250, watch_stop)
+
+                QTimer.singleShot(250, watch_stop)
+                return
 
             if action == "draft":
                 # Fill the installed window, then use the same button that a user clicks.
@@ -153,6 +174,11 @@ def exercise(
 
 if __name__ == "__main__":
     # A fresh process owns this first window; the final acceptance opens a new GUI.
-    root_arg, pid_arg, objective_arg, acceptance_arg = sys.argv[1:]
-    exercise(Path(root_arg), "", pid_arg, "draft", objective=objective_arg, acceptance=acceptance_arg)
-    print("GUI_DRAFT_SAVED")
+    if sys.argv[1] == "--resume-studio":
+        _, root_arg, pid_arg, sync_dir = sys.argv[1:]
+        exercise(Path(root_arg), sys.stdin.readline().rstrip("\n"), pid_arg, "resume-studio",
+                 studio_sync=Path(sync_dir))
+    else:
+        root_arg, pid_arg, objective_arg, acceptance_arg = sys.argv[1:]
+        exercise(Path(root_arg), "", pid_arg, "draft", objective=objective_arg, acceptance=acceptance_arg)
+        print("GUI_DRAFT_SAVED")

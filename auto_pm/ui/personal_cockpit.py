@@ -78,6 +78,7 @@ class PersonalCockpit(QObject):
             engine.load(QUrl.fromLocalFile(str(qml)))
             if not engine.rootObjects():
                 raise RuntimeError("驾驶舱界面未能打开。")
+            bridge.open_studio_window()
         except Exception:
             shutdown_cockpit(engine, bridge)
             raise

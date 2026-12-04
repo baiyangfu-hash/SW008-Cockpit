@@ -60,12 +60,13 @@ class PmTriageService:
         self,
         control_root: str | Path,
         *,
+        workspace_root: str | Path | None = None,
         intake: PmIntakeService | None = None,
         switch: MissionSwitchService | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._root = Path(control_root).resolve()
-        self._intake = intake or PmIntakeService(self._root)
+        self._intake = intake or PmIntakeService(workspace_root or self._root, control_root=self._root)
         self._switch = switch or MissionSwitchService(self._root)
         self._now = now or (lambda: datetime.now(UTC))
 
@@ -73,11 +74,11 @@ class PmTriageService:
         """Return the focus, the items waiting for the user and the confirmed items in suggested order."""
 
         now = self._now()
-        board = self._board(project_id)
         try:
             items = self._intake.list_items(project_id)
         except PmIntakeError as error:
             raise PmTriageError(str(error)) from error
+        board = self._board(project_id)
         focus = self._focus(board, now)
         has_active = bool(board.active)
         proposed = sorted(

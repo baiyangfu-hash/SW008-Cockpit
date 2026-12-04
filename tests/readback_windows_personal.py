@@ -22,7 +22,9 @@ def readback(directory: Path, expected_commit: str) -> None:
     assert digest == package["portable_zip_sha256"]
     assert archive.stat().st_size == package["portable_zip_bytes"]
     passed_stages = {step["stage"] for step in wheel["steps"] if step["result"] == "PASS"}
-    assert {"08-personal-plain-drafts", "08-personal-scope-identity", "08-workflow-personal-resume"} <= passed_stages
+    assert {"08-personal-plain-drafts", "08-personal-scope-identity", "08-workflow-personal-resume",
+            "08-project-data-protection"} <= passed_stages
+    assert hashlib.sha256((directory / "project-data-checks.xml").read_bytes()).hexdigest() == wheel["project_data_checks_sha256"]
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]
     checks = {row["stage"]: row for row in desktop["checks"]}
@@ -43,6 +45,9 @@ def readback(directory: Path, expected_commit: str) -> None:
         assert first["project"] == reopened["project"] and first["objective"] == reopened["objective"] == "Copper garden"
         checks.update({row["stage"]: row for row in created["checks"]})
     assert all(row["after_close"]["remaining"] == 0 and row["exit_code"] == 0 for row in checks.values())
+    for stage, row in checks.items():
+        assert row["studio_before_close"] == ("ACTIVE" if stage.startswith("first-") else "PAUSED")
+        assert row["studio_after_close"] == "PAUSED"
     assert desktop["offline"]["Probes"] and all(p["before"] == 0 and p["during"] != 0 for p in desktop["offline"]["Probes"])
     assert desktop["shared_file"] == "Shared drawing.md"
     assert sharing["result"] == sharing["explicit_public_claim"] == "PASS"

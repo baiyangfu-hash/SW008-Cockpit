@@ -20,6 +20,7 @@ from auto_pm.infrastructure.git_hook_enforcer import (
 )
 from auto_pm.infrastructure.git_hook_install import (
     HookInstallError,
+    hook_launcher_argv,
     install_owned_hooks,
     project_hooks_directory,
 )
@@ -71,6 +72,27 @@ def cmd_pre_commit(ctx: click.Context) -> None:
     code = enforce_pre_commit(ws, control_root=ctrl)
     if code != 0:
         ctx.exit(code)
+
+
+@git_hook_group.command(name="professional-mode", hidden=True)
+@click.argument("project_path", type=CallerPath(exists=True, file_okay=False, path_type=Path))
+@click.pass_context
+def professional_mode(ctx: click.Context, project_path: Path) -> None:
+    """Read the original workspace policy for the optional professional quality hook."""
+    from auto_pm.application.core.studio_state_service import studio_mode
+    from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+
+    root = _control_root(ctx).resolve()
+    try:
+        if studio_mode(root) == "PAUSED":
+            context = WorkspaceContextService(str(root))
+            if any(context.registered_project_path(pid) == project_path.resolve()
+                   for pid in context.registered_project_ids()):
+                click.echo("PAUSED")
+                return
+    except (OSError, RuntimeError, ValueError) as error:
+        raise click.ClickException(f"无法核实工程的自动检查状态：{error}") from error
+    click.echo("RUN")
 
 
 @git_hook_group.command(name="release-gate")
@@ -155,21 +177,10 @@ esac
 
 
 def _installed_launcher() -> str:
-    # Keep the venv path (resolving the executable symlink would select the base interpreter).
-    python = Path(sys.executable)
-    if python.name.lower() == "pythonw.exe":
-        python = python.with_name("python.exe")
-    package_root = Path(__file__).resolve().parents[3]
-    source_entry = package_root / "main.py"
-    if source_entry.is_file() and (package_root / "pyproject.toml").is_file():
-        # Source checkout: run the cockpit's own launcher, never the business project's main.py.
-        command = [python.as_posix(), "-E", source_entry.as_posix()]
-    else:
-        # Installed wheel: suppress the hook's working directory and PYTHONPATH in module lookup.
-        command = [python.as_posix(), "-E", "-P", "-m", "auto_pm.ui.cli"]
+    command = hook_launcher_argv()
     result = subprocess.run([*command, "git-hook", "--help"], capture_output=True, timeout=30)
     if result.returncode:
-        raise HookInstallError(f"无法启动所选驾驶舱的 git-hook 命令：{python}")
+        raise HookInstallError(f"无法启动所选驾驶舱的 git-hook 命令：{command[0]}")
     return shlex.join(command)
 
 

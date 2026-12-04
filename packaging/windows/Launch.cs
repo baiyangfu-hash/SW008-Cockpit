@@ -26,6 +26,8 @@ internal static class Launch
             foreach (DictionaryEntry item in start.EnvironmentVariables)
             {
                 string key = ((string)item.Key).ToUpperInvariant();
+                // Keep the caller's identity even when clearing workspace overrides.
+                if (key == "AUTO_PM_AGENT") continue;
                 if (key.StartsWith("AUTO_PM_") || key.StartsWith("GIT_") ||
                     key.StartsWith("PYTHON") || key.StartsWith("QT_") || key.StartsWith("QML"))
                     remove.Add((string)item.Key);

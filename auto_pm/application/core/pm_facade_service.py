@@ -114,6 +114,7 @@ from auto_pm.infrastructure.personal_workspace import (
     is_plain_personal_workspace,
     personal_state_root,
 )
+from auto_pm.infrastructure.studio_guard import studio_action
 
 log = logging.getLogger(__name__)
 
@@ -226,7 +227,7 @@ class PmFacadeService:
             except ContinuityStoreError as error:
                 raise PmFacadeError(str(error)) from error
         try:
-            filing = PmIntakeService(self._store.workspace_root).classify(
+            filing = PmIntakeService(self._execution_root, control_root=self._store.workspace_root).classify(
                 intent.subject_project_id,
                 kind=kind,
                 change_action=None,
@@ -447,6 +448,7 @@ class PmFacadeService:
         except (ContinuityStoreError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def create_planning_scope_card(
         self,
         intent: PmIntent,
@@ -694,6 +696,7 @@ class PmFacadeService:
             acceptance_criteria=card.acceptance_criteria,
         )
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def approve_planning_scope_card(
         self,
         card: PlanningScopeCard,
@@ -970,6 +973,7 @@ class PmFacadeService:
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def submit_planning_scope_card(
         self,
         request_id: str,
@@ -1027,6 +1031,7 @@ class PmFacadeService:
             raise PmFacadeError("该范围卡已被新修订取代，请批准最新修订")
         self._require_card_checklist(submitted.card)
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def approve_pending_planning_scope_card(
         self,
         request_id: str,
@@ -1793,6 +1798,7 @@ class PmFacadeService:
         except (ContinuityQueryError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def accept(self, mission_id: str, *, approval_pin: str = "", approval_evidence_ref: str = "") -> PmConfirmationCard:
         """Record only the final user acceptance after verification has reached its gate.
 

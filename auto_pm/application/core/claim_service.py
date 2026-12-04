@@ -29,6 +29,7 @@ from pathlib import Path
 from auto_pm.contracts.user_evidence import user_evidence_problem
 from auto_pm.infrastructure.control_root_guard import authority_path_covered, clean_git_environment
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.studio_guard import studio_action
 
 CLAIM_PREFIX = "claims/"
 _CLAIM_REF = "refs/heads/claims/"
@@ -258,6 +259,7 @@ class ClaimService:
             raise ClaimError("领号必须写 --goal：一句话说明这个号用来做什么卡，别人看占位表才知道它是谁拿去做什么的")
         return self.open("auto", paths=(), goal=goal, owner=owner, machine=machine, allow_no_paths=True)
 
+    @studio_action(lambda self: self._root, ClaimError)
     def open(
         self,
         card: str,
@@ -367,6 +369,7 @@ class ClaimService:
 
     # ── release ───────────────────────────────────────────────────────
 
+    @studio_action(lambda self: self._root, ClaimError)
     def release(self, card: str, *, owner: str) -> bool:
         """Mark the holder's own claim released by pushing a commit on top of it (works where deleting a branch is refused).
 
@@ -402,6 +405,7 @@ class ClaimService:
 
     # ── renew / reclaim ───────────────────────────────────────────────
 
+    @studio_action(lambda self: self._root, ClaimError)
     def renew(self, card: str, *, owner: str) -> Claim:
         """The holder says "still working": push a commit that moves ``expires_at`` to now + ``LEASE_HOURS`` (never shortens it)."""
 
@@ -417,6 +421,7 @@ class ClaimService:
         payload["renewed_at"] = now.isoformat(timespec="seconds")
         return self._push_on_top(claim, payload, "续租没推成功")
 
+    @studio_action(lambda self: self._root, ClaimError)
     def add_paths(self, card: str, *, owner: str, paths: Sequence[str]) -> Claim:
         """The holder widens the claim to more paths (D-125): the same overlap rule as ``open``, ``claimed_at`` and the lease unchanged.
 
@@ -511,6 +516,7 @@ class ClaimService:
                 self.keepalive_warnings.append(f"{claim.label()} 自动续租没成功（{error}）；请手动 `claim renew {claim.card}`")
         return renewed
 
+    @studio_action(lambda self: self._root, ClaimError)
     def reclaim(self, card: str, *, by: str, reason: str, approval_ref: str) -> Claim:
         """Take a card back from a holder that went silent (D-39).  Only on the user's word: ``approval_ref`` must be ``user-confirmation:<where>``.
 

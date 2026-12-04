@@ -18,6 +18,7 @@ from auto_pm.infrastructure.control_root_guard import (
     require_governed_worktree,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class WorktreePolicyError(RuntimeError):
@@ -114,6 +115,7 @@ class WorktreePolicyService:
             origin_dirty_paths=dirty_paths,
         )
 
+    @studio_action(lambda self: self._control_root, WorktreePolicyError)
     def materialize(self, plan: WorktreePlan) -> WorktreePlan:
         """Create an authorized isolated worktree without cleaning or reusing anything."""
 

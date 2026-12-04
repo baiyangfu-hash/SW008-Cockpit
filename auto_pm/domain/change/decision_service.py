@@ -38,6 +38,7 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.personal_planning import personal_project_cabinet
 from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 from auto_pm.models import ChangeRequest
 from auto_pm.models.enums import ChangeStatus
 
@@ -151,6 +152,7 @@ class DecisionService:
             }
         }
 
+    @studio_action(lambda self: self.workspace_root, DecisionError)
     def create_decision(
         self,
         change_id: str,

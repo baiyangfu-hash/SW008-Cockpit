@@ -389,7 +389,7 @@ def _resolve_filing(
         require_runtime_identity(ctx, project_id)
         if not dry_run:  # a dry run creates nothing, not even an empty ledger
             _ensure_continuity_store(ctx)  # after the identity check: a refused caller must not create anything
-        classification, item_id = PmIntakeService(app_ctx.control_root).plan_classification(
+        classification, item_id = PmIntakeService(app_ctx.workspace_root, control_root=app_ctx.control_root).plan_classification(
             project_id,
             request_id=request_id,
             kind=_enum_or_none(IntakeKind, kind),
@@ -870,7 +870,7 @@ def _ensure_continuity_store(ctx: click.Context) -> None:
 def _intake(ctx: click.Context) -> PmIntakeService:
     app_ctx: AppContext = ctx.find_root().obj
     _require_control_root(ctx)
-    return PmIntakeService(app_ctx.control_root)
+    return PmIntakeService(app_ctx.workspace_root, control_root=app_ctx.control_root)
 
 
 def _note_actor() -> str:
@@ -911,7 +911,7 @@ def _emit_item(item_json: dict[str, Any], *, created: bool | None = None) -> Non
 @click.option("--affects", required=True, help="影响了什么（项目、WBS 行、文件、依赖）")
 @click.option("--duplicate-check", required=True, help="查重做了什么、结论是什么")
 @click.option("--duplicate-of", "duplicate_of", multiple=True, help="与之重复的条目、台账或变更单编号")
-@click.option("--evidence", "evidence", multiple=True, help="【必填，至少一条】取证，可重复：file:|cmd:|ledger:|chg:|commit:")
+@click.option("--evidence", "evidence", multiple=True, help="【必填】可重复。file: 相对所选工程；ledger:/chg:/commit: 核验工程内的记录；cmd: 仅记录命令。")
 @click.option(
     "--urgent-criterion",
     type=click.Choice(_CRITERION_CHOICES, case_sensitive=False),
@@ -963,6 +963,7 @@ def inbox_add(
     try:
         service = _intake(ctx)
         require_runtime_identity(ctx, project_id)
+        service.require_selected_project(project_id)
         missing = [flag for flag, values in (("--evidence", evidence), ("--alternative", alternatives)) if not values]
         if missing:  # said in plain words before anything is created, instead of a raw validation dump
             raise click.ClickException(f"入箱必须带 {'、'.join(missing)}（各至少一个）；--evidence 的写法见 --help")
@@ -1027,8 +1028,8 @@ def inbox_note(ctx: click.Context, project_id: str, title: str, original_words: 
     try:
         service = _intake(ctx)
         require_runtime_identity(ctx, project_id)
+        service.require_selected_project(project_id)
         _control_root_sync_notice(ctx, project_id=project_id)
-        _ensure_continuity_store(ctx)  # first use of a fresh clone (D6); only after the identity check
         note, created = service.note(
             request_id=request_id or f"NOTE-REQ-{uuid.uuid4().hex}",
             project_id=project_id,

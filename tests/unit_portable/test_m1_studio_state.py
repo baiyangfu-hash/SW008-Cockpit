@@ -1,0 +1,270 @@
+"""Synthetic owner keys, disposable Git checkouts, and independent private studio journals."""
+
+import json
+import shutil
+import subprocess
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
+from auto_pm.application.core.studio_state_service import (
+    StudioStateError,
+    attach_window,
+    business_operation,
+    draft_operation,
+    pause_on_close,
+    studio_history,
+    studio_mode,
+    transition,
+)
+from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+from auto_pm.infrastructure.continuity_backup import ContinuityBackupService
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace, runtime_data_root
+from auto_pm.infrastructure.studio_window import StudioWindowSession
+
+PIN = "isolated-fixture-2099"
+
+
+def git(root, *arguments):
+    return subprocess.run(["git", "-C", str(root), *arguments], check=True, capture_output=True)
+
+
+@pytest.fixture
+def workspace(tmp_path, monkeypatch):
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    for setting in ("XDG_DATA_HOME", "LOCALAPPDATA", "HOME", "USERPROFILE"):
+        monkeypatch.setenv(setting, str(profile))
+    for key in (*AGENT_MARKERS, "GEMINI_CLI", "GEMINI_CLI_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    root = tmp_path / "Synthetic Studio"
+    root.mkdir()
+    git(root, "init", "-q")
+    git(root, "config", "user.name", "Synthetic")
+    git(root, "config", "user.email", "fixture@example.invalid")
+    proof = ApprovalProofService(root)
+    proof.write_working_keys([make_key("Fixture owner", PIN, n=1024)])
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "Synthetic governance root")
+    register_personal_workspace(root)
+    identifier = WorkspaceContextService(str(root)).registered_project_ids()[0]
+    return root, identifier
+
+
+def action(workspace, name, **options):
+    root, identifier = workspace
+    return transition(root, project_id=identifier, action=name, pin=PIN, **options)
+
+
+def enter(workspace, target):
+    return action(
+        workspace,
+        "enter-maintenance",
+        target=target,
+        reason="synthetic damaged studio",
+        condition="ledger readable, existing hooks accounted for",
+    )
+
+
+def test_corrupt_business_ledger_stays_frozen_until_owner_verifies_repair(workspace, tmp_path):
+    root, _ = workspace
+    store = ContinuityStore(root)
+    store.initialize("2099-01-01T00:00:00+00:00", "synthetic")
+    backup_service = ContinuityBackupService(root)
+    backup, _ = backup_service.backup()
+    backup_service.close_read_snapshot()
+    store.db_path.write_bytes(b"synthetic unreadable ledger")
+    assert enter(workspace, "ledger")["mode"] == "MAINTENANCE"
+    with pytest.raises(StudioStateError):
+        action(workspace, "end-maintenance")
+    assert studio_mode(root) == "MAINTENANCE"
+    assert studio_history(root)[-1]["action"] == "end-maintenance-refused"
+    with pytest.raises(StudioStateError), draft_operation(root, "capture private draft"):
+        pytest.fail("business ledger changed in maintenance")
+    # Simulate a human restoring the original immutable fixture, outside all business paths.
+    other = tmp_path / "independent checkout"
+    other.mkdir()
+    git(other, "init", "-q")
+    git(
+        other,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "Independent owner",
+    )
+    register_personal_workspace(other)
+    independent = ContinuityBackupService(other)
+    independent.initialize("2099-02-03T00:00:00+00:00", "other synthetic workspace")
+    unrelated, report = independent.backup()
+    independent.close_read_snapshot()
+    assert report.ok
+    shutil.copyfile(unrelated, store.db_path)
+    with pytest.raises(StudioStateError, match="故障前"):
+        action(workspace, "end-maintenance")
+    shutil.copyfile(backup, store.db_path)
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+    entry = studio_history(root)[-1]
+    assert entry["health"]["ledger"] == "verified"
+    original = next(item for item in studio_history(root) if item["action"] == "enter-maintenance")
+    assert original["state"]["maintenance"]["before"]["ledger"] != entry["after"]["ledger"]
+    assert not (root / ".auto-pm" / "studio-state.sqlite").exists()
+    assert "isolated-fixture" not in json.dumps(studio_history(root))
+    assert action(workspace, "resume")["mode"] == "ACTIVE"
+
+
+def test_unknown_hooks_and_committed_owner_constraints(workspace, monkeypatch):
+    root, identifier = workspace
+    hook = root / ".git" / "hooks" / "pre-commit"
+    hook.write_bytes(b"#!/bin/sh\n# team-owned\nexit 0\n")
+    hook.chmod(0o755)
+    assert enter(workspace, "hooks")["mode"] == "MAINTENANCE"
+    with pytest.raises(StudioStateError, match="第三方"):
+        action(workspace, "repair-hook")
+    assert hook.read_bytes().startswith(b"#!/bin/sh\n# team-owned")
+    with pytest.raises(StudioStateError):
+        transition(root, project_id=identifier + "-B", action="end-maintenance", pin=PIN)
+    monkeypatch.setenv("AUTO_PM_AGENT", "synthetic-agent")
+    with pytest.raises(StudioStateError, match="Agent"):
+        action(workspace, "end-maintenance")
+    monkeypatch.delenv("AUTO_PM_AGENT")
+    with pytest.raises(StudioStateError):
+        transition(root, project_id=identifier, action="end-maintenance", pin="")
+    proof = ApprovalProofService(root)
+    proof.write_working_keys(
+        [*proof.working_keys(), make_key("Other approver", "other-synthetic-pin", n=1024)]
+    )
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+    git(root, "add", proof.registry_path)
+    git(root, "commit", "-qm", "Synthetic ambiguous roster")
+    with pytest.raises(StudioStateError, match="唯一"):
+        action(workspace, "resume")
+    policy = json.loads(proof.registry_path.read_text(encoding="utf-8"))
+    policy["studio_owner_key_id"] = proof.working_keys()[0].key_id
+    proof.registry_path.write_text(json.dumps(policy), encoding="utf-8")
+    with pytest.raises(StudioStateError, match="唯一"):
+        action(workspace, "resume")
+    git(root, "add", proof.registry_path)
+    git(root, "commit", "-qm", "Designated synthetic owner")
+    with pytest.raises(StudioStateError):
+        transition(root, project_id=identifier, action="resume", pin="other-synthetic-pin")
+    assert action(workspace, "resume")["mode"] == "ACTIVE"
+
+
+def test_verified_hook_repair_is_project_scoped_and_leaves_other_files_intact(workspace):
+    root, _ = workspace
+    other = root / ".git" / "hooks" / "commit-msg"
+    other.write_bytes(b"third party, keep exactly")
+    enter(workspace, "hooks")
+    assert action(workspace, "repair-hook")["mode"] == "MAINTENANCE"
+    assert other.read_bytes() == b"third party, keep exactly"
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+    assert studio_history(root)[-1]["health"]["ledger"] == "unused"
+    assert studio_history(root)[-2]["after"]["professional"]
+
+
+def test_last_window_crash_pause_shared_windows_and_reopen(workspace):
+    root, _ = workspace
+    slot = runtime_data_root(root)
+    first = StudioWindowSession(slot)
+    second = StudioWindowSession(slot)
+    try:
+        assert attach_window(root, first.token) == "ACTIVE"
+        assert attach_window(root, second.token) == "ACTIVE"
+        assert pause_on_close(root, first.token) == "ACTIVE"
+    finally:
+        first.close()
+        second.close()  # crash: never sent pause_on_close()
+    assert studio_mode(root) == "PAUSED"
+    with pytest.raises(StudioStateError, match="重新打开"):
+        action(workspace, "resume")
+    with draft_operation(root, "capture private draft"):
+        with pytest.raises(StudioStateError), business_operation(root, "regular write"):
+            pytest.fail("business code ran")
+    new = StudioWindowSession(slot)
+    try:
+        assert attach_window(root, new.token) == "PAUSED"
+        assert action(workspace, "resume")["mode"] == "ACTIVE"
+        assert pause_on_close(root, new.token) == "PAUSED"
+    finally:
+        new.close()
+
+
+@pytest.mark.parametrize("missing", ["studio-state-established", "studio-state.sqlite"])
+def test_missing_or_corrupt_operating_state_never_restarts(workspace, missing):
+    root, _ = workspace
+    action(workspace, "pause")
+    (runtime_data_root(root) / missing).unlink()
+    with pytest.raises(StudioStateError), business_operation(root, "dispatch"):
+        pytest.fail("state loss unpaused a workspace")
+
+
+def test_pause_waits_for_prior_business_operation(workspace):
+    root, _ = workspace
+    entered, release = threading.Event(), threading.Event()
+
+    def worker():
+        with business_operation(root, "short business transaction"):
+            entered.set()
+            assert release.wait(10)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = pool.submit(worker)
+        assert entered.wait(10)
+        paused = pool.submit(action, workspace, "pause")
+        try:
+            with pytest.raises(TimeoutError):
+                paused.result(timeout=0.1)
+        finally:
+            release.set()
+        pending.result(timeout=10)
+        assert paused.result(timeout=10)["mode"] == "PAUSED"
+    with pytest.raises(StudioStateError), business_operation(root, "dispatch"):
+        pytest.fail("late dispatch ran")
+
+
+def test_nested_path_and_bound_slot_share_the_parent_pause(workspace):
+    root, _ = workspace
+    nested = root / "nested"
+    nested.mkdir()
+    action(workspace, "pause")
+    for path in [nested, register_personal_workspace(root)]:
+        assert studio_mode(path) == "PAUSED"
+        with pytest.raises(StudioStateError), business_operation(path, "dispatch"):
+            pytest.fail("nested directory escaped the same operating state")
+
+
+def test_later_draft_retires_an_otherwise_valid_verified_backup(workspace):
+    from auto_pm.contracts.intake import IntakeKind
+    from auto_pm.infrastructure.intake_store import IntakeStore
+
+    root, identifier = workspace
+    service = ContinuityBackupService(root)
+    service.initialize("2099-01-01T00:00:00+00:00", "synthetic")
+    backup, report = service.backup()
+    assert report.ok
+    service.close_read_snapshot()
+    IntakeStore(root).add_note(
+        request_id="studio-newer",
+        project_id=identifier,
+        title="example",
+        original_words="preserve this newer private note",
+        kind_hint=IntakeKind.ITERATION,
+        recorded_by="synthetic person",
+    )
+    original = service.db_path.read_bytes()
+    service.db_path.write_bytes(b"synthetic damaged db")
+    enter(workspace, "ledger")
+    shutil.copyfile(backup, service.db_path)
+    with pytest.raises(StudioStateError, match="旧备份"):
+        action(workspace, "end-maintenance")
+    assert studio_mode(root) == "MAINTENANCE"
+    # Keep the newer fixture available for independent investigation.
+    assert original != backup.read_bytes()

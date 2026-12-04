@@ -30,6 +30,7 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.personal_planning import personal_project_cabinet
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class PmClosureError(RuntimeError):
@@ -209,6 +210,7 @@ class PmClosureService:
         except (ContinuityStoreError, ValueError, TypeError, json.JSONDecodeError) as error:
             raise PmClosureError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def inject_prepared_change_substance(self, closure_id: str) -> Path:
         """Write only the verified C06 CHG evidence for a prepared closure.
 
@@ -252,6 +254,7 @@ class PmClosureService:
         except (ValueError, TypeError) as error:
             raise PmClosureError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def project_prepared_ledger(self, closure_id: str) -> LedgerProjectionReceipt:
         """Project the prepared closure's one CHG, preserving pending failure."""
 
@@ -287,6 +290,7 @@ class PmClosureService:
             state=LedgerProjectionState.PROJECTED,
         )
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def complete_closure(
         self,
         closure_id: str,

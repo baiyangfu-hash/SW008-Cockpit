@@ -39,6 +39,7 @@ from auto_pm.contracts.lease_reclaim import lease_is_held
 from auto_pm.contracts.mission import Mission, MissionState
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.control_root_guard import authority_paths_covered
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class ExecutionDispatchError(RuntimeError):
@@ -146,6 +147,7 @@ class ExecutionDispatchService:
         except ExecutionMicrotaskError as error:
             raise ExecutionDispatchError(str(error)) from error
 
+    @studio_action(lambda self: self._root, ExecutionDispatchError)
     def prepare(
         self,
         *,
