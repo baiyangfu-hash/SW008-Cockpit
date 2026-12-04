@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: false
+      windows_upgrade:
+        description: 'Qualify a release candidate against the previous Windows desktop version'
+        required: false
+        type: boolean
+        default: false
       luna_trial:
         description: 'Qualify a Windows delivery with the external live Luna test operator'
         required: false
@@ -46,7 +51,7 @@ jobs:
           persist-credentials: false
           fetch-depth: ${{ runner.os == 'Linux' && '0' || '1' }}
           # A [Windows] release candidate is packaged from the same revision as its accepted wheel.
-          ref: ${{ (github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
       - name: Verify the previous Windows acceptance and the test-only diff
         if: runner.os == 'Linux'
         id: recheck
@@ -99,11 +104,15 @@ jobs:
 
   personal-windows-delivery:
     needs: windows-installed-wheel
-    if: needs.windows-installed-wheel.outputs.wheel_run_id == '' && ((github.event_name == 'pull_request' && startsWith(github.event.pull_request.title, '[Windows] ')) || (github.event_name == 'workflow_dispatch' && (inputs.windows_delivery || inputs.luna_trial)))
+    if: needs.windows-installed-wheel.outputs.wheel_run_id == '' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ')) || (github.event_name == 'workflow_dispatch' && (inputs.windows_delivery || inputs.windows_upgrade || inputs.luna_trial)))
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/personal-windows-delivery.yml
     with:
       product_commit: ${{ needs.windows-installed-wheel.outputs.product_commit }}
       wheel_artifact_id: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
+      verify_upgrade: ${{ (github.event_name == 'workflow_dispatch' && inputs.windows_upgrade) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Upgrade] ')) }}
 
   luna-qualification:
     needs: windows-installed-wheel

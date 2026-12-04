@@ -28,11 +28,13 @@ Copy-Item -LiteralPath 'auto_pm/contracts/agent-desk.md' -Destination (Join-Path
 Copy-Item -LiteralPath 'packaging/windows/本机使用说明.md' -Destination $out
 Copy-Item -LiteralPath $summaryFile -Destination (Join-Path $out 'wheel-acceptance.json')
 Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/project-data-checks.xml') -Destination $out
+Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/release-checks.xml') -Destination $out
 Copy-Item -LiteralPath (Join-Path $Accepted 'installed-product-report/quality-outcomes.xml') -Destination $out
 $qualityEvidence = [IO.Directory]::CreateDirectory((Join-Path $out 'mission-quality')).FullName
 foreach ($name in 'manifest.json','failed.json','passed.json','run.json','checkpoint.json') {
     Copy-Item -LiteralPath (Join-Path $Accepted "installed-product-report/mission-quality/$name") -Destination $qualityEvidence
 }
+$buildInfo = Get-Content -LiteralPath (Join-Path $bundle 'build.json') -Raw | ConvertFrom-Json
 $zip = Join-Path $out 'SW008-Cockpit-Windows-x64.zip'
 & python -I -m zipfile -c $zip $bundle
 if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
@@ -40,6 +42,6 @@ $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
 @("$hash  SW008-Cockpit-Windows-x64.zip", "$wheelHash  SW008-Cockpit-Trial/wheel/$($wheel.Name)") |
     Set-Content -Encoding ascii -LiteralPath "$out/SHA256SUMS.txt"
 [ordered]@{
-    product_commit=$ProductCommit; packaging_commit=$head; wheel_run=$env:GITHUB_RUN_ID; wheel_sha256=$wheelHash
+    product_version=$buildInfo.product_version; product_commit=$ProductCommit; packaging_commit=$head; wheel_run=$env:GITHUB_RUN_ID; wheel_sha256=$wheelHash
     portable_zip_sha256=$hash; portable_zip_bytes=(Get-Item $zip).Length; packaging_run=$env:GITHUB_RUN_ID
 } | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath "$out/provenance.json"

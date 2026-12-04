@@ -79,6 +79,8 @@ def readback(directory: Path, expected_commit: str) -> None:
             "08-project-data-protection", "08-quality-outcomes", "08-workflow-quality-cases"} <= passed_stages
     assert hashlib.sha256((directory / "project-data-checks.xml").read_bytes()).hexdigest() == wheel["project_data_checks_sha256"]
     assert hashlib.sha256((directory / "quality-outcomes.xml").read_bytes()).hexdigest() == wheel["quality_outcomes_sha256"]
+    assert "08-release-and-upgrade-checks" in passed_stages
+    assert hashlib.sha256((directory / "release-checks.xml").read_bytes()).hexdigest() == wheel["release_checks_sha256"]
     readback_mission_quality(directory / "mission-quality", wheel["mission_quality_manifest_sha256"])
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]

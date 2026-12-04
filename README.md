@@ -4,7 +4,7 @@
 
 ## 从 Windows 双击包开始
 
-在通过桌面验收的 GitHub Actions 运行页下载名为 `SW008-Cockpit-Windows-x64-…` 的工件。将其中的 `SW008-Cockpit-Windows-x64.zip` 完整解压，双击 `SW008-Cockpit-Trial.exe`，选择自己的工程。包内附有中文使用说明、提交号和验收结果。[本机使用说明](packaging/windows/本机使用说明.md)
+正式版发布后，可从固定的 [GitHub Releases 下载页](https://github.com/baiyangfu-hash/SW008-Cockpit/releases) 获取 Windows x64 ZIP、校验值和版本说明。试用候选随相应 GitHub Actions 运行提供。下载候选工件后先解压外层，再完整解压里面的 `SW008-Cockpit-Windows-x64.zip`；从 Releases 下载的程序 ZIP 只需解压一次。双击目录中的 `SW008-Cockpit-Trial.exe` 启动。[本机使用说明](packaging/windows/本机使用说明.md) · [发版与升级验收](docs/windows-release.md)
 
 想从空白工程开始，可在选择器点击“新建 Python 工程”。在驾驶舱填好目标和验收条件，保存需求，点击“复制给 Agent”。同一台电脑上的 Agent 能按原任务号接手，准备范围后交给本人审批。想与同事共享成果时，用现有 Git 工具选择要共享的文件。每个人的草稿、断点和验收记录保存在各自的用户目录。
 

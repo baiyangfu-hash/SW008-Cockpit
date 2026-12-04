@@ -8,12 +8,16 @@ on:
       wheel_artifact_id:
         type: string
         required: true
+      verify_upgrade:
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   windows-desktop:
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
@@ -29,6 +33,12 @@ jobs:
         with:
           python-version: "3.12"
           architecture: x64
+      - name: Fetch and verify the previous Windows desktop release
+        if: inputs.verify_upgrade
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -X utf8 tests/upgrade_package.py baseline "$env:RUNNER_TEMP/old-kit"
       - name: Download the exact wheel that passed on Windows
         uses: actions/download-artifact@v4
         with:
@@ -61,6 +71,20 @@ jobs:
           $desk = & $python -I -B -X utf8 tests/installed_desk_launcher.py $scratch
           if ($LASTEXITCODE -ne 0) { throw 'Portable Agent desk authentication failed' }
           $desk | Set-Content -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/delivery/acceptance/agent-desk.json"
+      - name: Upgrade two synthetic projects between the actual portable versions
+        if: inputs.verify_upgrade
+        shell: pwsh
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP 'old-kit'
+          $kit = Join-Path $env:RUNNER_TEMP 'delivery'
+          $bundle = Join-Path $env:RUNNER_TEMP '只读 安装/SW008-Cockpit-Trial'
+          $report = Join-Path $kit 'acceptance/upgrade.json'
+          python -I -X utf8 tests/windows_cross_version.py --old-bundle "$old/SW008-Cockpit-Trial" --new-bundle $bundle --old-zip "$old/SW008-Cockpit-Windows-x64.zip" --new-zip "$kit/SW008-Cockpit-Windows-x64.zip" --scratch "$env:RUNNER_TEMP/upgrade" --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'The installed cross-version upgrade did not pass' }
+          python -I -X utf8 tests/windows_upgrade_hooks.py --old-bundle "$old/SW008-Cockpit-Trial" --new-bundle $bundle --scratch "$env:RUNNER_TEMP/hook-upgrade" --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'The original Git hooks did not recover when the previous bundle was moved' }
+          python -I -X utf8 tests/upgrade_package.py bind $old $kit $env:PRODUCT_COMMIT
+          exit $LASTEXITCODE
       - name: Publish desktop-tested package with evidence
         uses: actions/upload-artifact@v4
         id: upload
@@ -96,3 +120,8 @@ jobs:
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
         run: python3 -I tests/readback_windows_personal.py "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Check the cross-version record against the independently downloaded release candidate
+        if: inputs.verify_upgrade
+        env:
+          PRODUCT_COMMIT: ${{ inputs.product_commit }}
+        run: python3 -I tests/upgrade_package.py readback "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"

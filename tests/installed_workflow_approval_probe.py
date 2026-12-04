@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -67,7 +67,7 @@ def resumed_studio(root: Path, pin: str, base: Path):
                 assert code == 0, log_path.read_text(encoding="utf-8")
 
 
-def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None) -> None:
+def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None, *, on_parked=None) -> None:
     assert Path(auto_pm.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     assert not any((p / ".git").exists() for p in (base, *base.parents))
     luna = scenario == "luna-live"
@@ -85,8 +85,15 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
         "sample.py": "RESULT = 42\n",
         "test_sample.py": "from sample import RESULT\n\n\ndef test_sample() -> None:\n    assert RESULT == 42\n",
     }
+    if on_parked is not None:
+        # The portable kit supports document quality checks with its bundled runtime.
+        before_files = {"display.md": "RESULT = 42\n", "criteria.md": "The display should show 42.\n"}
+    sample_name, test_name = before_files
     target = 43 + secrets.randbelow(56) if luna else 43
-    with tempfile.TemporaryDirectory(prefix="sw008-scope-rehearsal-", dir=base) as temp, ExitStack() as windows:
+    # In the upgrade trial the neutral parent owns the fixture lifetime, across interpreter exits.
+    temporary = (nullcontext(tempfile.mkdtemp(prefix="scope-", dir=base)) if on_parked is not None
+                 else tempfile.TemporaryDirectory(prefix="sw008-scope-rehearsal-", dir=base))
+    with temporary as temp, ExitStack() as windows:
         root = Path(temp).resolve()
 
         personal = scenario == "personal-resume" or luna
@@ -166,8 +173,8 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             assert r.returncode == 0, r.stdout + r.stderr
             return r.stdout
 
-        scope = f"{PROJECT}/sample.py"
-        test_path = f"{PROJECT}/test_sample.py"
+        scope = f"{PROJECT}/{sample_name}"
+        test_path = f"{PROJECT}/{test_name}"
         objective = f"Change the synthetic sample result from 42 to {target} and update its assertion. Preserve all other text." if luna else "Synthetic count-change test"
         criterion = f"The sample returns {target} and its assertion verifies {target}." if luna else "the sample is well-formed"
         request_id = REQUEST
@@ -466,6 +473,15 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             )
             assert pause.mission.state.value == "PARKED"
             assert pause.park.run_id == receipt.run_id
+            if on_parked is not None:
+                # The cross-version trial closes the old installed GUI before opening the new one.
+                windows.close()
+                on_parked(root, pin, {
+                    "project": PID, "request": request_id, "mission": approved.mission_id,
+                    "work": approved.work_id, "run": receipt.run_id, "owner": owner,
+                    "verify_checkpoint": before_park.checkpoint_id, "park_checkpoint": pause.checkpoint_id,
+                })
+                return
             restored = MissionSwitchService(root).unpark(
                 mission_id=approved.mission_id, as_owner=owner, approval_pin=pin, approval_evidence_ref="",
             )

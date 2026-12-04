@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -300,6 +301,20 @@ def main() -> int:
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
                 ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
+                release_suite = trial / "release-checks"
+                for relative in (
+                    "scripts/promote_release.py", "tests/test_release_promotion.py",
+                    "tests/upgrade_package.py", "tests/test_upgrade_package.py",
+                    "packaging/windows/trial_gui.py", "tests/unit_portable/test_trial_upgrade_continuity.py",
+                    "tests/unit_portable/test_database_upgrade_format.py",
+                ):
+                    target = release_suite / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source / relative, target)
+                stage("08-release-and-upgrade-checks", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(release_suite / "tests"), str(reports / "release-checks.xml"),
+                ], 180)
                 quality_suite = trial / "test_m2c_quality.py"
                 quality_suite.write_bytes((source / "tests/unit_portable" / quality_suite.name).read_bytes())
                 stage("08-quality-outcomes", [
@@ -341,6 +356,9 @@ def main() -> int:
         protection_report = reports / "project-data-checks.xml"
         if protection_report.is_file():
             summary["project_data_checks_sha256"] = hashlib.sha256(protection_report.read_bytes()).hexdigest()
+        release_report = reports / "release-checks.xml"
+        if release_report.is_file():
+            summary["release_checks_sha256"] = hashlib.sha256(release_report.read_bytes()).hexdigest()
         quality_report = reports / "quality-outcomes.xml"
         if quality_report.is_file():
             summary["quality_outcomes_sha256"] = hashlib.sha256(quality_report.read_bytes()).hexdigest()
