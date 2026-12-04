@@ -16,6 +16,7 @@ __all__ = [
     "PROTECTED_FILE_ENFORCEMENT",
     "PROTECTED_PATTERNS",
     "enforcement_for_run",
+    "is_protected_path",
     "protected_changes",
     "unauthorised_protected_changes",
     "protected_files_message",
@@ -38,6 +39,9 @@ PROTECTED_PATTERNS = (
     "00_Infrastructure/auto_pm/*",
     ".auto-pm/*",
     ".trae/*",
+    # The standalone package moved the constraint engine under domain/. Older project trees still exist.
+    "auto_pm/domain/constraint/*",
+    "auto_pm/constraint/*",
     ".cursor/rules/*",
     ".agent/rules/*",
     "roles/*",
@@ -60,16 +64,20 @@ PROTECTED_PATTERNS = (
 )
 
 
+_PROTECTED_MATCHERS = tuple(pattern.casefold() for pattern in PROTECTED_PATTERNS)
+
+
 def _normal(path: str) -> str:
     return path.replace("\\", "/").removeprefix("./")
 
 
-def _is_protected(path: str) -> bool:
-    normal = _normal(path)
-    base = normal.rsplit("/", 1)[-1]
+def is_protected_path(path: str) -> bool:
+    """A project may sit below a workspace. Use the same path policy for advice and real Git changes."""
+    parts = _normal(path).casefold().split("/")
     return any(
-        fnmatch.fnmatchcase(normal, pattern) or fnmatch.fnmatchcase(base, pattern)
-        for pattern in PROTECTED_PATTERNS
+        fnmatch.fnmatchcase("/".join(parts[offset:]), pattern)
+        for offset in range(len(parts))
+        for pattern in _PROTECTED_MATCHERS
     )
 
 
@@ -77,7 +85,7 @@ def protected_changes(changed: Iterable[str], authorised: Iterable[str] = ()) ->
     """The changed paths that are protected and not authorised, sorted."""
 
     allowed = {_normal(path) for path in authorised}
-    return tuple(sorted({_normal(p) for p in changed if _is_protected(p)} - allowed))
+    return tuple(sorted({_normal(p) for p in changed if is_protected_path(p)} - allowed))
 
 
 def protected_files_message(

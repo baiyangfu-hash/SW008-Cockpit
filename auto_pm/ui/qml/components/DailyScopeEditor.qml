@@ -1,0 +1,128 @@
+pragma ComponentBehavior: Bound
+import QtQuick
+import QtQuick.Controls
+import QtQuick.Layouts
+
+ColumnLayout {
+    id: form
+    required property var scope
+    signal submit(var fields)
+
+    function lines(value) {
+        return value.split("\n").map(function(line) { return line.trim() }).filter(function(line) { return !!line })
+    }
+    function submitFields() {
+        var checks = []
+        for (let i = 0; i < checksList.count; ++i) {
+            const row = checksList.itemAt(i) as CheckRow
+            checks.push({command:row.command, expected_exit_code:row.exitCode})
+        }
+        submit({scope:lines(paths.text), declared:lines(declared.text), acceptance_criteria:lines(criteria.text),
+                acceptance_checks:checks, risks:lines(risks.text), non_goals:lines(nonGoals.text),
+                safety_circuit:safety.currentText, rollback:rollback.text.trim(), adapter:channel.currentValue,
+                approved_model:channel.currentValue === "manual" ? "manual" : modelName.text.trim()})
+    }
+
+    Label { text: "可改文件（每行一个，路径相对工作空间）" }
+    TextArea {
+        id: paths
+        objectName: "dailyScopePaths"
+        Layout.fillWidth: true
+        text: form.scope.scope.join("\n")
+        wrapMode: TextEdit.Wrap
+    }
+    Label { text: "申报改动文件（每行一个）" }
+    TextArea {
+        id: declared
+        objectName: "dailyScopeDeclared"
+        Layout.fillWidth: true
+        text: form.scope.declared.join("\n")
+        wrapMode: TextEdit.Wrap
+    }
+    RowLayout {
+        Label { text: "涉及安全回路" }
+        ComboBox {
+            id: safety
+            objectName: "dailyScopeSafety"
+            model: ["否", "是"]
+            currentIndex: -1
+            displayText: currentIndex < 0 ? "请选择" : currentText
+        }
+    }
+    Label { text: "验收条件（每行一条）" }
+    TextArea {
+        id: criteria
+        objectName: "dailyScopeCriteria"
+        Layout.fillWidth: true
+        text: form.scope.acceptance_criteria.join("\n")
+        wrapMode: TextEdit.Wrap
+    }
+    Repeater {
+        id: checksList
+        // Keep existing command inputs when a criterion is reworded.
+        model: form.lines(criteria.text).length
+        delegate: CheckRow {}
+    }
+    component CheckRow: RowLayout {
+        id: checkRow
+        required property int index
+        property alias command: check.text
+        property alias exitCode: code.value
+        Layout.fillWidth: true
+        TextField {
+            id: check
+            objectName: "dailyScopeCheck" + checkRow.index
+            Layout.fillWidth: true
+            placeholderText: "第 " + (checkRow.index + 1) + " 条验收的运行命令"
+        }
+        Label { text: "通过退出码" }
+        SpinBox {
+            id: code
+            from: 0
+            to: 255
+            editable: true
+        }
+    }
+    TextArea {
+        id: risks
+        objectName: "dailyScopeRisks"
+        Layout.fillWidth: true
+        placeholderText: "实际风险（每行一条）"
+        wrapMode: TextEdit.Wrap
+    }
+    TextArea {
+        id: rollback
+        objectName: "dailyScopeRollback"
+        Layout.fillWidth: true
+        placeholderText: "回退办法"
+        wrapMode: TextEdit.Wrap
+    }
+    TextArea {
+        id: nonGoals
+        objectName: "dailyScopeNonGoals"
+        Layout.fillWidth: true
+        placeholderText: "本次明确不做什么（每行一条）"
+        wrapMode: TextEdit.Wrap
+    }
+    RowLayout {
+        Label { text: "执行方式" }
+        ComboBox {
+            id: channel
+            objectName: "dailyScopeAdapter"
+            textRole: "label"
+            valueRole: "value"
+            model: [{label:"手动执行",value:"manual"},{label:"Codex",value:"codex"},{label:"Trae",value:"trae"}]
+        }
+        TextField {
+            id: modelName
+            visible: channel.currentValue !== "manual"
+            Layout.fillWidth: true
+            placeholderText: "授权使用的模型"
+        }
+    }
+    Button {
+        objectName: "submitDailyScope"
+        text: "提交本人审阅"
+        onClicked: form.submitFields()
+    }
+}

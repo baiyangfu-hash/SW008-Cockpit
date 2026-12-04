@@ -14,6 +14,7 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
+from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
     PmCockpitService,
@@ -160,9 +161,14 @@ class _CloseWorker(QRunnable):
 class _SnapshotWorker(QRunnable):
     """Read one immutable cockpit snapshot away from the QML main thread."""
 
-    def __init__(self, service: PmCockpitService) -> None:
+    def __init__(self, service: PmCockpitService, daily: DailyTriageService, project_id: str, revision: int) -> None:
         super().__init__()
         self._service = service
+        self._daily = daily
+        self.project_id = project_id
+        self.revision = revision
+        self.daily_queue: dict[str, Any] | None = None
+        self.daily_error = ""
         self.setAutoDelete(False)
         self.result: PmCockpitSnapshot | None = None
         self.error = ""
@@ -171,6 +177,11 @@ class _SnapshotWorker(QRunnable):
     def run(self) -> None:
         try:
             self.result = self._service.snapshot()
+            if self.project_id:
+                try:
+                    self.daily_queue = self._daily.queue(self.project_id)
+                except (ValueError, RuntimeError, OSError) as error:
+                    self.daily_error = str(error)
         except Exception as error:  # noqa: BLE001 - UI must retain its last verified snapshot
             log.exception("Cockpit snapshot refresh failed")
             self.error = str(error) or "无法读取驾驶舱状态。"
@@ -206,6 +217,7 @@ class PmCockpitBridge(QObject):
     """Expose the planning draft and explicit user confirmations to QML."""
 
     studioChanged = Signal()
+    dailyQueueChanged = Signal(str, cast(type[object], "QVariant"))
     startFinished = Signal(str, bool, str)
     snapshotFinished = Signal(cast(type[object], "QVariant"))
     evidenceFinished = Signal(cast(type[object], "QVariant"))
@@ -235,6 +247,11 @@ class PmCockpitBridge(QObject):
             if control_root
             else PmFacadeService(workspace_root)
         )
+        self._daily = DailyTriageService(self._studio_root, workspace_root=workspace_root)
+        self._daily_project = ""
+        self._daily_revision = 0
+        self._note_key: tuple[str, str, str] | None = None
+        self._note_request = ""
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
         self._owns_thread_pool = thread_pool is None
@@ -324,7 +341,7 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._snapshot_worker is not None:
             return {"accepted": False, "busy": True, "message": "状态刷新正在进行。"}
-        worker = _SnapshotWorker(self._service)
+        worker = _SnapshotWorker(self._service, self._daily, self._daily_project, self._daily_revision)
         self._snapshot_worker = worker
         try:
             self._thread_pool.start(worker)
@@ -405,6 +422,85 @@ class PmCockpitBridge(QObject):
         except PmCockpitError as error:
             return {"success": False, "message": str(error), "evidence": {}}
         return {"success": True, "evidence": evidence.model_dump(mode="json")}
+
+    @Slot(str)
+    def watchDailyQueue(self, project_id: str) -> None:
+        if project_id != self._daily_project and not self._closing:
+            self._daily_project = project_id
+            self._refresh_daily()
+
+    def _refresh_daily(self) -> None:
+        self._daily_revision += 1
+        self.requestSnapshot()
+
+    @Slot(str, str, str, str, str, str, str, str, str, str, result="QVariant")
+    def captureDailyNote(
+        self, project_id: str, original: str, kind: str, note_id: str, route: str,
+        files: str, acceptance: str, domain: str, change_action: str, urgent: str,
+    ) -> dict[str, Any]:
+        """Keep original words even if the proposal needs more information or the studio is paused."""
+        if self._closing or not project_id:
+            return {"success": False, "message": "请先打开工程。"}
+        try:
+            if not note_id:
+                key = (project_id, original, kind)
+                if self._note_key != key:
+                    self._note_key = key
+                    self._note_request = f"REQ-COCKPIT-{uuid4().hex.upper()}"
+                note = self._daily.record(project_id, original, request_id=self._note_request,
+                                          kind=kind or "ITERATION")
+                note_id = note["note_id"]
+            item = self._daily.propose(
+                project_id, note_id, route=route, files=tuple(s.strip() for s in files.splitlines() if s.strip()),
+                acceptance=tuple(s.strip() for s in acceptance.splitlines() if s.strip()),
+                change_action=change_action, domain=domain.strip(), urgent_criterion=urgent,
+            )
+        except (RuntimeError, ValueError, OSError) as error:
+            return {"success": False, "note_id": note_id, "message": str(error)}
+        self._note_key = None
+        self._refresh_daily()
+        return {"success": True, "item": item, "note_id": note_id}
+
+    @Slot(str, str, str, str, bool, result="QVariant")
+    def decideDailyItem(self, project_id: str, item_id: str, ticket_hash: str, pin: str, reject: bool) -> dict[str, Any]:
+        if self._closing:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            item = self._daily.decide(project_id, item_id, ticket_hash, pin=pin, reject=reject)
+        except (RuntimeError, ValueError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        self._refresh_daily()
+        return {"success": True, "item": item}
+
+    @Slot(str, str, result="QVariant")
+    def dailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
+        try:
+            return {"success": True, "scope": self._daily.prefill(project_id, item_id)}
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+
+    @Slot(str, str, str, "QVariantMap", result="QVariant")
+    def submitDailyScope(self, project_id: str, item_id: str, ticket_hash: str, fields: dict) -> dict[str, Any]:
+        if self._closing:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            card = self._daily.submit_scope(project_id, item_id, ticket_hash, fields)
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        self._refresh_daily()
+        return {"success": True, "card": card}
+
+    @Slot(str, str, result="QVariant")
+    def copyDailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
+        result = self.dailyScope(project_id, item_id)
+        if not result["success"]:
+            return result
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return {"success": False, "message": "本机剪贴板不可用。"}
+        scope = result["scope"]
+        clipboard.setText(json.dumps(scope, ensure_ascii=False, indent=2))
+        return {"success": True, "message": "已复制本卡的已知范围、七栏缺项及交接入口。"}
 
     @Slot(str, str, result=str)
     def copyPlanningHandoff(self, project_id: str, request_id: str) -> str:
@@ -648,6 +744,12 @@ class PmCockpitBridge(QObject):
                 "message": worker.error or "无法读取驾驶舱状态。",
             })
             return
+        if worker.revision != self._daily_revision:
+            self.requestSnapshot()
+        elif worker.project_id:
+            self.dailyQueueChanged.emit(worker.project_id, {
+                "success": worker.daily_queue is not None, "queue": worker.daily_queue, "message": worker.daily_error,
+            })
         self.snapshotFinished.emit({
             "success": True,
             "snapshot": worker.result.model_dump(mode="json"),

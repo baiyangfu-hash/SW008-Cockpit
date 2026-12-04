@@ -22,7 +22,85 @@ Item {
     // A failed action (start, approval, acceptance, closure) stays on screen until the user dismisses it;
     // statusMessage is cleared by every snapshot refresh and must never be the only place a failure is shown.
     property string actionAlert: ""
-    readonly property string selectedProjectId: planningProject.currentValue || ""
+    property string selectedProjectId: ""
+    property var projectChoices: []
+    property var dailyQueue: ({ notes: [], items: [] })
+    property var dailyScope: null
+    property string rawNoteId: ""
+    property string dailyReceipt: ""
+    property bool routingInitialized: false
+    signal scopeError(string message)
+    signal dailyDecisionRequested(string projectId, string itemId, string ticketHash, bool reject)
+
+    onCardsChanged: {
+        var choices = cards.map(function(c) { return {project_id:c.project_id, project_name:c.project_name} })
+        if (JSON.stringify(choices) === JSON.stringify(projectChoices))
+            return
+        var target = selectedProjectId || (typeof initialPersonalProjectId !== "undefined" ? initialPersonalProjectId : "")
+        var chosen = choices.findIndex(function(c) { return c.project_id === target })
+        projectChoices = choices
+        planningProject.currentIndex = chosen < 0 ? (choices.length ? 0 : -1) : chosen
+        selectedProjectId = planningProject.currentValue || ""
+    }
+
+    function selectRegisteredProject(projectId) {
+        var index = projectChoices.findIndex(function(c) { return c.project_id === projectId })
+        if (index >= 0) {
+            planningProject.currentIndex = index
+            selectedProjectId = projectId
+        }
+    }
+
+    function clearDailyInput() {
+        rawNoteId = ""
+        planningObjective.clear()
+        planningAcceptance.clear()
+        optionsOpen.checked = false
+        routingInitialized = false
+        planningKind.currentIndex = -1
+    }
+
+    onSelectedProjectIdChanged: {
+        dailyQueue = {notes:[], items:[]}
+        dailyScope = null
+        dailyReceipt = ""
+        clearDailyInput()
+        pmCockpitBridge.watchDailyQueue(selectedProjectId)
+    }
+
+    function captureDaily() {
+        var advanced = routing.item
+        var outcome = pmCockpitBridge.captureDailyNote(
+            selectedProjectId, planningObjective.text, (planningKind.currentValue || "iteration").toUpperCase(),
+            rawNoteId, advanced ? advanced.route : "AUTO", advanced ? advanced.files : "",
+            planningAcceptance.text, advanced ? advanced.domain : "",
+            advanced ? advanced.changeAction : "MODIFY", advanced ? advanced.urgentCriterion : "")
+        if (!outcome.success) {
+            rawNoteId = outcome.note_id || rawNoteId
+            dailyReceipt = (rawNoteId ? rawNoteId + " · 原话已保留。" : "") + outcome.message
+            optionsOpen.checked = true
+            return
+        }
+        dailyReceipt = outcome.item.item_id + " · 已提出分诊建议。请在收件箱核对。"
+        clearDailyInput()
+    }
+
+    function reviewDaily(projectId, itemId, hash, pin, reject) {
+        if (projectId !== selectedProjectId) {
+            dailyReceipt = "所选工程已改变，请重新打开原工程的分诊单。"
+            return
+        }
+        var outcome = pmCockpitBridge.decideDailyItem(projectId, itemId, hash, pin, reject)
+        dailyReceipt = outcome.success ? (itemId + (reject ? " · 已退回。" : " · 已确认办理方式。")) : outcome.message
+        if (outcome.success && !reject && outcome.item.route === "FORMAL")
+            showScope(itemId)
+    }
+
+    function showScope(itemId) {
+        var result = pmCockpitBridge.dailyScope(selectedProjectId, itemId)
+        dailyScope = result.success ? result.scope : null
+        if (!result.success) dailyReceipt = result.message
+    }
     signal copyHandoffRequested(string projectId, string requestId)
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
     signal recheckRequested()
@@ -118,6 +196,7 @@ Item {
     }
 
     Flickable {
+        id: entryScroll
         anchors.fill: parent
         anchors.margins: Theme.spacingLg
         contentWidth: width
@@ -137,7 +216,7 @@ Item {
                 Layout.fillWidth: true
             }
             Text {
-                text: "你只需要确认开始与最终验收；其余执行、分流和证据整理由 PM 驾驶舱处理。"
+                text: "先选工程，写下想办的事。你可以确认分诊建议，也可以先保存私人草稿。"
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSizeSm
                 wrapMode: Text.WordWrap
@@ -145,63 +224,102 @@ Item {
             }
 
             GroupBox {
-                title: "提出新目标"
+                title: "提出一件事"
                 Layout.fillWidth: true
 
                 ColumnLayout {
+                    width: parent.width
                     spacing: Theme.spacingSm
 
                     ComboBox {
                         id: planningProject
                         objectName: "planningProject"
                         Layout.fillWidth: true
-                        model: root.cards
+                        model: root.projectChoices
                         textRole: "project_name"
                         valueRole: "project_id"
-                        onActivated: root.draftInputChanged()
+                        onActivated: { root.selectedProjectId = currentValue || ""; root.draftInputChanged() }
                     }
                     ComboBox {
                         id: planningKind
                         objectName: "planningKind"
                         Layout.fillWidth: true
-                        displayText: currentIndex >= 0 ? currentText : "请先选择这件事的类型"
+                        enabled: !root.rawNoteId
+                        displayText: currentIndex >= 0 ? currentText : "类别（可选，默认迭代）"
                         currentIndex: -1
                         model: [
                             { "label": "迭代：新功能或改进", "value": "iteration" },
                             { "label": "缺陷：修一个错", "value": "bug" },
                             { "label": "紧急：现场急活", "value": "urgent" },
-                            { "label": "技术债：还一笔旧账", "value": "debt" }
+                            { "label": "技术债：还一笔旧账", "value": "debt" },
+                            { "label": "变更：调整已有功能", "value": "change" }
                         ]
                         textRole: "label"
                         valueRole: "value"
                         onActivated: root.draftInputChanged()
                     }
-                    TextField {
+                    TextArea {
                         id: planningObjective
                         objectName: "planningObjective"
                         Layout.fillWidth: true
-                        placeholderText: "要达成什么目标？"
-                        onTextEdited: root.draftInputChanged()
+                        placeholderText: "请用自己的话写下要办的事"
+                        readOnly: !!root.rawNoteId
+                        wrapMode: TextEdit.Wrap
+                        onTextChanged: root.draftInputChanged()
                     }
                     TextArea {
                         id: planningAcceptance
                         objectName: "planningAcceptance"
                         Layout.fillWidth: true
                         Layout.preferredHeight: 96
-                        placeholderText: "明确验收条件；每行一条"
+                        placeholderText: "已知验收条件（可选，每行一条）"
                         wrapMode: TextEdit.Wrap
                         onTextChanged: root.draftInputChanged()
                     }
-                    Button {
-                        objectName: "savePlanningDraft"
-                        text: "保存规划草稿"
-                        enabled: planningProject.currentIndex >= 0 && planningKind.currentIndex >= 0
-                        onClicked: root.planningDraftRequested(
-                            planningProject.currentValue || "",
-                            planningObjective.text,
-                            planningAcceptance.text,
-                            planningKind.currentValue || ""
-                        )
+                    CheckBox {
+                        id: optionsOpen
+                        objectName: "dailyOptions"
+                        text: "补充材料或办理方式"
+                        onCheckedChanged: if (checked) root.routingInitialized = true
+                    }
+                    Loader {
+                        id: routing
+                        active: root.routingInitialized
+                        visible: optionsOpen.checked
+                        Layout.fillWidth: true
+                        sourceComponent: Components.DailyRoutingOptions {
+                            kind: (planningKind.currentValue || "iteration").toUpperCase()
+                        }
+                    }
+                    RowLayout {
+                        Button {
+                            objectName: "submitDailyNote"
+                            text: root.rawNoteId ? "继续提交分诊" : "提出并分诊"
+                            enabled: !!root.selectedProjectId && !!planningObjective.text.trim()
+                            onClicked: root.captureDaily()
+                        }
+                        Button {
+                            objectName: "savePlanningDraft"
+                            text: "保存规划草稿"
+                            enabled: !root.rawNoteId && planningProject.currentIndex >= 0 && planningKind.currentIndex >= 0
+                                     && planningKind.currentValue !== "change"
+                            onClicked: root.planningDraftRequested(
+                                root.selectedProjectId, planningObjective.text, planningAcceptance.text,
+                                planningKind.currentValue || "")
+                        }
+                        Button {
+                            text: "另提一件事"
+                            visible: !!root.rawNoteId
+                            onClicked: root.clearDailyInput()
+                        }
+                    }
+                    Label {
+                        objectName: "dailyReceipt"
+                        visible: !!root.dailyReceipt
+                        text: root.dailyReceipt
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
                     ColumnLayout {
                         visible: root.planningDraft !== null
@@ -273,6 +391,40 @@ Item {
                         text: "复制给 Agent"
                         onClicked: root.copyHandoffRequested(modelData.project_id, modelData.request_id)
                     }
+                }
+            }
+
+            Components.DailyIntakeQueue {
+                Layout.fillWidth: true
+                notes: root.dailyQueue.notes || []
+                items: root.dailyQueue.items || []
+                scope: root.dailyScope
+                onResumeNote: function(note) {
+                    root.rawNoteId = note.note_id
+                    planningObjective.text = note.original_words
+                    planningKind.currentIndex = planningKind.indexOfValue((note.kind_hint || "iteration").toLowerCase())
+                    planningAcceptance.clear()
+                    optionsOpen.checked = true
+                    root.dailyReceipt = "继续分诊 " + note.note_id
+                    entryScroll.contentY = 0
+                }
+                onDecide: function(item, reject) {
+                    root.dailyDecisionRequested(root.selectedProjectId, item.item_id, item.ticket_hash, reject)
+                }
+                onSubmitScope: function(itemId, hash, fields) {
+                    var response = pmCockpitBridge.submitDailyScope(root.selectedProjectId, itemId, hash, fields)
+                    if (response.success) {
+                        root.scopeError("")
+                        root.dailyScope = null
+                        root.dailyReceipt = response.card.request_id + " · 已送审 " + response.card.change_id
+                    } else {
+                        root.dailyReceipt = response.message
+                        root.scopeError(response.message)
+                    }
+                }
+                onOpenScope: function(item) { root.showScope(item.item_id) }
+                onCopyScope: function(itemId) {
+                    root.dailyReceipt = pmCockpitBridge.copyDailyScope(root.selectedProjectId, itemId).message
                 }
             }
 

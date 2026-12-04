@@ -20,7 +20,7 @@ Item {
     function openEditProject(pid, pname, detail) { projectEditDialog.open(pid, pname, detail) }
     function openDeleteProject(pid, pname)       { deleteConfirmDialog.projectId = pid; deleteConfirmDialog.projectName = pname; deleteConfirmDialog.open() }
     function openApplyTemplate(pid, pname)       { templateApplyDialog.open(pid, pname) }
-    function openPmInitializeConfirm()           { pmInitializeConfirmDialog._isOpen = true }
+    function openPmInitializeConfirm(pid, name)  { if (pid) pmInitializeConfirmDialog.open(pid, name) }
     function openPmSessionArchive(pid)           { pmSessionArchiveDialog.open(pid) }
     function closePmSessionArchive()             { pmSessionArchiveDialog.close() }
     function openSpecIndex()                     { specIndexDialog.open() }

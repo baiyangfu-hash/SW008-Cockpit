@@ -1101,11 +1101,11 @@ def _decide_options(function: _F) -> _F:
     options = (
         click.argument("item_id"),
         click.option("--ticket-hash", required=True, help="用户看到并确认的条目内容哈希"),
-        click.option("--approver", required=True, help="真实人类审批人"),
+        click.option("--approver", default="", help="旧单无口令时填写真实人类审批人"),
         click.option(
             "--approval-evidence-ref",
-            required=True,
-            help="非模型自签的 user-confirmation 证据引用",
+            default="",
+            help="旧单无口令时填写原始 user-confirmation 证据引用",
         ),
         click.option("--note", default="", help="一行备注"),
     )
@@ -1135,6 +1135,7 @@ def inbox_confirm(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             note=note,
+            pin=read_approval_pin(ctx.find_root().obj.control_root, summary=f"请核对分诊单 {item_id} 和摘要 {ticket_hash}"),
         )
     except (PmIntakeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error
@@ -1162,6 +1163,7 @@ def inbox_reject(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             note=note,
+            pin=read_approval_pin(ctx.find_root().obj.control_root, summary=f"请核对分诊单 {item_id} 和摘要 {ticket_hash}"),
         )
     except (PmIntakeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error
