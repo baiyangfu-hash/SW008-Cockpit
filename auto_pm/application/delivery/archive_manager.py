@@ -239,6 +239,14 @@ class ArchiveManager:
         if target is None:
             return False
 
+        # Older snapshots could contain manual attachments along with managed outputs.
+        # Keep a newer, explicitly staged attachment if restoring would replace it.
+        for item in target.iterdir():
+            if item.name not in (*BUILD_OUTPUTS, ARCHIVE_INFO_FILENAME):
+                destination = self._delivery_dir / item.name
+                if destination.exists() or is_link_like(destination):
+                    return False
+
         # 归档当前最新版本
         current_version = self._detect_current_version()
         if current_version:

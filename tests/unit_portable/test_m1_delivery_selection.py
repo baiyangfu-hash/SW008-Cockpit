@@ -268,3 +268,12 @@ def test_busy_staging_preserves_live_package_and_failed_build_preserves_staging(
     assert staged.read_bytes() == b"v1"
     assert live.read_bytes() == expected
     assert not (root / DIR_ARCHIVE).exists()
+
+
+def test_legacy_delivery_restore_preserves_manually_staged_attachment(tmp_path):
+    root = tmp_path / DIR_DELIVERY
+    live = put(root / "drawing.txt", b"current drawing")
+    saved = put(root / DIR_ARCHIVE / "V1_20250101" / "drawing.txt", b"old drawing")
+    assert not ArchiveManager(tmp_path).restore_delivery("V1")
+    assert live.read_bytes() == b"current drawing"
+    assert saved.read_bytes() == b"old drawing"

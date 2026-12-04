@@ -143,9 +143,9 @@ def cmd_package(
     """打包交付物为 ZIP。
 
     流程:
-      1. 归档旧 ZIP → 06_交付物/archive/
-      2. 从 06_交付物/ 创建新 ZIP
-      3. 执行 CHK-checks 验证
+      1. 选入可执行文件、本版发布说明、README 和 CHANGELOG
+      2. 用 --include-file 明确选择其他交付附件
+      3. 校验新 ZIP 后替换当前包并归档旧版
 
     示例:
       auto-pm delivery package --version V1.0.1
