@@ -111,6 +111,7 @@ from auto_pm.infrastructure.personal_workspace import (
     is_plain_personal_workspace,
     personal_state_root,
 )
+from auto_pm.infrastructure.sqlite_compat import mark_compatible_writer, require_writer
 from auto_pm.infrastructure.studio_guard import studio_write
 from auto_pm.infrastructure.studio_journal import set_current_backup
 
@@ -714,6 +715,19 @@ class ContinuityStore:
             return False
         return self.db_path.is_file()
 
+    def require_current_desktop_format(self) -> None:
+        """Opening another desktop build must never silently migrate a user's existing ledger."""
+        if not self.ledger_exists():
+            if os.path.lexists(self.db_path):
+                raise ContinuityStoreError("已有账本路径不是普通文件，请保留原目录。")
+            return
+        with self._read_connection() as connection:
+            require_writer(connection, ContinuityStoreSchemaError)
+            versions = self._schema_versions(connection)
+            if versions != {_CURRENT_SCHEMA_VERSION}:
+                found = ", ".join(sorted(versions)) or "未初始化"
+                raise ContinuityStoreError(f"已有账本格式（{found}）与此版本不匹配。请保留原数据，使用原版本核对。")
+
     def _new_personal_ledger(self) -> bool:
         """Distinguish an unused binding from a lost ledger. An empty view must never hide data loss."""
         if self._personal_root is None:
@@ -1232,11 +1246,19 @@ class ContinuityStore:
         db_path = self._validated_db_path()
         db_path.parent.mkdir(parents=True, exist_ok=True)
         migrated = False
-        with self._transaction(private_draft=private_draft) as conn:
+        with self._validated_transaction(private_draft=private_draft, initializing=True) as conn:
             versions = self._schema_versions(conn)
             if versions and not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
                 rendered = ", ".join(sorted(versions))
                 raise ContinuityStoreSchemaError(f"未知或未来 Continuity Store schema: {rendered}")
+            if versions and versions != {_CURRENT_SCHEMA_VERSION}:
+                from auto_pm.infrastructure.continuity_backup import ContinuityBackupService
+
+                schema, = versions
+                old_tool = str(conn.execute("SELECT tool_version FROM schema_meta").fetchone()[0])
+                label = old_tool if re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", old_tool) else "legacy"
+                folder = db_path.parent / "backups" / "before-upgrade" / f"{schema}-{label}"
+                ContinuityBackupService(self.workspace_root, folder).backup_before_migration(db_path)
             self._create_schema_tables(conn)
             if not versions:
                 conn.execute(
@@ -1362,15 +1384,23 @@ class ContinuityStore:
         return self._validated_transaction(private_draft=private_draft)
 
     @contextmanager
-    def _validated_transaction(self, *, private_draft: bool = False) -> Iterator[sqlite3.Connection]:
+    def _validated_transaction(self, *, private_draft: bool = False, initializing: bool = False) -> Iterator[sqlite3.Connection]:
         """Acquire the validated bound DB lock after the caller has checked write authority."""
         caller = sys._getframe(2).f_code.co_name
         with studio_write(self.workspace_root, caller, ContinuityStoreError, private_draft=private_draft):
-            with self._sqlite_transaction(caller) as conn:
+            with self._sqlite_transaction(caller, initializing=initializing) as conn:
                 yield conn
 
+    def _require_write_format(self, conn: sqlite3.Connection, *, initializing: bool) -> int:
+        required = require_writer(conn, ContinuityStoreSchemaError)
+        versions = self._schema_versions(conn)
+        supported = _KNOWN_SCHEMA_VERSIONS if initializing else {_CURRENT_SCHEMA_VERSION}
+        if len(versions) > 1 or not versions.issubset(supported):
+            raise ContinuityStoreSchemaError("账本格式不受本次写入支持。请保留原数据并使用兼容版本。")
+        return required
+
     @contextmanager
-    def _sqlite_transaction(self, caller: str) -> Iterator[sqlite3.Connection]:
+    def _sqlite_transaction(self, caller: str, *, initializing: bool) -> Iterator[sqlite3.Connection]:
         db_path = self._validated_db_path()
         if not db_path.exists():
             self._new_personal_ledger()
@@ -1380,11 +1410,15 @@ class ContinuityStore:
         acquired: float | None = None
         try:
             self._validated_db_path()
-            conn.execute("PRAGMA journal_mode=WAL")
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                # Changing a foreign DELETE-mode file to WAL would change its bytes even on refusal.
+                self._require_write_format(conn, initializing=initializing)
+                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute(f"PRAGMA busy_timeout={int(_WRITE_LOCK_TIMEOUT_SECONDS * 1000)}")
             conn.execute("BEGIN IMMEDIATE")
             acquired = time.monotonic()
+            required = self._require_write_format(conn, initializing=initializing)
             self._require_intact_before_first_write(conn)
             self._validated_db_path()
             # Content and schema changes retire the last recovery receipt before commit.
@@ -1393,6 +1427,8 @@ class ContinuityStore:
             yield conn
             self._validated_db_path()
             if conn.total_changes or conn.execute("PRAGMA schema_version").fetchone() != schema_version:
+                if required == 0:
+                    mark_compatible_writer(conn)
                 set_current_backup(db_path.parent, "")
             conn.commit()
         except Exception:

@@ -14,6 +14,11 @@ from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     require_safe_workspace_path,
 )
+from auto_pm.infrastructure.sqlite_compat import (
+    STUDIO_FORMAT,
+    mark_compatible_writer,
+    require_writer,
+)
 
 
 class StudioStateError(RuntimeError):
@@ -48,6 +53,8 @@ def _database(slot: Path, *, create: bool) -> Path | None:
         with tempfile.TemporaryDirectory(dir=slot, prefix=".studio-") as staging:
             staged = Path(staging) / "journal"
             with closing(sqlite3.connect(staged)) as conn:
+                conn.execute(f"PRAGMA application_id={STUDIO_FORMAT}")
+                mark_compatible_writer(conn)
                 conn.execute(
                     "CREATE TABLE events (number INTEGER PRIMARY KEY, record TEXT NOT NULL)"
                 )
@@ -64,6 +71,10 @@ def _database(slot: Path, *, create: bool) -> Path | None:
                 pass
     if not marker.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as inspect:
+            if create:
+                require_writer(inspect, StudioStateError)
+                if inspect.execute("PRAGMA application_id").fetchone()[0] not in (0, STUDIO_FORMAT):
+                    raise StudioStateError("工作室记录格式无法识别，请保留原数据并改用兼容版本。")
             if inspect.execute("SELECT 1 FROM events LIMIT 1").fetchone():
                 raise StudioStateError("已使用过的工作室缺少身份标记，请先核对原记录。")
         if create:
@@ -84,12 +95,21 @@ def journal(slot: Path, *, write: bool = False, create: bool = True):
     try:
         with _storage_errors():
             conn.execute("BEGIN EXCLUSIVE" if write else "BEGIN")
+            (format_id,) = conn.execute("PRAGMA application_id").fetchone()
+            if format_id not in (0, STUDIO_FORMAT):
+                raise StudioStateError("工作室记录格式无法识别，请保留原数据并改用兼容版本。")
+            required = require_writer(conn, StudioStateError) if write or create else None
             if conn.execute("SELECT workspace FROM identity").fetchall() != [
                 (os.path.normcase(str(slot)),)
             ]:
                 raise StudioStateError("工作室状态记录与当前工作区身份不符。")
         yield conn
         with _storage_errors():
+            if write and conn.total_changes:
+                if format_id == 0:
+                    conn.execute(f"PRAGMA application_id={STUDIO_FORMAT}")
+                if required == 0:
+                    mark_compatible_writer(conn)
             conn.commit()
     finally:
         conn.close()

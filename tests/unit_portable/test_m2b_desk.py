@@ -223,8 +223,8 @@ def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_pa
     original_snapshot = ContinuityStore._acquire_read_snapshot
     desk_writers = set()
     @contextmanager
-    def observe_transaction(store, caller):
-        with original_transaction(store, caller) as connection:
+    def observe_transaction(store, caller, *, initializing):
+        with original_transaction(store, caller, initializing=initializing) as connection:
             if caller not in {"reserve_execution_intent", "create_run", "receive_manual_action"}:
                 yield connection
                 return

@@ -31,7 +31,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +46,7 @@ from auto_pm.infrastructure.control_root_guard import (
     is_link_like,
     require_safe_workspace_path,
 )
+from auto_pm.infrastructure.sqlite_compat import require_writer
 from auto_pm.infrastructure.studio_guard import studio_action
 from auto_pm.infrastructure.studio_journal import set_current_backup
 
@@ -193,7 +194,7 @@ def inspect_connection(conn: sqlite3.Connection, path: Path, sha256: str, size: 
         versions = tuple(sorted({str(row[0]) for row in conn.execute("SELECT schema_version FROM schema_meta")}))
     except sqlite3.DatabaseError:
         findings.append("缺少 schema_meta，不是连续性账本")
-    if versions and not set(versions).issubset(_KNOWN_SCHEMA_VERSIONS):
+    if len(versions) > 1 or (versions and not set(versions).issubset(_KNOWN_SCHEMA_VERSIONS)):
         findings.append(f"账本版本不被本工具识别：{', '.join(versions)}")
     elif not versions and not findings:
         findings.append("schema_meta 为空，不是已初始化的连续性账本")
@@ -300,7 +301,16 @@ class ContinuityBackupService(ContinuityStore):
         except StudioStateError as error:
             raise ContinuityBackupError(str(error)) from error
 
-    def _verified_backup(self, *, keep: int | None, now: datetime | None) -> tuple[Path, LedgerReport]:
+    def backup_before_migration(self, db_path: Path) -> None:
+        """The caller holds BEGIN IMMEDIATE. A separate reader sees its last committed, WAL-inclusive state."""
+        if db_path != self._validated_db_path():
+            raise ContinuityBackupError("升级前备份与当前账本身份不符")
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as source:
+            self._verified_backup(keep=None, now=None, locked_source=source)
+
+    def _verified_backup(
+        self, *, keep: int | None, now: datetime | None, locked_source: sqlite3.Connection | None = None,
+    ) -> tuple[Path, LedgerReport]:
         self._require_control_root()
         if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在，无可备份: {self.db_path}")
@@ -311,7 +321,8 @@ class ContinuityBackupService(ContinuityStore):
         stamp = taken_at.strftime("%Y%m%dT%H%M%SZ")
         partial = self.backup_dir / f".partial-{stamp}-{os.getpid()}.db"
         try:
-            with self._read_connection() as source, closing(sqlite3.connect(partial)) as target:
+            read = self._read_connection() if locked_source is None else nullcontext(locked_source)
+            with read as source, closing(sqlite3.connect(partial)) as target:
                 source.backup(target)
                 target.execute("PRAGMA journal_mode=DELETE").fetchone()
             _fsync(partial)
@@ -401,6 +412,8 @@ class ContinuityBackupService(ContinuityStore):
             raise ContinuityBackupError("备份复制到账本目录时内容发生变化，已放弃恢复")
         replaced_dir: Path | None = None
         try:
+            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
+                require_writer(copy, ContinuityBackupError)
             with self._exclusive_quiesce(db_path):
                 set_current_backup(db_path.parent, "")
                 replaced_dir = self._move_aside(db_path, stamp)
@@ -436,6 +449,10 @@ class ContinuityBackupService(ContinuityStore):
             with closing(sqlite3.connect(db_path, timeout=0.5, isolation_level=None)) as conn:
                 conn.execute("PRAGMA locking_mode=EXCLUSIVE")
                 conn.execute("BEGIN EXCLUSIVE")
+                require_writer(conn, ContinuityBackupError)
+                versions = ContinuityStore._schema_versions(conn)
+                if len(versions) > 1 or not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
+                    raise ContinuityBackupError("原账本格式较新，请使用兼容版本核对并恢复。")
                 conn.execute("COMMIT")
                 busy, _log, _done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 if int(busy) != 0:
