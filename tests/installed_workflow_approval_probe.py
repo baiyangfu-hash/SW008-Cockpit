@@ -23,10 +23,11 @@ from auto_pm.application.core.evidence_collection_service import EvidenceCollect
 from auto_pm.application.core.lease_handover_service import LeaseHandoverService
 from auto_pm.application.core.local_execution_orchestrator import LocalExecutionOrchestrator
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
+from auto_pm.application.core.microtask_projection_service import MicrotaskProjectionService
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.infrastructure.continuity_store import ContinuityStore
-from auto_pm.infrastructure.local_executor import LocalCodexExecutor
+from auto_pm.infrastructure.local_executor import LocalCodexExecutor, LocalExecutionResult
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
 
 PID = "SW-2099-901"
@@ -99,7 +100,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
         personal = scenario == "personal-resume" or luna
         if personal:
             # The synthetic profile is outside the engineering checkout for this test only.
-            profile = base / (scenario + "-profile")
+            profile = base / ("u" if on_parked else scenario + "-profile")
             profile.mkdir(exist_ok=True)
             for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "LOCALAPPDATA", "APPDATA", "HOME", "USERPROFILE"):
                 os.environ[key] = str(profile)
@@ -137,6 +138,10 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
         table = f"{PROJECT}/io_points.csv"
         if quality:
             put(table, "station,signal_type,address,tag,signal_name,device,comment\nA,DI,I0.0,Flag,Input,Bench,Initial\n")
+        if on_parked is not None:
+            # Git must interpret the historical fixture's baseline and every candidate the same
+            # way, including when the product discards the caller's system/global Git overrides.
+            put(f"{PROJECT}/.gitattributes", "display.md text eol=lf\ncriteria.md text eol=lf\n")
         for filename, original in before_files.items():
             put(f"{PROJECT}/{filename}", original)
         if luna:
@@ -405,7 +410,31 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
             with worker_script.open("a", encoding="utf-8") as stream:
                 stream.write(f"\npathlib.Path({table!r}).write_text('station,tag\\nA,Flag\\n', encoding='utf-8')\n")
 
-        clean_executor = LocalCodexExecutor(command_prefix=(sys.executable, "-I", str(worker_script)))
+        # Record the two real boundaries the old orchestrator turns into a generic FAILED receipt.
+        # Nothing here supplies an exit code, a Git result, or authorization.
+        class ObservedExecutor(LocalCodexExecutor):
+            result = None
+            def start(self, request):
+                value = super().start(request)
+                if isinstance(value, LocalExecutionResult):
+                    self.result = value
+                return value
+
+            def wait(self, *args, **kwargs):
+                self.result = super().wait(*args, **kwargs)
+                return self.result
+
+        class ObservedProjection(MicrotaskProjectionService):
+            error = ""
+            def project(self, *args, **kwargs):
+                try:
+                    return super().project(*args, **kwargs)
+                except RuntimeError as error:
+                    self.error = str(error)
+                    raise
+
+        clean_executor = ObservedExecutor(command_prefix=(sys.executable, "-I", str(worker_script)))
+        projection = ObservedProjection(root)
         lease_token = secrets.token_urlsafe(40)
         options = dict(expected_plan_hash=card.plan_hash, lease_token=lease_token,
                        lease_token_environment="AUTO_PM_EXECUTION_LEASE_TOKEN")
@@ -423,7 +452,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
                 pass
             else:
                 raise AssertionError("The server did not reach the claim-before-spawn boundary")
-        resumed = PmFacadeService(root, local_orchestrator=LocalExecutionOrchestrator(root, executor=clean_executor))
+        resumed = PmFacadeService(root, local_orchestrator=LocalExecutionOrchestrator(root, executor=clean_executor, projection=projection))
         if scenario == "claim-only":
             try:
                 resumed.execute_planning_foreground(card, **options)
@@ -439,6 +468,20 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
         else:
             receipt = resumed.execute_planning_foreground(card, **options)
             summary.update(run_id=receipt.run_id, operation_id=receipt.operation_id)
+            if receipt.status != "VERIFYING":
+                events = store.list_run_activities(receipt.run_id)
+                native = store.get_run(receipt.run_id)
+                result = clean_executor.result
+                observed = {"receipt": receipt.model_dump(mode="json"), "state": native.state.value,
+                            "worktree_path_length": len(native.worktree_path), "projection_error": projection.error,
+                            "activity": [(e.event_type, e.failure.code if e.failure else None) for e in events],
+                            "worker": None if result is None else {
+                                "status": result.status, "exit": result.exit_code, "error": result.error,
+                                "stdout_tail": result.stdout[-700:], "stderr_tail": result.stderr[-700:],
+                                "scope_violations": result.scope_violations, "changed_paths": result.changed_paths,
+                            }}
+                detail = json.dumps(observed, ensure_ascii=False).replace(pin, "[REDACTED]").replace(lease_token, "[REDACTED]")
+                raise AssertionError("Synthetic execution stopped before VERIFYING: " + detail)
         launch_count = state / "synthetic-launch-count"
         progress = json.loads(invoke("resume", PID, "--json"))
         assert progress["work"]["work_id"] == approved.work_id
@@ -451,7 +494,6 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None,
             print(json.dumps(summary | {"replay": "refused before launch, no spawned process", "recovery_pass": False}))
             return
 
-        assert receipt.status == "VERIFYING", receipt
         assert launch_count.read_text() == "1"
         # Re-open the installer-facing service after the actual process/dispatch ended.
         fresh = PmFacadeService(root, local_orchestrator=LocalExecutionOrchestrator(root, executor=clean_executor))

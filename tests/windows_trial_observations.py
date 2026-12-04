@@ -2,23 +2,25 @@
 
 import argparse
 import re
+import sys
 from pathlib import Path
 
 
-def visible(directory: Path, tag: str, expected: str, other: str) -> str:
+def visible(directory: Path, tag: str, expected: str, *others: str) -> str | None:
     def normalized(text: str) -> str:
         return re.sub("[^a-z]", "", text.lower())
 
+    match = None
     for suffix in ("accessibility.txt", "window.png.ocr.txt", "screen.png.ocr.txt"):
         path = directory / f"reopen-{tag}-{suffix}"
         if not path.is_file():
             continue
         text = normalized(path.read_text(encoding="utf-8-sig"))
-        if normalized(other) in text:
+        if any(normalized(other) in text for other in others):
             raise ValueError(f"Another bundle's draft was visible in {path.name}")
-        if normalized(expected) in text:
-            return path.name
-    raise ValueError(f"Missing visible draft {expected!r} in reopened window {tag}")
+        if match is None and normalized(expected) in text:
+            match = path.name
+    return match
 
 
 def ocr(directory: Path) -> None:
@@ -39,6 +41,9 @@ if __name__ == "__main__":
     parser.add_argument("args", nargs="*")
     args = parser.parse_args()
     if args.action == "visible":
-        print(visible(args.path, *args.args))
+        source = visible(args.path, *args.args)
+        if source is None:
+            sys.exit(3)  # No readable draft yet; the desktop harness may try another OCR reader.
+        print(source)
     else:
         ocr(args.path)

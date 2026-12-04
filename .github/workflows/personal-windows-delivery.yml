@@ -125,3 +125,14 @@ jobs:
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
         run: python3 -I tests/upgrade_package.py readback "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Attach the verified receipts separately for review
+        if: inputs.verify_upgrade
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-upgrade-receipts-${{ inputs.product_commit }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kit/provenance.json
+            ${{ runner.temp }}/kit/wheel-acceptance.json
+            ${{ runner.temp }}/kit/acceptance/*.json
+          if-no-files-found: error
+          retention-days: 90

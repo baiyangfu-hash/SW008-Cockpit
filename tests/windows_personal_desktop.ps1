@@ -172,12 +172,14 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
 }
 
 function Check-Visibility {
-    $results = foreach ($goals in @(@('A','Silver maple','Blue ocean'),@('B','Blue ocean','Silver maple'),@('New','Copper garden','Silver maple'))) {
+    foreach ($goals in @(@('A','Silver maple','Blue ocean','Copper garden'),
+                          @('B','Blue ocean','Silver maple','Copper garden'),
+                          @('New','Copper garden','Silver maple','Blue ocean'))) {
         $result = & $hostPython -I -B -X utf8 $observers visible $Evidence @goals
-        if ($LASTEXITCODE -ne 0) { return }
+        if ($LASTEXITCODE -eq 3) { continue }
+        if ($LASTEXITCODE -ne 0) { throw "Invalid or conflicting desktop evidence for $($goals[0])" }
         $result
     }
-    return $results
 }
 
 $savedEnvironment = @{}
@@ -233,6 +235,7 @@ try {
 
     $visible = @(Check-Visibility)
     if ($visible.Count -ne 3) {
+        Write-Host 'Reading the saved desktop screenshots using Windows OCR.'
         $winps = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
         & $winps -NoProfile -NonInteractive -File (Join-Path $tests 'windows_trial_ocr.ps1') -Directory $Evidence
         $visible = @(Check-Visibility)
