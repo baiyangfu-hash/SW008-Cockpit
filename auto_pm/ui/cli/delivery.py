@@ -126,6 +126,7 @@ def cmd_build(
 @delivery_group.command(name="package")
 @click.option("--version", required=True, help="版本号")
 @click.option("--product-name", default=DEFAULT_PRODUCT_NAME, help="产品名称")
+@click.option("--include-file", "include_files", multiple=True, help="额外选入的文件，相对于 06_交付物 目录，可重复指定")
 @click.option("--verify-only", is_flag=True, default=False, help="仅验证已有 ZIP")
 @click.option("--summary", default="", help="变更摘要")
 @click.option("--project-root", "-p", default=None, type=CallerPath(file_okay=False), help="项目根目录（默认自动检测）")
@@ -135,6 +136,7 @@ def cmd_package(
     version: str,
     product_name: str,
     verify_only: bool,
+    include_files: tuple[str, ...],
     summary: str,
     project_root: str | None,
 ) -> None:
@@ -166,6 +168,7 @@ def cmd_package(
         version=version,
         product_name=product_name,
         verify_only=verify_only,
+        include_files=include_files,
         summary=summary,
     )
 
@@ -247,7 +250,7 @@ def cmd_archive_list(
 @archive_group.command(name="clean")
 @click.option("--type", "archive_type", type=click.Choice(["delivery", "package"]),
               default="delivery", help="归档类型")
-@click.option("--keep", type=int, default=DEFAULT_ARCHIVE_KEEP, help=f"保留最近 N 个（默认 {DEFAULT_ARCHIVE_KEEP}）")
+@click.option("--keep", type=click.IntRange(min=0), default=DEFAULT_ARCHIVE_KEEP, help=f"保留最近 N 个（默认 {DEFAULT_ARCHIVE_KEEP}）")
 @click.option("--dry-run", is_flag=True, default=False, help="预览模式，不实际删除")
 @click.option("--project-root", "-p", default=None, type=CallerPath(file_okay=False), help="项目根目录（默认自动检测）")
 @click.pass_context

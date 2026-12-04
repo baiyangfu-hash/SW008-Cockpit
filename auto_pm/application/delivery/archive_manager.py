@@ -8,8 +8,12 @@
 
 from __future__ import annotations
 
+import filecmp
 import os
+import re
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -24,6 +28,10 @@ from auto_pm.application.delivery.constants import (
     DIR_PACKAGE,
     MB,
 )
+from auto_pm.application.delivery.payload import BUILD_OUTPUTS, check_component, check_local
+from auto_pm.infrastructure.control_root_guard import is_link_like
+
+_PACKAGE = re.compile(r".+_V[^/]+_\d{8}(?:~\d+)?\.zip\Z", re.IGNORECASE)
 
 
 class ArchiveManager:
@@ -33,6 +41,26 @@ class ArchiveManager:
         self._project_root = Path(project_root)
         self._delivery_dir = self._project_root / DIR_DELIVERY
         self._package_dir = self._project_root / DIR_PACKAGE
+
+    @contextmanager
+    def mutation_lock(self) -> Iterator[None]:
+        """Serialize mutations of the shared delivery folder; a process exit releases the lock."""
+        check_local(self._delivery_dir).mkdir(parents=True, exist_ok=True)
+        path = check_local(self._delivery_dir / ".delivery.lock")
+        with path.open("a+b") as handle:
+            handle.seek(0)
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                raise ValueError("交付目录正在执行其他操作，请稍后重试") from error
+            yield
 
     # ── 交付物归档 ──────────────────────────────────────
 
@@ -49,88 +77,125 @@ class ArchiveManager:
         Returns:
             归档目标目录路径，如果无内容可归档则返回 None
         """
-        if not self._delivery_dir.exists():
+        check_component(old_version)
+        if not check_local(self._delivery_dir).exists():
             return None
-
-        # 收集要归档的项（排除 archive/ 子目录本身和 ZIP 文件）
-        # CHG-SCPT-2026-145: ZIP 文件由 archive_package 独立归档，不随 delivery 归档移动
-        items = [
-            p for p in self._delivery_dir.iterdir()
-            if p.name != DIR_ARCHIVE and p.suffix.lower() != ".zip"
-        ]
+        items = [check_local(self._delivery_dir / name) for name in BUILD_OUTPUTS]
+        items = [path for path in items if path.exists()]
         if not items:
             return None
 
         date_str = datetime.now().strftime("%Y%m%d")
         archive_dir_name = ARCHIVE_DIR_TEMPLATE.format(version=old_version, date=date_str)
-        archive_dest = self._delivery_dir / DIR_ARCHIVE / archive_dir_name
-        archive_dest.mkdir(parents=True, exist_ok=True)
+        archive_dir = check_local(self._delivery_dir / DIR_ARCHIVE)
+        archive_dir.mkdir(exist_ok=True)
+        archive_dest = archive_dir / archive_dir_name
+        suffix = 0
+        while True:
+            try:
+                archive_dest.mkdir()
+                break
+            except FileExistsError:
+                suffix += 1
+                archive_dest = archive_dir / f"{archive_dir_name}~{suffix}"
 
-        # 移动所有项到归档目录
-        total_size = 0
-        for item in items:
-            dest = archive_dest / item.name
-            shutil.move(str(item), str(dest))
-            total_size += self._dir_size(dest)
-
-        # 生成归档说明
-        self._write_archive_info(
-            archive_dest / ARCHIVE_INFO_FILENAME,
-            version=old_version,
-            size_bytes=total_size,
-            summary=summary,
-            replaced_by=new_version,
-        )
+        moved = []
+        try:
+            total_size = 0
+            for item in items:
+                dest = archive_dest / item.name
+                item.replace(dest)
+                moved.append(dest)
+                total_size += self._dir_size(dest)
+            self._write_archive_info(
+                archive_dest / ARCHIVE_INFO_FILENAME,
+                version=old_version, size_bytes=total_size, summary=summary, replaced_by=new_version,
+            )
+        except OSError:
+            for saved in reversed(moved):
+                saved.replace(self._delivery_dir / saved.name)
+            (archive_dest / ARCHIVE_INFO_FILENAME).unlink(missing_ok=True)
+            archive_dest.rmdir()
+            raise
 
         return Path(archive_dest)
 
     def archive_package(
-        self, old_version: str, new_version: str, summary: str = ""
+        self, old_version: str, new_version: str, summary: str = "", *,
+        package_path: Path | None = None, retain_source: bool = False,
     ) -> Path | None:
-        """将当前 06_交付物/ 根目录 ZIP 归档到 archive/ 子目录。
-
-        Args:
-            old_version: 被归档的版本号
-            new_version: 替代的新版本号
-            summary: 变更摘要
-
-        Returns:
-            归档的 ZIP 路径，如果无 ZIP 可归档则返回 None
-        """
-        if not self._package_dir.exists():
+        """Reserve an unused archive name before copying; retain the old live ZIP until publication."""
+        if not check_local(self._package_dir).is_dir():
             return None
-
-        # 找到根目录下的 ZIP 文件（排除 archive/ 子目录）
-        zip_files = [
-            p for p in self._package_dir.iterdir()
-            if p.suffix.lower() == ".zip" and p.name != DIR_ARCHIVE
-        ]
-        if not zip_files:
+        candidates = self.package_paths() if package_path is None else [package_path]
+        if not candidates:
             return None
-
-        archive_dest_dir = self._package_dir / DIR_ARCHIVE
-        archive_dest_dir.mkdir(parents=True, exist_ok=True)
-
-        for zip_path in zip_files:
-            dest = archive_dest_dir / zip_path.name
-            zip_size = zip_path.stat().st_size  # 保存大小（move 前）
-            shutil.move(str(zip_path), str(dest))
-
-            # 更新归档总清单
+        source = candidates[0]
+        if source.parent != self._package_dir or not _PACKAGE.fullmatch(source.name):
+            raise ValueError(f"无法识别交付包: {source}")
+        check_local(source)
+        archive_dir = check_local(self._package_dir / DIR_ARCHIVE)
+        archive_dir.mkdir(exist_ok=True)
+        manifest = check_local(archive_dir / ARCHIVE_MANIFEST_FILENAME)
+        dest = archive_dir / source.name
+        suffix = 0
+        while True:
+            try:
+                output = dest.open("xb")
+                break
+            except FileExistsError:
+                if not is_link_like(dest) and dest.is_file() and filecmp.cmp(source, dest, shallow=False):
+                    if not retain_source:
+                        source.unlink()
+                    return dest
+                suffix += 1
+                dest = archive_dir / f"{source.stem}~{suffix}{source.suffix}"
+        try:
+            with output, source.open("rb") as data:
+                shutil.copyfileobj(data, output)
             self._update_archive_manifest(
-                archive_dest_dir / ARCHIVE_MANIFEST_FILENAME,
-                zip_path.name,
-                old_version,
-                new_version,
-                summary,
-                zip_size,
+                manifest, dest.name, old_version, new_version, summary, dest.stat().st_size,
             )
+        except BaseException:
+            dest.unlink(missing_ok=True)
+            raise
+        if not retain_source:
+            source.unlink()
+        return dest
 
-            return Path(dest)
+    def package_paths(self) -> list[Path]:
+        return sorted(
+            path for path in check_local(self._package_dir).iterdir()
+            if _PACKAGE.fullmatch(path.name) and not is_link_like(path) and path.is_file()
+        )
 
-        return None
-
-    # ── 归档查询 ──────────────────────────────────────
+    def _archive_entries(self, archive_type: str) -> list[Path]:
+        if archive_type not in {"delivery", "package"}:
+            raise ValueError(f"无效归档类型: {archive_type}")
+        archive_dir = check_local(check_local(self._delivery_dir) / DIR_ARCHIVE)
+        if not archive_dir.is_dir():
+            return []
+        known_zips: set[str] = set()
+        manifest = check_local(archive_dir / ARCHIVE_MANIFEST_FILENAME)
+        if archive_type == "package" and manifest.is_file():
+            for line in manifest.read_text(encoding="utf-8-sig").splitlines():
+                fields = line.split("|")
+                if len(fields) >= 7:
+                    known_zips.add(fields[1].strip())
+        selected = []
+        for entry in archive_dir.iterdir():
+            if is_link_like(entry):
+                continue
+            if archive_type == "package":
+                if (entry.is_file() and entry.suffix.lower() == ".zip"
+                        and (entry.name in known_zips or _PACKAGE.fullmatch(entry.name))):
+                    selected.append(entry)
+            else:
+                info_path = entry / ARCHIVE_INFO_FILENAME
+                if entry.is_dir() and not is_link_like(info_path) and info_path.is_file():
+                    if "| 操作人 | auto-pm delivery |" in info_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+                        selected.append(entry)
+        return selected
 
     def list_archives(self, archive_type: str = "delivery") -> list[dict[str, Any]]:
         """列出归档版本。
@@ -141,21 +206,8 @@ class ArchiveManager:
         Returns:
             归档信息列表，每项包含 version, date, size_mb, summary, replaced_by
         """
-        if archive_type == "delivery":
-            archive_dir = self._delivery_dir / DIR_ARCHIVE
-        else:
-            archive_dir = self._package_dir / DIR_ARCHIVE
-
-        if not archive_dir.exists():
-            return []
-
         results = []
-        for entry in sorted(archive_dir.iterdir(), reverse=True):
-            if not entry.is_dir() and archive_type == "delivery":
-                continue
-            if entry.is_dir() and archive_type == "package":
-                continue
-
+        for entry in sorted(self._archive_entries(archive_type), reverse=True):
             info = self._read_archive_info(entry)
             if info:
                 results.append(info)
@@ -223,29 +275,25 @@ class ArchiveManager:
         Returns:
             被清理的路径列表
         """
-        if archive_type == "delivery":
-            archive_dir = self._delivery_dir / DIR_ARCHIVE
-        else:
-            archive_dir = self._package_dir / DIR_ARCHIVE
+        if keep < 0:
+            raise ValueError("归档保留数量不能为负数")
+        def plan() -> list[Path]:
+            return sorted(
+                self._archive_entries(archive_type),
+                key=lambda entry: (entry.stat().st_mtime_ns, entry.name),
+                reverse=True,
+            )[keep:]
 
-        if not archive_dir.exists():
-            return []
-
-        entries = sorted(
-            archive_dir.iterdir(),
-            key=lambda e: e.stat().st_mtime,
-            reverse=True,
-        )
-
-        to_remove = entries[keep:]
-        if not dry_run:
+        if dry_run or not check_local(self._delivery_dir).is_dir():
+            return plan()
+        with self.mutation_lock():
+            to_remove = plan()
             for entry in to_remove:
                 if entry.is_dir():
-                    shutil.rmtree(str(entry))
+                    shutil.rmtree(entry)
                 else:
                     entry.unlink()
-
-        return to_remove
+            return to_remove
 
     # ── 状态查询 ──────────────────────────────────────
 
@@ -258,10 +306,7 @@ class ArchiveManager:
         if not self._package_dir.exists():
             return None
 
-        zip_files = [
-            p for p in self._package_dir.iterdir()
-            if p.suffix.lower() == ".zip" and p.name != DIR_ARCHIVE
-        ]
+        zip_files = self.package_paths()
         if not zip_files:
             return None
 
@@ -294,7 +339,7 @@ class ArchiveManager:
     def _detect_current_version(self) -> str | None:
         """从 CHANGELOG.md 或 README.md 检测当前版本号。"""
         for doc_name in ["CHANGELOG.md", "README.md"]:
-            doc_path = self._delivery_dir / doc_name
+            doc_path = check_local(self._delivery_dir / doc_name)
             if doc_path.exists():
                 content = doc_path.read_text(encoding="utf-8", errors="replace")  # lenient-decode: only a "## [x.y.z]" heading is looked for; a damaged file yields no version
                 for line in content.splitlines():
@@ -342,15 +387,12 @@ class ArchiveManager:
         date_str = datetime.now().strftime("%Y-%m-%d")
         size_mb = round(size_bytes / MB, 2)
 
-        header = "# 交付物打包归档清单\n\n"
-        if filepath.exists():
-            existing = filepath.read_text(encoding="utf-8")
-        else:
-            existing = header + "| 文件名 | 版本 | 归档日期 | 大小 | 替代版本 | 摘要 |\n|------|------|------|------|------|------|\n"
-
-        new_line = f"| {filename} | {old_version} | {date_str} | {size_mb} MB | {new_version} | {summary or '—'} |\n"
-        existing = existing.rstrip() + "\n" + new_line + "\n"
-        filepath.write_text(existing, encoding="utf-8")
+        with filepath.open("a+", encoding="utf-8") as manifest:
+            if manifest.tell() == 0:
+                manifest.write("# 交付物打包归档清单\n\n")
+                manifest.write("| 文件名 | 版本 | 归档日期 | 大小 | 替代版本 | 摘要 |\n")
+                manifest.write("|------|------|------|------|------|------|\n")
+            manifest.write(f"| {filename} | {old_version} | {date_str} | {size_mb} MB | {new_version} | {summary or '—'} |\n")
 
     @staticmethod
     def _read_archive_info(entry: Path) -> dict[str, Any] | None:
