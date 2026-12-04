@@ -262,6 +262,11 @@ class PmCockpitService:
             project_id=mapping.project_id,
             project_name=self._project_name(mapping),
             open_count=board.open_count,
+            desk_providers={
+                m.mission_id: m.authority.routing.allowed_providers
+                for m in (*board.active, *board.waiting, *(row.mission for row in board.parked))
+                if m.authority.routing.allowed_providers
+            },
             open_limit=OPEN_MISSION_SOFT_LIMIT,
             active=tuple(plain(mission) for mission in board.active),
             waiting=tuple(plain(mission) for mission in board.waiting),
@@ -738,6 +743,8 @@ class PmCockpitService:
                     f"{item.card.execution_grant.adapter.value} · "
                     f"{item.card.execution_grant.approved_model}"
                 ),
+                allowed_providers=item.card.execution_grant.allowed_providers,
+                prerequisite_work_ids=item.card.execution_grant.prerequisite_work_ids,
                 submitted_by=item.submitted_by,
                 submitted_at=item.submitted_at,
                 approver=self._approver,

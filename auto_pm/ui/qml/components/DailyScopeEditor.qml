@@ -7,6 +7,8 @@ ColumnLayout {
     id: form
     required property var scope
     signal submit(var fields)
+    readonly property bool isDesk: channel.currentValue === "desk"
+    readonly property var providerOptions: scope.available_providers || []
 
     function lines(value) {
         return value.split("\n").map(function(line) { return line.trim() }).filter(function(line) { return !!line })
@@ -19,8 +21,10 @@ ColumnLayout {
         }
         submit({scope:lines(paths.text), declared:lines(declared.text), acceptance_criteria:lines(criteria.text),
                 acceptance_checks:checks, risks:lines(risks.text), non_goals:lines(nonGoals.text),
-                safety_circuit:safety.currentText, rollback:rollback.text.trim(), adapter:channel.currentValue,
-                approved_model:channel.currentValue === "manual" ? "manual" : modelName.text.trim()})
+                safety_circuit:safety.currentText, rollback:rollback.text.trim(), adapter:isDesk ? "manual" : channel.currentValue,
+                approved_model:isDesk || channel.currentValue === "manual" ? "manual" : modelName.text.trim(),
+                allowed_providers:isDesk ? [provider.currentText] : [],
+                prerequisite_work_ids:isDesk ? lines(prerequisites.text) : []})
     }
 
     Label { text: "可改文件（每行一个，路径相对工作空间）" }
@@ -111,17 +115,41 @@ ColumnLayout {
             objectName: "dailyScopeAdapter"
             textRole: "label"
             valueRole: "value"
-            model: [{label:"手动执行",value:"manual"},{label:"Codex",value:"codex"},{label:"Trae",value:"trae"}]
+            model: [{label:"手动执行",value:"manual"},{label:"指定 Agent 领单",value:"desk"},{label:"Codex",value:"codex"},{label:"Trae",value:"trae"}]
         }
         TextField {
             id: modelName
-            visible: channel.currentValue !== "manual"
+            visible: !form.isDesk && channel.currentValue !== "manual"
             Layout.fillWidth: true
             placeholderText: "授权使用的模型"
         }
     }
+    ColumnLayout {
+        visible: form.isDesk
+        Layout.fillWidth: true
+        Label { text: "授权主办" }
+        ComboBox {
+            id: provider
+            objectName: "dailyDeskProvider"
+            model: form.providerOptions
+            currentIndex: -1
+            displayText: currentIndex < 0 ? "从本工作室名册选择主办" : currentText
+        }
+        Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: form.scope.roster_problem || "未列出的 Agent 须先登记。领取工单时会核验该主办的本机凭据。"
+        }
+        TextArea {
+            id: prerequisites
+            objectName: "dailyDeskPrerequisites"
+            Layout.fillWidth: true
+            placeholderText: "领取前须完成的 Work 编号（可选，每行一个）"
+        }
+    }
     Button {
         objectName: "submitDailyScope"
+        enabled: !form.isDesk || (provider.currentIndex >= 0 && !!provider.currentText)
         text: "提交本人审阅"
         onClicked: form.submitFields()
     }

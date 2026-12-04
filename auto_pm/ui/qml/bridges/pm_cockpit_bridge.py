@@ -491,6 +491,18 @@ class PmCockpitBridge(QObject):
         return {"success": True, "card": card}
 
     @Slot(str, str, result="QVariant")
+    def copyDeskHandoff(self, project_id: str, mission_id: str) -> dict[str, Any]:
+        try:
+            handoff = self._daily.desk_handoff(project_id, mission_id)
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return {"success": False, "message": "本机剪贴板不可用。"}
+        clipboard.setText(json.dumps(handoff, ensure_ascii=False, indent=2))
+        return {"success": True, "message": f"已复制 {handoff['request_id']} 的只读领单入口。"}
+
+    @Slot(str, str, result="QVariant")
     def copyDailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
         result = self.dailyScope(project_id, item_id)
         if not result["success"]:

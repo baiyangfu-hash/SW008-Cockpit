@@ -445,6 +445,11 @@ Item {
                 delegate: Components.MissionBoard {
                     Layout.fillWidth: true
                     board: modelData
+                    onCopyDeskRequested: function(projectId, missionId) {
+                        var result = pmCockpitBridge.copyDeskHandoff(projectId, missionId)
+                        if (!result.success) root.scopeError(result.message)
+                        root.dailyReceipt = result.message
+                    }
                 }
             }
 

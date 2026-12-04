@@ -9,6 +9,7 @@ Rectangle {
     id: root
 
     property var board: ({})
+    signal copyDeskRequested(string projectId, string missionId)
 
     readonly property var columns: [
         { key: "active", label: "在干", hint: "同一时刻只有一张" },
@@ -105,6 +106,15 @@ Rectangle {
                                 anchors.fill: parent
                                 anchors.margins: Theme.spacingSm
                                 spacing: 2
+                                Button {
+                                    objectName: "copyDeskOrder"
+                                    Layout.maximumWidth: cardText.width
+                                    readonly property var providers: (root.board.desk_providers || {})[modelData.mission_id] || []
+                                    visible: providers.length > 0
+                                    text: "复制给 " + providers.join("、")
+                                    Accessible.name: text + "，" + modelData.title
+                                    onClicked: root.copyDeskRequested(root.board.project_id, modelData.mission_id)
+                                }
                                 Text {
                                     text: modelData.title
                                     color: Theme.textPrimary

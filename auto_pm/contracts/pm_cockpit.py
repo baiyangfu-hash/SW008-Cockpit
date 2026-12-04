@@ -190,6 +190,8 @@ class PmCockpitPendingScopeCard(BaseModel):
     risks: tuple[str, ...]
     non_goals: tuple[str, ...]
     executor: str = Field(min_length=1)
+    allowed_providers: tuple[str, ...] = ()
+    prerequisite_work_ids: tuple[str, ...] = ()
     submitted_by: str = Field(min_length=1)
     submitted_at: str = Field(min_length=1)
     approver: str = ""
@@ -225,6 +227,7 @@ class PmCockpitMissionBoard(BaseModel):
     schema_version: Literal["pm-cockpit-mission-board.v1"] = "pm-cockpit-mission-board.v1"
     project_id: str
     project_name: str
+    desk_providers: dict[str, tuple[str, ...]] = Field(default_factory=dict)
     open_count: int = Field(ge=0)
     open_limit: int = Field(ge=1)
     active: tuple[PmCockpitBoardCard, ...] = ()
