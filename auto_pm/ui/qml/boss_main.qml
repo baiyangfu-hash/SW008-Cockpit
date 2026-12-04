@@ -71,15 +71,16 @@ ApplicationWindow {
             }
             Label {
                 visible: !!root.studio.mode
-                text: ({ ACTIVE: "工作室营业中", PAUSED: "已暂停 · 可保存私人草稿",
+                text: root.studio.workspaceHint ? "本地草稿 · 主办领单需受管 Git 工作空间" : ({ ACTIVE: "工作室营业中", PAUSED: "已暂停 · 可保存私人草稿",
                          MAINTENANCE: "本人维修中", ERROR: "状态无法核验" })[root.studio.mode] || ""
-                ToolTip.visible: modeHover.hovered && !!root.studio.message
-                ToolTip.text: root.studio.message || ""
+                Accessible.description: root.studio.workspaceHint || root.studio.message || ""
+                ToolTip.visible: modeHover.hovered && !!(root.studio.workspaceHint || root.studio.message)
+                ToolTip.text: root.studio.workspaceHint || root.studio.message || ""
                 HoverHandler { id: modeHover }
             }
             Button {
                 objectName: "studioModeButton"
-                visible: root.studio.mode === "ACTIVE" || root.studio.mode === "PAUSED"
+                visible: !root.studio.workspaceHint && (root.studio.mode === "ACTIVE" || root.studio.mode === "PAUSED")
                 enabled: !!cockpitView.selectedProjectId
                 text: root.studio.mode === "ACTIVE" ? "暂停营业" : "恢复营业"
                 Accessible.name: text

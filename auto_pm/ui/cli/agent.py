@@ -28,6 +28,7 @@ from auto_pm.application.core.agent_registry import (
 )
 from auto_pm.application.core.agent_worktree_service import BUILTIN_ROSTER
 from auto_pm.application.core.lease_handover_service import agent_markers
+from auto_pm.ui.cli.caller_path import CallerPath
 from auto_pm.ui.cli.runtime_identity_guard import (
     COCKPIT_PROJECT_ID,
     require_runtime_identity_for_workspace,
@@ -134,7 +135,7 @@ def agent_list(ctx: click.Context, as_json: bool, include_retired: bool) -> None
 
 @agent_group.command("credential")
 @click.argument("provider")
-@click.option("--output", type=click.Path(path_type=Path), required=True, help="工程外的新私密文件")
+@click.option("--output", type=CallerPath(path_type=Path), required=True, help="工程外的新私密文件")
 @click.pass_context
 def credential(ctx: click.Context, provider: str, output: Path) -> None:
     """本人为本机 Agent 签发或轮换访问凭据。口令只在交互式终端输入。"""

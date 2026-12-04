@@ -37,6 +37,8 @@ def test_unversioned_personal_folder_saves_only_a_private_draft(tmp_path: Path, 
         assert bridge.shutdown()
         pytest.skip("This temporary folder has a Git ancestor; standalone folders are exercised on clean Windows.")
     assert result["success"], result
+    bridge.open_studio_window()
+    assert "Agent 领单" in bridge.studioInfo()["workspaceHint"]
     assert bridge.shutdown()
     assert app is not None
     assert root.is_dir() and list(root.iterdir()) == entries

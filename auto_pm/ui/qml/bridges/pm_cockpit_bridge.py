@@ -277,7 +277,13 @@ class PmCockpitBridge(QObject):
         if self._window_session is None:
             return {"mode": ""}
         try:
-            return {"mode": studio_mode(self._studio_root)}
+            state = {"mode": studio_mode(self._studio_root)}
+            if not (self._studio_root / ".git").exists():
+                state["workspaceHint"] = (
+                    "可在这里登记工程、保存私人草稿。需暂停工作室、本人维修或让 Agent 领单时，"
+                    "请切换到已提交工程名册和批准人登记的 Git 工作空间。"
+                )
+            return state
         except (OSError, RuntimeError, ValueError) as error:
             return {"mode": "ERROR", "message": str(error)}
 
