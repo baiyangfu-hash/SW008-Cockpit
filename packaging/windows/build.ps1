@@ -42,7 +42,9 @@ if ($LASTEXITCODE -ne 0) { throw "MinGit extraction failed ($LASTEXITCODE)." }
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Git failed its version check.' }
 
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'trial_gui.py') -Destination $bundle
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'trial_cli.py') -Destination $bundle
+foreach ($name in 'trial_cli.py','repair_workspace_hooks.py','修复原工程Git钩子.cmd') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Destination $bundle
+}
 Copy-Item -LiteralPath (Join-Path $repo 'LICENSE') -Destination $bundle
 $compiler = [IO.Path]::Combine($env:WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe')
 # Framework csc expects native Windows filenames; pass independently resolved, absolute paths.
@@ -50,7 +52,7 @@ $source = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Launch.cs')).FullName
 $exe = [IO.Path]::Combine($bundle, 'SW008-Cockpit-Trial.exe')
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" /reference:System.Windows.Forms.dll $source
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Launcher compilation failed ($LASTEXITCODE)." }
-$version = & (Join-Path $runtime 'python.exe') -I -B -X utf8 -c 'import sys, auto_pm, PySide6; print(sys.version.split()[0], auto_pm.__version__, PySide6.__version__)'
+$version = & (Join-Path $runtime 'python.exe') -I -B -X utf8 -c 'import sys, auto_pm, PySide6; from importlib.metadata import version; assert auto_pm.__version__ == version(auto_pm.__app_name__); print(sys.version.split()[0], auto_pm.__version__, PySide6.__version__)'
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python failed its import check.' }
 $packagingCommit = & git -C $repo rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot establish packaging revision.' }
@@ -58,6 +60,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Cannot establish packaging revision.' }
     wheel = $wheelFile.Name
     wheel_sha256 = (Get-FileHash -LiteralPath $wheelFile.FullName).Hash.ToLowerInvariant()
     packaging_commit = $packagingCommit
+    product_version = $version.Split()[1]
     python_product_pyside_versions = $version
     mingit_url = $gitUrl
     mingit_sha256 = $gitSha

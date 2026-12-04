@@ -12,6 +12,7 @@ from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -26,6 +27,7 @@ from auto_pm.application.core.local_project_registration import local_member_for
 from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
+from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
     enclosing_personal_workspace,
     personal_state_root,
@@ -34,6 +36,7 @@ from auto_pm.infrastructure.personal_workspace import (
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
+from auto_pm.ui.portable_examples import is_archived_example, previous_examples, validate_example
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 
 
@@ -51,9 +54,10 @@ def _exec_picker(dialog: QDialog) -> bool:
 class PersonalCockpit(QObject):
     """Keep the previous window and selection until its replacement opens successfully."""
 
-    def __init__(self, demo: Path, prepare_demo: Callable[[], None]) -> None:
+    def __init__(self, demo: Path, prepare_demo: Callable[[], None], examples: Path | None = None) -> None:
         super().__init__()
-        self.demo = demo.resolve()
+        self.demo = demo.absolute()
+        self.examples = examples
         self.prepare_demo = prepare_demo
         self.workspace: Path | None = None
         self.engine: QQmlApplicationEngine | None = None
@@ -63,9 +67,12 @@ class PersonalCockpit(QObject):
     def open_folder(self, folder: Path, *, restore: bool = False) -> None:
         if not folder.is_absolute() or not folder.is_dir():
             raise ValueError(f"请选择存在的工程目录：{folder}")
+        example = folder == self.demo or (self.examples is not None and is_archived_example(folder, self.examples))
+        if example:
+            validate_example(folder)
         folder = folder.resolve()
         project_id = ""
-        if folder != self.demo:
+        if not example:
             owner = enclosing_personal_workspace(folder)
             if owner is not None:
                 slot = personal_state_root(owner)
@@ -82,16 +89,22 @@ class PersonalCockpit(QObject):
         # Confirm directory access before registering it or replacing the remembered path.
         with os.scandir(folder) as entries:
             next(entries, None)
-        if folder != self.demo:
+        if not example:
             if restore:
                 if personal_state_root(folder) is None:
                     raise ValueError("请确认要打开的本地工程目录。")
             else:
                 register_personal_workspace(folder)
 
+        store = ContinuityStore(folder)
+        try:
+            store.require_current_desktop_format()
+        finally:
+            store.close_read_snapshot()
+
         engine = QQmlApplicationEngine()
         bridge = build_cockpit_bridge(str(folder), control_root=str(folder))
-        registration = LocalWorkspaceRegistration(folder, allowed=folder != self.demo)
+        registration = LocalWorkspaceRegistration(folder, allowed=not example)
         registration.setParent(engine)
         engine.rootContext().setContextProperty("localWorkspaceRegistration", registration)
         try:
@@ -211,6 +224,21 @@ class PersonalCockpit(QObject):
             browse = QPushButton("选择目录…")
             row.addWidget(browse)
             layout.addLayout(row)
+            if self.examples is not None:
+                try:
+                    older = previous_examples(self.examples, self.demo)
+                except OSError as error:
+                    older = []
+                    problem = f"{problem} 无法列出已有示例：{error}".strip()
+                if older:
+                    layout.addWidget(QLabel("已有版本的示例（选中后点“打开工程”）"))
+                    chooser = QComboBox()
+                    chooser.setAccessibleName("已有版本的示例")
+                    chooser.addItem("选择已有示例…")
+                    for folder in older:
+                        chooser.addItem(str(folder), str(folder))
+                    chooser.activated.connect(lambda index: entry.setText(chooser.itemData(index) or ""))
+                    layout.addWidget(chooser)
             status = QLabel(problem)
             status.setWordWrap(True)
             layout.addWidget(status)
@@ -265,10 +293,10 @@ class PersonalCockpit(QObject):
             self._choosing = False
 
 
-def run_personal_cockpit(demo: Path, prepare_demo: Callable[[], None]) -> int:
+def run_personal_cockpit(demo: Path, prepare_demo: Callable[[], None], *, examples: Path | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     QQuickStyle.setStyle("Basic")
-    session = PersonalCockpit(demo, prepare_demo)
+    session = PersonalCockpit(demo, prepare_demo, examples)
     previous = read_workspace_preference()
     problem = ""
     if previous is not None:
