@@ -242,6 +242,12 @@ def main() -> int:
                 "--disable-pip-version-check", *constraint_args, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3",
             ], 240, category="ENVIRONMENT")
             if quality_ready:
+                variable_probe = trial / "test_m1_vartable.py"
+                variable_probe.write_bytes((source / "tests/unit_portable" / variable_probe.name).read_bytes())
+                stage("08-variable-table-editor", [
+                    str(python), "-I", "-X", "utf8", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                    "--junitxml", str(reports / "variable-table.xml"), str(variable_probe),
+                ], 240)
                 for scenario in ("gui-scope", "claim-only", "gui-accept"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
@@ -264,7 +270,7 @@ def main() -> int:
                    "constraints": str(constraint) if constraint else None,
                    "limits": ["Synthetic projects prove scanner selection, not nonempty-ledger isolation.",
                               "Offscreen QML startup/normal shutdown is not manual usability acceptance.",
-                              "No product mutations, migrations, or old-state operations; only synthetic test fixtures.",
+                              "Variable-table reads, edits and reopens use synthetic fixtures only.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
