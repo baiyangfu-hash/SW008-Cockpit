@@ -45,6 +45,7 @@ from auto_pm.infrastructure.db.connection import DatabaseManager
 from auto_pm.infrastructure.db.repository import ChangeRequestRepository, ProjectRepository
 from auto_pm.infrastructure.git_hook_install import (
     HookInstallError,
+    earlier_portable_hook,
     hook_contents,
     hook_launcher_argv,
     install_owned_hooks,
@@ -1160,13 +1161,17 @@ class ProjectService:
         """[已委托] 获取项目标志文件的 mtime（向后兼容包装）"""
         return ProjectScanner.get_project_mtime(project_path)
 
-    def is_git_hooks_installed(self, project_path: str) -> bool:
+    def is_git_hooks_installed(self, project_path: str, *, include_earlier_portable: bool = False) -> bool:
         """Check for the unmodified professional pre-commit hook."""
         try:
             path = project_hooks_directory(Path(project_path)) / "pre-commit"
-            return hook_contents(path) in (
-                _project_hook_script(), _scoped_project_hook_script(self.workspace_root),
-            ) and os.access(path, os.X_OK)
+            script = _scoped_project_hook_script(self.workspace_root)
+            current = hook_contents(path)
+            owned = current in (_project_hook_script(), script)
+            if include_earlier_portable and not owned:
+                launcher = shlex.join(hook_launcher_argv()).encode("utf-8")
+                owned = earlier_portable_hook(current, script, launcher)
+            return owned and os.access(path, os.X_OK)
         except (HookInstallError, OSError):
             return False
 
@@ -1177,6 +1182,7 @@ class ProjectService:
             install_owned_hooks(
                 directory, {"pre-commit": _scoped_project_hook_script(self.workspace_root)},
                 previous={"pre-commit": hashlib.sha256(_project_hook_script()).hexdigest()},
+                launcher=shlex.join(hook_launcher_argv()).encode("utf-8"),
             )
         except (HookInstallError, OSError) as error:
             return {"success": False, "message": f"安装钩子失败：{error}"}

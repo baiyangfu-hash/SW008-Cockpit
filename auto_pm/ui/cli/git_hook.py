@@ -185,8 +185,9 @@ def _installed_launcher() -> str:
 
 
 @git_hook_group.command(name="install")
+@click.option("--repair-existing", is_flag=True, help="仅核对并修复原工程已安装的两个受管钩子。")
 @click.pass_context
-def cmd_install(ctx: click.Context) -> None:
+def cmd_install(ctx: click.Context, repair_existing: bool) -> None:
     """安装工作区 Git 提交门禁，保留已有的自定义钩子。"""
     require_runtime_identity_for_workspace(ctx)
     try:
@@ -197,9 +198,16 @@ def cmd_install(ctx: click.Context) -> None:
             "pre-commit": (_WORKTREE + f"{prefix} pre-commit\n").encode("utf-8"),
             "commit-msg": (_WORKTREE + _MESSAGE_FILE + f'{prefix} commit-msg "$MSG_FILE"\n').encode("utf-8"),
         }
-        install_owned_hooks(hooks_dir, scripts, previous=_LEGACY_HOOK_DIGESTS)
+        changed = install_owned_hooks(
+            hooks_dir, scripts, previous=_LEGACY_HOOK_DIGESTS, launcher=launcher.encode("utf-8"),
+            require_existing=repair_existing,
+        )
     except (OSError, HookInstallError, subprocess.TimeoutExpired) as error:
         raise click.ClickException(str(error)) from error
-    console.print("[green]Git 提交门禁已启用。[/green]")
+    if repair_existing:
+        console.print("[green]已将原工作区钩子修复到当前驾驶舱。[/green]" if changed else
+                      "[green]原工作区钩子已指向当前驾驶舱，无需修复。[/green]")
+    else:
+        console.print("[green]Git 提交门禁已启用。[/green]")
     for name in scripts:
         console.print(f"  - {name}: {hooks_dir / name}")

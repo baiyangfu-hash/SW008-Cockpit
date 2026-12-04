@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shlex
 import stat
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
@@ -59,20 +60,50 @@ def hook_contents(path: Path) -> bytes | None:
     return path.read_bytes()
 
 
-def install_owned_hooks(directory: Path, scripts: dict[str, bytes], *, previous: dict[str, str] | None = None) -> None:
+def earlier_portable_hook(original: bytes | None, script: bytes, launcher: bytes) -> bool:
+    """Recognize our exact script with only a former portable installation path changed.
+
+    Compare shell-quoted bytes against the canonical writer. Never execute an old
+    hook or resolve its files; that installation may have already been removed.
+    """
+    if original is None or not launcher or script.count(launcher) != 1:
+        return False
+    before, after = script.split(launcher)
+    if not after or not original.startswith(before) or not original.endswith(after):
+        return False
+    try:
+        command = original[len(before):-len(after)].decode("utf-8")
+        args = shlex.split(command)
+    except (UnicodeError, ValueError):
+        return False
+    if len(args) != 6 or args[1:-1] != ["-I", "-B", "-X", "utf8"]:
+        return False
+    python = PureWindowsPath(args[0])
+    if (not python.is_absolute() or python.name.lower() != "python.exe" or python.parent.name != "runtime"
+            or ".." in python.parts or any(ord(c) < 32 for c in args[0])):
+        return False
+    entry = python.parent.parent / "trial_cli.py"
+    return args[0] == python.as_posix() and args[-1] == entry.as_posix() and command == shlex.join(args)
+
+
+def install_owned_hooks(directory: Path, scripts: dict[str, bytes], *, previous: dict[str, str] | None = None,
+                        launcher: bytes = b"", require_existing: bool = False) -> bool:
     """Preflight both files before publishing. A retry can complete an interrupted installation."""
     previous = previous or {}
     pending = {}
     for name, script in scripts.items():
         target = directory / name
         original = hook_contents(target)
+        if require_existing and original is None:
+            raise HookInstallError(f"未找到完整的驾驶舱工作区钩子（缺少 {name}），未改动。请选择原工作区。")
         if original == script and os.access(target, os.X_OK):
             continue
-        if original is not None and original != script and hashlib.sha256(original).hexdigest() != previous.get(name):
+        if (original is not None and original != script and hashlib.sha256(original).hexdigest() != previous.get(name)
+                and not earlier_portable_hook(original, script, launcher)):
             raise HookInstallError(f"保留现有的 {name} 钩子，内容由其他工具或用户管理：{target}")
         pending[name] = original
     if not pending:
-        return
+        return False
     directory.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=directory, prefix=".auto-pm-install-") as staging:
         for name in pending:
@@ -97,3 +128,4 @@ def install_owned_hooks(directory: Path, scripts: dict[str, bytes], *, previous:
                 os.replace(staged, target)
             else:
                 raise HookInstallError(f"钩子在安装期间发生变化，已保留：{target}")
+    return True

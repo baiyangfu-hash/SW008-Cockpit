@@ -141,3 +141,69 @@ def test_retry_after_partial_install_and_upgrade_only_recognised_content(tmp_pat
     with pytest.raises(HookInstallError):
         install_owned_hooks(directory, scripts, previous=previous)
     assert (directory / "pre-commit").read_bytes() == modified
+
+
+def test_only_original_portable_commands_can_relocate(repo, monkeypatch):
+    import shlex
+    from auto_pm.ui.cli import git_hook
+
+    def launcher(base):
+        return shlex.join([f"{base}/runtime/python.exe", "-I", "-B", "-X", "utf8", f"{base}/trial_cli.py"])
+
+    old = launcher("C:/Former user's trial")
+    new = launcher("E:/New trial")
+    monkeypatch.setattr(git_hook, "_installed_launcher", lambda: old)
+    assert install(repo).exit_code == 0
+    hooks = repo / ".git/hooks"
+    originals = {name: (hooks / name).read_bytes() for name in ("pre-commit", "commit-msg")}
+    monkeypatch.setattr(git_hook, "_installed_launcher", lambda: new)
+    msg = hooks / "commit-msg"
+    custom = originals["commit-msg"].replace(b"-I -B", b"-I -S")
+    msg.write_bytes(custom)
+    assert install(repo).exit_code != 0
+    assert msg.read_bytes() == custom and (hooks / "pre-commit").read_bytes() == originals["pre-commit"]
+    msg.write_bytes(originals["commit-msg"])
+    assert install(repo).exit_code == 0
+    for name, original in originals.items():
+        assert (hooks / name).read_bytes() == original.replace(old.encode(), new.encode())
+
+
+def test_project_repair_identifies_exact_prior_scoped_script(repo, monkeypatch):
+    from auto_pm.application.core import project_service
+
+    def launch_at(root):
+        return [root + "/runtime/python.exe", "-I", "-B", "-X", "utf8", root + "/trial_cli.py"]
+
+    monkeypatch.setattr(project_service, "hook_launcher_argv", lambda: launch_at("C:/Previous"))
+    service = ProjectService(str(repo))
+    assert service.install_git_hooks(str(repo))["success"]
+    hook = repo / ".git/hooks/pre-commit"
+    original = hook.read_bytes()
+    monkeypatch.setattr(project_service, "hook_launcher_argv", lambda: launch_at("E:/New bundle"))
+    assert not service.is_git_hooks_installed(str(repo))
+    assert service.is_git_hooks_installed(str(repo), include_earlier_portable=True)
+    edited = original + b"# personal edit\n"
+    hook.write_bytes(edited)
+    assert not service.is_git_hooks_installed(str(repo), include_earlier_portable=True)
+    assert not service.install_git_hooks(str(repo))["success"] and hook.read_bytes() == edited
+    hook.write_bytes(original)
+    # The authority governing the registered project must still match exactly.
+    assert not ProjectService(str(repo.parent)).install_git_hooks(str(repo))["success"]
+    assert service.install_git_hooks(str(repo))["success"]
+    assert hook.read_bytes() != original and service.is_git_hooks_installed(str(repo))
+
+
+def test_repair_only_leaves_absent_or_incomplete_hook_pairs_intact(repo):
+    hooks = repo / ".git/hooks"
+
+    def repair():
+        return CliRunner().invoke(cli, ["-w", str(repo), "git-hook", "install", "--repair-existing"])
+
+    assert repair().exit_code != 0 and not (hooks / "pre-commit").exists()
+    assert install(repo).exit_code == 0
+    result = repair()
+    assert result.exit_code == 0 and "无需修复" in result.output
+    original = (hooks / "pre-commit").read_bytes()
+    (hooks / "commit-msg").unlink()
+    assert repair().exit_code != 0 and not (hooks / "commit-msg").exists()
+    assert (hooks / "pre-commit").read_bytes() == original
