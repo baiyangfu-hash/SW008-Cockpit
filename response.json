@@ -1,0 +1,12 @@
+{
+  "schema": "sw008-luna-response.v1",
+  "github_run_id": "47310839723",
+  "request_id": "REQ-COCKPIT-CC26D68D195A4B55B9ABB0E4322DC58D",
+  "operation_id": "planning-execute:REQ-COCKPIT-CC26D68D195A4B55B9ABB0E4322DC58D:32255283afa0cfe5093f6056a8c95af28c64f4e9ba50090df12f8e0e7e6af25d",
+  "nonce": "5b3705d2be4bbd1df0fa9e699096e8f4",
+  "model": "gpt-6-luna",
+  "files": {
+    "SW-2099-901_Rehearsal/sample.py": "RESULT = 85\n",
+    "SW-2099-901_Rehearsal/test_sample.py": "from sample import RESULT\n\n\ndef test_sample() -> None:\n    assert RESULT == 85\n"
+  }
+}
