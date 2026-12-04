@@ -2,9 +2,12 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Property, QUrl, Signal, Slot
+from PySide6.QtCore import Property, QObject, QUrl, Signal, Slot
 
-from auto_pm.application.core.local_project_registration import local_registration_available, register_local_folder
+from auto_pm.application.core.local_project_registration import (
+    local_registration_available,
+    register_local_folder,
+)
 from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 

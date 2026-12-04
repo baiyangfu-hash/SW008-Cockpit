@@ -10,13 +10,24 @@ import pytest
 
 import auto_pm
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
-from auto_pm.application.core.local_project_registration import local_registration_available, register_local_folder
+from auto_pm.application.core.local_project_registration import (
+    local_registration_available,
+    register_local_folder,
+)
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.project_service import ProjectService
-from auto_pm.application.core.workspace_context_service import WorkspaceContextError, WorkspaceContextService
+from auto_pm.application.core.workspace_context_service import (
+    WorkspaceContextError,
+    WorkspaceContextService,
+)
 from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_control_root
-from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root, register_personal_workspace
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    enclosing_personal_workspace,
+    personal_state_root,
+    register_personal_workspace,
+)
 
 
 @pytest.fixture
@@ -57,6 +68,10 @@ def test_membership_is_verified_and_never_shared_or_an_execution_authority(studi
     assert ctx.resolve(start_path=second / "drawing.txt").subject_project_id == b.project_id
     assert ctx.resolve(a.project_id, start_path=studio).subject.path == a.project_root
     assert ctx.registered_project_path(b.project_id) == second
+    assert enclosing_personal_workspace(first) == studio
+    with pytest.raises(PersonalWorkspaceError, match="原工作空间"):
+        register_personal_workspace(first)
+    assert personal_state_root(first) is None
     cards = PmCockpitService(str(studio)).snapshot().projects
     assert {c.project_id for c in cards} == {p.project_id for p in ProjectService(str(studio)).list_projects()}
     assert set(studio.rglob("*")) == before and not (studio / REGISTRY).exists()
@@ -89,6 +104,7 @@ def test_replay_and_refuse_reused_number_or_replaced_directory(studio):
     assert "SW-2099-901" not in [p.project_id for p in snapshot.projects]
     assert any("替换" in notice for notice in snapshot.notices)
     assert context.resolve(b_id, start_path=b).subject_project_id == b_id
+    assert context.resolve(start_path=b).subject_project_id == b_id
 
 
 def test_nested_git_or_team_registry_never_converts_into_a_plain_registration(studio):
@@ -106,6 +122,23 @@ def test_nested_git_or_team_registry_never_converts_into_a_plain_registration(st
     with pytest.raises(PersonalWorkspaceError, match="原治理"):
         register_local_folder(studio, target)
     assert personal_state_root(studio) is None
+
+
+def test_existing_independent_ledger_and_overlapping_paths_are_protected(studio):
+    child = studio / "engineering"
+    child.mkdir()
+    protected = child / ".auto-pm" / "continuity.db"
+    protected.parent.mkdir()
+    protected.write_bytes(b"existing synthetic ledger")
+    with pytest.raises(PersonalWorkspaceError, match="旧账本"):
+        register_local_folder(studio, child)
+    assert protected.read_bytes() == b"existing synthetic ledger"
+    ordinary = studio / "other"
+    nested = ordinary / "nested"
+    nested.mkdir(parents=True)
+    register_local_folder(studio, ordinary)
+    with pytest.raises(PersonalWorkspaceError, match="重叠"):
+        register_local_folder(studio, nested)
 
 
 def test_default_daily_gui_registers_without_writing_on_open_and_rebuilds_the_store(studio):

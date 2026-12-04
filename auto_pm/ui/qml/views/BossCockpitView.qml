@@ -400,6 +400,7 @@ Item {
                 items: root.dailyQueue.items || []
                 scope: root.dailyScope
                 onResumeNote: function(note) {
+                    root.clearDailyInput()
                     root.rawNoteId = note.note_id
                     planningObjective.text = note.original_words
                     planningKind.currentIndex = planningKind.indexOfValue((note.kind_hint || "iteration").toLowerCase())

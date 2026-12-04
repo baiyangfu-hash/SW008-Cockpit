@@ -116,7 +116,10 @@ def local_children(root: Path, slot: Path, notices: list[str] | None = None) -> 
 
 def register_local_folder(root: Path, selected: Path) -> WorkspaceProjectMapping:
     """Save one immutable binding outside the project; never create a team registry or approval."""
-    from auto_pm.application.core.studio_state_service import local_registration_change, require_owner_session
+    from auto_pm.application.core.studio_state_service import (
+        local_registration_change,
+        require_owner_session,
+    )
 
     require_owner_session()
     root = root.resolve(strict=True)
