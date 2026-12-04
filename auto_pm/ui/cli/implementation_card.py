@@ -38,7 +38,10 @@ from auto_pm.ui.cli.runtime_identity_guard import (
 
 def _service(ctx: click.Context) -> ImplementationCardService:
     app_ctx: AppContext = ctx.find_root().obj
-    return ImplementationCardService(Path(app_ctx.control_root))
+    service = ImplementationCardService(Path(app_ctx.control_root))
+    if warning := service.legacy_draft_warning():
+        click.echo(warning, err=True)
+    return service
 
 
 def _emit(value: object) -> None:
