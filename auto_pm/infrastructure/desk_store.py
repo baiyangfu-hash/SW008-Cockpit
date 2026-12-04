@@ -52,13 +52,12 @@ class DeskStore(ContinuityStore):
 
     def receive_manual_action(self, mission: Mission, run: RunItem, *, owner: str, token: str, submit: bool) -> RunItem:
         """Manual receipt or submission. Neither event attests an external process start or a passed check."""
-        from auto_pm.application.core.desk_access import DeskCredentialStore
-        actor, _secret = DeskCredentialStore(self.workspace_root).session()
         source, destination = (RunState.RUNNING, RunState.VERIFYING) if submit else (RunState.READY, RunState.RUNNING)
         with self._transaction() as conn:
             current_mission = self._get_mission(conn, mission.mission_id)
             current = self._get_run(conn, run.run_id)
             work = self._get_work(conn, current.work_id)
+            actor = self._require_desk_actor(conn, current_mission, work)
             self._require_lease_in_tx(conn, run_id=run.run_id, owner_id=owner, lease_token=token, expected_epoch=None)
             if (current_mission.state != MissionState.ACTIVE or current_mission.root_work_id != work.work_id
                     or current_mission.authority.decision_id != work.authorization_ref or owner != current.executor_id

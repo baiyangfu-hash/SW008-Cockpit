@@ -3312,10 +3312,12 @@ class ContinuityStore:
 
     def get_execution_intent(self, operation_id: str) -> ExecutionIntent | None:
         """Read the durable intent without deriving state from a Run or worktree."""
-        key = self._execution_intent_key(operation_id)
         with self._read_connection() as conn:
-            row = self._event_by_key(conn, key)
-            return None if row is None else self._execution_intent_from_event(row, operation_id)
+            return self._get_execution_intent(conn, operation_id)
+
+    def _get_execution_intent(self, conn: sqlite3.Connection, operation_id: str) -> ExecutionIntent | None:
+        row = self._event_by_key(conn, self._execution_intent_key(operation_id))
+        return None if row is None else self._execution_intent_from_event(row, operation_id)
 
     def reserve_execution_intent(
         self, intent: ExecutionIntent
@@ -3343,17 +3345,9 @@ class ContinuityStore:
                 work = self._get_work(conn, receipt.work_id)
                 desk_mission = self._desk_mission_of_work(conn, work)
                 if desk_mission is not None:
-                    from auto_pm.application.core.desk_access import (
-                        DeskCredentialStore,
-                        order_run_id,
-                        validate_work_order,
-                    )
+                    from auto_pm.application.core.desk_access import order_run_id
 
-                    try:
-                        actor, _ = DeskCredentialStore(self.workspace_root).session(expected_provider=receipt.executor_id)
-                        validate_work_order(self, desk_mission, work, actor)
-                    except (ValueError, RuntimeError) as error:
-                        raise ContinuityStoreError(str(error)) from error
+                    actor = self._require_desk_actor(conn, desk_mission, work, expected_provider=receipt.executor_id)
                     if (intent.operation_id != f"desk:{desk_mission.mission_id}"
                             or receipt.mission_id != desk_mission.mission_id
                             or receipt.run_id != order_run_id(desk_mission.mission_id)
@@ -4728,18 +4722,10 @@ class ContinuityStore:
             # Alternate CLI and SDK starts must refer to the exact authorized manual dispatch.
             desk_mission = self._desk_mission_of_work(conn, work)
             if desk_mission is not None:
-                from auto_pm.application.core.desk_access import (
-                    DeskCredentialStore,
-                    order_run_id,
-                    validate_work_order,
-                )
+                from auto_pm.application.core.desk_access import order_run_id
 
-                try:
-                    actor, _ = DeskCredentialStore(self.workspace_root).session()
-                    validate_work_order(self, desk_mission, work, actor)
-                except (RuntimeError, ValueError) as error:
-                    raise ContinuityStoreError(str(error)) from error
-                op = self.get_execution_intent("desk:" + desk_mission.mission_id)
+                actor = self._require_desk_actor(conn, desk_mission, work)
+                op = self._get_execution_intent(conn, "desk:" + desk_mission.mission_id)
                 if (op is None or run_id != order_run_id(desk_mission.mission_id) or executor_id != "manual:" + actor
                         or adapter != "manual" or tuple(owned_paths) != work.scope_paths
                         or tuple(declared_dirty_paths) != desk_mission.authority.routing.declared_dirty_paths
@@ -8797,6 +8783,18 @@ class ContinuityStore:
             raise ContinuityStoreError("工单授权对应多个 Mission")
         return self._get_mission(conn, rows[0][0]) if rows else None
 
+    def _require_desk_actor(
+        self, conn: sqlite3.Connection, mission: Mission, work: WorkItem, *, expected_provider: str = "",
+    ) -> str:
+        from auto_pm.application.core.desk_access import DeskCredentialStore, _validate_work_order
+
+        try:
+            actor, _ = DeskCredentialStore._session_in_connection(self.workspace_root, conn, expected_provider=expected_provider)
+            _validate_work_order(lambda work_id: self._get_work(conn, work_id), mission, work, actor)
+        except (ValueError, RuntimeError) as error:
+            raise ContinuityStoreError(str(error)) from error
+        return actor
+
     def _require_original_desk_holder(self, conn: sqlite3.Connection, run_id: str, requested_owner: str) -> None:
         run = self._get_run(conn, run_id)
         mission = self._desk_mission_of_work(conn, self._get_work(conn, run.work_id))
@@ -8804,7 +8802,7 @@ class ContinuityStore:
             from auto_pm.application.core.desk_access import DeskCredentialStore
 
             try:
-                actor, _ = DeskCredentialStore(self.workspace_root).session()
+                actor, _ = DeskCredentialStore._session_in_connection(self.workspace_root, conn)
             except (ValueError, RuntimeError) as error:
                 raise ContinuityStoreError(str(error)) from error
             if requested_owner != run.executor_id or requested_owner != "manual:" + actor:

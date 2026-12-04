@@ -107,6 +107,66 @@ def two_cards(tmp_path, monkeypatch):
     return root, store, pid, a, b, pin, second_pin
 
 
+def test_long_unicode_profile_preserves_worktree_and_ledger(tmp_path, monkeypatch):
+    from auto_pm.application.core.worktree_policy_service import WorktreePolicyService
+    from auto_pm.infrastructure.control_root_guard import require_governed_worktree
+    from auto_pm.infrastructure.git_worktree_path import worktree_add_args
+    from auto_pm.infrastructure.personal_workspace import personal_state_root
+
+    shared = tmp_path / ("工程资料" * 8)
+    root = shared / "合成工程"
+    profile = shared / "个人资料"
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(profile))
+    root.mkdir(parents=True)
+
+    def git(cwd, *args):
+        return subprocess.run(
+            ["git", "-C", str(cwd), *args], check=True, capture_output=True, encoding="utf-8", timeout=30,
+        ).stdout.strip()
+
+    git(root, "init", "-q", "-b", "main")
+    (root / "说明.txt").write_text("synthetic\n", encoding="utf-8")
+    git(root, "add", ".")
+    git(root, "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "start")
+    slot = register_personal_workspace(root)
+    policy = WorktreePolicyService(root)
+    plan = policy.select(run_id="RUN-longpath-test", allow_branch_creation=True, force_isolation=True)
+    target = plan.worktree_path
+    assert len((target / ".git").as_posix().encode("utf-8")) > 220
+    args = worktree_add_args(root, target, ("-b", plan.branch_name), plan.git_head, error_type=RuntimeError)
+    assert len((args[-2] + "/.git").encode("utf-8")) <= 220
+
+    policy.materialize(plan)
+    assert require_governed_worktree(root, target, expected_head=plan.git_head) == target
+    assert personal_state_root(target) == slot
+    assert (target / "说明.txt").read_text(encoding="utf-8") == "synthetic\n"
+    assert git(target, "branch", "--show-current") == plan.branch_name
+    reuse = WorktreePolicyService(target, control_root=root, reuse_isolated_root=True)
+    resumed = reuse.select(run_id="RUN-longpath-test", allow_branch_creation=False)
+    assert reuse.materialize(resumed).worktree_path == target
+    (target / "说明.txt").write_text("worktree edit\n", encoding="utf-8")
+    assert not git(root, "status", "--porcelain")
+    assert (root / "说明.txt").read_text(encoding="utf-8") == "synthetic\n"
+
+
+def test_git_for_windows_handles_distant_private_worktrees():
+    from pathlib import PureWindowsPath
+
+    from auto_pm.infrastructure.git_worktree_path import worktree_add_args
+
+    source = PureWindowsPath("C:/demo")
+    distant = PureWindowsPath("D:/") / ("合成资料" * 20) / "run-123"
+    options = ("-b", "codex/demo")
+    args = worktree_add_args(source, distant, options, "HEAD", error_type=RuntimeError)
+    assert args == (
+        "-c", "core.longpaths=true", "-C", str(distant.parent), "--git-dir=C:/demo/.git",
+        f"--work-tree={source}", "worktree", "add", *options, "--", distant.name, "HEAD",
+    )
+    with pytest.raises(RuntimeError, match="Git for Windows"):
+        worktree_add_args(source / ("合成资料" * 20), distant, options, "HEAD", error_type=RuntimeError)
+
+
 def test_stale_or_different_owner_cannot_change_the_two_cards(two_cards):
     root, store, pid, a, b, pin, second_pin = two_cards
     service = PmCockpitService(root)

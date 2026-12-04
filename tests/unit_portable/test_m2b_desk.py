@@ -1,8 +1,11 @@
 """One real manual order, using disposable local Git, private credentials and CLI/SDK sessions."""
 
+import hashlib
 import json
 import os
+import sqlite3
 import subprocess
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -11,7 +14,7 @@ from click.testing import CliRunner
 from auto_pm.api import CockpitClient
 from auto_pm.application.core.agent_registry import AgentRegistryService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
-from auto_pm.application.core.desk_access import DeskCredentialStore
+from auto_pm.application.core.desk_access import DeskAccessError, DeskCredentialStore
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
 from auto_pm.application.core.worktree_policy_service import (
@@ -20,7 +23,7 @@ from auto_pm.application.core.worktree_policy_service import (
 )
 from auto_pm.contracts.execution_adapter import ExecutionAdapterKind
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant
-from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.continuity_store import AGENT_REGISTRY_DDL, ContinuityStore
 from auto_pm.ui.cli.__main__ import cli
 
 PID = "SW-2099-086"
@@ -34,6 +37,37 @@ def test_old_single_model_card_keeps_original_hash_payload():
                                              "required_worktree_mode": "ISOLATED", "declared_dirty_paths": []}
     with pytest.raises(ValueError):
         PlanningExecutionGrant(adapter="codex", approved_model="model-previous", allowed_providers=("gemini",))
+
+
+def test_locked_session_observes_registration_and_rotation_in_same_transaction(tmp_path, monkeypatch):
+    """A writer sees its own uncommitted revocations; it never snapshots the live WAL sidecars."""
+    for name in list(os.environ):
+        if name.startswith("CODEX_") or name in {"CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "AI_AGENT"}:
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
+    monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL", "synthetic-key")
+    owner = make_key("Owner", PIN, n=1024)
+    monkeypatch.setattr(ApprovalProofService, "committed_studio_owner", lambda self: owner)
+    def forbid_snapshot(*args):
+        raise AssertionError("attempted to snapshot the ledger during a writer transaction")
+    monkeypatch.setattr(ContinuityStore, "_read_connection", forbid_snapshot)
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(AGENT_REGISTRY_DDL)
+        conn.execute("CREATE TABLE desk_provider_credentials(provider TEXT, digest TEXT, owner_key TEXT)")
+        conn.execute("INSERT INTO agent_registry VALUES ('gemini','gemini/','active','owner','now','test','','')")
+        conn.execute("INSERT INTO desk_provider_credentials VALUES ('gemini',?,?)",
+                     (hashlib.sha256(b"synthetic-key").hexdigest(), owner.key_id))
+        def authenticate():
+            return DeskCredentialStore._session_in_connection(tmp_path, conn, expected_provider="gemini")
+        assert conn.in_transaction and authenticate()[0] == "gemini"
+        conn.execute("UPDATE agent_registry SET status='retired'")
+        with pytest.raises(DeskAccessError, match="会话身份"):
+            authenticate()
+        conn.execute("UPDATE agent_registry SET status='active'")
+        conn.execute("UPDATE desk_provider_credentials SET digest='rotated'")
+        with pytest.raises(DeskAccessError, match="访问凭据"):
+            authenticate()
 
 
 def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_path, monkeypatch):
@@ -76,6 +110,26 @@ def test_approved_manual_order_two_providers_original_run_and_real_checks(tmp_pa
     git("commit", "-qm", "Synthetic desk governance")
     store = ContinuityStore(root)
     store.initialize("2026-01-01T00:00:00Z", "fixture")
+    # Windows disallows raw SHM snapshot reads while this same process holds a SQLite writer lock.
+    original_transaction = ContinuityStore._sqlite_transaction
+    original_snapshot = ContinuityStore._acquire_read_snapshot
+    desk_writers = set()
+    @contextmanager
+    def observe_transaction(store, caller):
+        with original_transaction(store, caller) as connection:
+            if caller not in {"reserve_execution_intent", "create_run", "receive_manual_action"}:
+                yield connection
+                return
+            desk_writers.add(store.workspace_root)
+            try:
+                yield connection
+            finally:
+                desk_writers.remove(store.workspace_root)
+    def check_snapshot(store, path):
+        assert store.workspace_root not in desk_writers, "writer tried to snapshot its own ledger"
+        return original_snapshot(store, path)
+    monkeypatch.setattr(ContinuityStore, "_sqlite_transaction", observe_transaction)
+    monkeypatch.setattr(ContinuityStore, "_acquire_read_snapshot", check_snapshot)
     AgentRegistryService(root).register("gemini")
     credentials = {}
     for provider in ("gemini", "claude"):

@@ -6,12 +6,23 @@ import hashlib
 import hmac
 import os
 import secrets
+import sqlite3
+from collections.abc import Callable
 from pathlib import Path
 
-from auto_pm.application.core.agent_registry import registered_roster, use_ledger_roster
-from auto_pm.application.core.agent_worktree_service import BUILTIN_ROSTER, caller_agent
+from auto_pm.application.core.agent_registry import (
+    AgentRegistryStore,
+    name_problem,
+    registered_roster,
+    use_ledger_roster,
+)
+from auto_pm.application.core.agent_worktree_service import (
+    BUILTIN_ROSTER,
+    _caller_agent_from_roster,
+)
 from auto_pm.application.core.approval_proof_service import ApprovalProof, ApprovalProofService
 from auto_pm.application.core.studio_state_service import require_owner_session
+from auto_pm.contracts.continuity import WorkItem
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 
@@ -62,10 +73,17 @@ class DeskCredentialStore(ContinuityStore):
             raise
 
     def session(self, *, expected_provider: str = "") -> tuple[str, str]:
-        root = self.workspace_root
-        use_ledger_roster(root)
-        actor = caller_agent()
-        if actor not in {**BUILTIN_ROSTER, **registered_roster(root)} or (expected_provider and actor != expected_provider):
+        use_ledger_roster(self.workspace_root)
+        with self._read_connection() as conn:
+            return self._session_in_connection(self.workspace_root, conn, expected_provider=expected_provider)
+
+    @classmethod
+    def _session_in_connection(cls, root: Path, conn: sqlite3.Connection, *, expected_provider: str = "") -> tuple[str, str]:
+        """Use the validated snapshot or the writer's own transaction for both registration and credential."""
+        registered = AgentRegistryStore._list_in_connection(conn)
+        roster = set(BUILTIN_ROSTER) | {item.name for item in registered if not name_problem(item.name)}
+        actor = _caller_agent_from_roster(roster)
+        if actor not in roster or (expected_provider and actor != expected_provider):
             raise DeskAccessError("会话身份未登记、相互冲突或与主办不符")
         # Never return a credential in the JSON protocol, as a command argument, or in a log.
         secret = os.environ.get("AUTO_PM_DESK_CREDENTIAL", "")
@@ -81,11 +99,10 @@ class DeskCredentialStore(ContinuityStore):
         if not secret or len(secret) > 256 or not secret.isascii():
             raise DeskAccessError("缺少该工作室签发的主办访问凭据")
         owner = ApprovalProofService(root).committed_studio_owner()
-        with self._read_connection() as conn:
-            row = None
-            if self._table_exists(conn, "desk_provider_credentials"):
-                row = conn.execute("SELECT digest,owner_key FROM desk_provider_credentials WHERE provider=?",
-                                   (actor,)).fetchone()
+        row = None
+        if cls._table_exists(conn, "desk_provider_credentials"):
+            row = conn.execute("SELECT digest,owner_key FROM desk_provider_credentials WHERE provider=?",
+                               (actor,)).fetchone()
         digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
         if row is None or row["owner_key"] != owner.key_id or not hmac.compare_digest(digest, row["digest"]):
             raise DeskAccessError("主办访问凭据无效或已轮换")
@@ -98,6 +115,10 @@ def order_run_id(mission_id: str) -> str:
 
 
 def validate_work_order(store: ContinuityStore, mission, work, actor: str, *, check_dependencies: bool = True):
+    _validate_work_order(store.get_work, mission, work, actor, check_dependencies=check_dependencies)
+
+
+def _validate_work_order(get_work: Callable[[str], WorkItem], mission, work, actor: str, *, check_dependencies: bool = True):
     from datetime import UTC, datetime
 
     from auto_pm.contracts.continuity import WorkState
@@ -117,6 +138,6 @@ def validate_work_order(store: ContinuityStore, mission, work, actor: str, *, ch
         if mission.state != MissionState.ACTIVE or mission.root_work_id != work.work_id:
             raise DeskAccessError("该工单尚未取得负责人指定的当前焦点")
         for dep_id in routing.prerequisite_work_ids:
-            dep = store.get_work(dep_id)
+            dep = get_work(dep_id)
             if dep.subject_project_id != mission.subject_project_id or dep.state != WorkState.CLOSED:
                 raise DeskAccessError(f"前置 Work {dep_id} 尚未在本工程收口")
