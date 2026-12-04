@@ -130,3 +130,36 @@ def test_backup_export_allowed_for_known_format_but_restore_refused_under_higher
         service.restore(newer)
     with closing(sqlite3.connect(ledger.db_path)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (MIN_WRITER,)
+
+
+def test_wal_conversion_times_out_then_rechecks_new_writer_floor(ledger, monkeypatch):
+    from auto_pm.infrastructure import continuity_store
+
+    edit(ledger.db_path, "PRAGMA journal_mode=DELETE")
+    monkeypatch.setattr(continuity_store, "_WRITE_LOCK_TIMEOUT_SECONDS", 0.15)
+    with closing(sqlite3.connect(ledger.db_path)) as competing:
+        competing.execute("BEGIN IMMEDIATE")
+        competing.execute("PRAGMA user_version=5000000")
+        with pytest.raises(continuity_store.ContinuityStoreError, match="等待账本启用 WAL 超时"):
+            ledger.create_planning_draft(draft("REQ-LOCKED-WRITER"))
+        competing.commit()
+
+    original = ledger.db_path.read_bytes()
+    with pytest.raises(ContinuityStoreSchemaError, match="较新"):
+        ledger.create_planning_draft(draft("REQ-LOCKED-WRITER"))
+    assert ledger.db_path.read_bytes() == original
+
+
+def test_existing_wal_allows_a_writer_while_original_reader_holds_its_snapshot(ledger, monkeypatch):
+    from auto_pm.infrastructure import continuity_store
+
+    monkeypatch.setattr(continuity_store, "_WRITE_LOCK_TIMEOUT_SECONDS", 0.2)
+    with closing(sqlite3.connect(ledger.db_path)) as reader:
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        reader.execute("BEGIN")
+        count = reader.execute("SELECT count(*) FROM events").fetchone()[0]
+        ledger.create_planning_draft(draft("REQ-DURING-READ"))
+        assert reader.execute("SELECT count(*) FROM events").fetchone()[0] == count
+    assert {row.draft.request_id for row in ledger.list_planning_drafts("SW-2099-001")} == {
+        "REQ-DATABASE-OLD", "REQ-DURING-READ",
+    }

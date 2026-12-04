@@ -7,6 +7,7 @@ import os
 import sqlite3
 import stat
 import tempfile
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -36,6 +37,41 @@ def _checked_file(path: Path) -> None:
 
 
 def _database(slot: Path, *, create: bool) -> Path | None:
+    if os.name != "posix" or os.path.lexists(slot / "studio-state-established"):
+        return _open_database_path(slot, create=create)
+
+    # POSIX link() publishes without replacing anyone else's file. Until the initializer
+    # unlinks its private staging name the database briefly has two links. Serialize this
+    # markerless phase on the directory inode; established journals need no extra lock.
+    import fcntl
+
+    require_safe_workspace_path(Path(slot.anchor), slot, label="工作室状态目录")
+    if create:
+        slot.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        descriptor = os.open(slot, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise StudioStateError("工作室状态仍在初始化，请稍后重新打开。") from None
+                time.sleep(0.01)
+        if not os.path.samestat(os.fstat(descriptor), slot.lstat()):
+            raise StudioStateError("工作室状态目录在初始化期间发生变化。")
+        return _open_database_path(slot, create=create)
+    finally:
+        os.close(descriptor)
+
+
+def _open_database_path(slot: Path, *, create: bool) -> Path | None:
     path = slot / "studio-state.sqlite"
     marker = slot / "studio-state-established"
     for file in (
@@ -45,10 +81,13 @@ def _database(slot: Path, *, create: bool) -> Path | None:
     ):
         _checked_file(file)
     if not path.exists():
-        if marker.exists():
+        if marker.exists() and not path.exists():
             raise StudioStateError("原工作室状态记录缺失，请核对原工作区备份。")
         if not create:
-            return None
+            if not path.exists():
+                return None
+            _checked_file(path)
+            return path
         slot.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=slot, prefix=".studio-") as staging:
             staged = Path(staging) / "journal"
@@ -69,16 +108,22 @@ def _database(slot: Path, *, create: bool) -> Path | None:
                     staged.unlink()
             except FileExistsError:
                 pass
+        _checked_file(path)  # A competing publisher must satisfy the same file checks.
     if not marker.exists():
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as inspect:
             if create:
                 require_writer(inspect, StudioStateError)
                 if inspect.execute("PRAGMA application_id").fetchone()[0] not in (0, STUDIO_FORMAT):
                     raise StudioStateError("工作室记录格式无法识别，请保留原数据并改用兼容版本。")
-            if inspect.execute("SELECT 1 FROM events LIMIT 1").fetchone():
+            if inspect.execute("SELECT workspace FROM identity").fetchall() != [(os.path.normcase(str(slot)),)]:
+                raise StudioStateError("工作室状态记录与当前工作区身份不符。")
+            if inspect.execute("SELECT 1 FROM events LIMIT 1").fetchone() and not marker.exists():
                 raise StudioStateError("已使用过的工作室缺少身份标记，请先核对原记录。")
         if create:
-            marker.touch(mode=0o600, exist_ok=True)
+            try:
+                marker.touch(mode=0o600, exist_ok=False)
+            except FileExistsError:
+                _checked_file(marker)
     return path
 
 

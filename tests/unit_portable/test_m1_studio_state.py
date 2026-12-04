@@ -1,6 +1,7 @@
 """Synthetic owner keys, disposable Git checkouts, and independent private studio journals."""
 
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -398,3 +399,149 @@ def test_dirty_team_roster_uses_original_project_only_for_owner_restrictions(wor
         action((root, member), "resume")
     git(root, "add", REGISTRY.as_posix())
     assert action((root, member), "resume")["mode"] == "ACTIVE"
+
+
+def _hold_journal_publication(slot, linked, proceed):
+    import os
+    from auto_pm.infrastructure.studio_journal import append, initial, journal
+
+    operation = "rename" if os.name == "nt" else "link"
+    publish = getattr(os, operation)
+
+    def held_publication(source, destination, **kwargs):
+        publish(source, destination, **kwargs)
+        if destination.name == "studio-state.sqlite":
+            linked.set()
+            assert proceed.wait(45)
+
+    setattr(os, operation, held_publication)
+    with journal(slot, write=True) as conn:
+        append(conn, {"action": "creator", "state": initial()})
+
+
+def _open_during_publication(slot, started, result):
+    from auto_pm.infrastructure.studio_journal import StudioStateError, journal
+
+    started.set()
+    try:
+        with journal(slot, create=False) as conn:
+            assert conn is not None
+            result.send(conn.execute("SELECT workspace FROM identity").fetchone()[0] == os.path.normcase(str(slot)))
+    except StudioStateError as error:
+        result.send(str(error))
+    finally:
+        result.close()
+
+
+def test_reader_observes_only_completed_native_journal_publication(tmp_path, monkeypatch):
+    import importlib
+    import multiprocessing
+    from pathlib import Path
+
+    # The installed harness flattens this suite into its own directory and uses pytest's
+    # importlib mode. A spawned Windows child must get an independently importable module name.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    workers = importlib.import_module("test_m1_studio_state")
+    context = multiprocessing.get_context("spawn")
+    linked, proceed, started = (context.Event() for _ in range(3))
+    receive, send = context.Pipe(duplex=False)
+    slot = tmp_path / "private state"
+    creator = context.Process(target=workers._hold_journal_publication, args=(slot, linked, proceed))
+    reader = context.Process(target=workers._open_during_publication, args=(slot, started, send))
+    creator.start()
+    try:
+        assert linked.wait(30)
+        assert (slot / "studio-state.sqlite").stat().st_nlink == (1 if os.name == "nt" else 2)
+        reader.start()
+        assert started.wait(30)
+        if os.name == "nt":
+            assert receive.poll(15), "Windows atomic rename should expose a complete SQLite journal"
+        else:
+            assert not receive.poll(0.2), "Reader returned before the publisher removed its staging link"
+    finally:
+        proceed.set()
+        creator.join(20)
+        if reader.pid is not None:
+            reader.join(20)
+        send.close()
+    assert creator.exitcode == reader.exitcode == 0
+    assert receive.poll(1) and receive.recv() is True
+    receive.close()
+    assert (slot / "studio-state.sqlite").stat().st_nlink == 1
+
+
+def _concurrent_studio_writer(root, number, rounds, start):
+    from auto_pm.infrastructure.studio_journal import append, initial, journal
+
+    for index in range(rounds):
+        start.wait(30)
+        with journal(root / str(index), write=True) as conn:
+            append(conn, {"action": f"writer-{number}", "state": initial()})
+
+
+def test_concurrent_first_journal_writes_preserve_all_receipts(tmp_path, monkeypatch):
+    import importlib
+    import multiprocessing
+    from pathlib import Path
+    from auto_pm.infrastructure.studio_journal import journal, records
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parent))
+    worker_module = importlib.import_module("test_m1_studio_state")
+    context = multiprocessing.get_context("spawn")
+    count, rounds = 4, 10
+    start = context.Barrier(count)
+    workers = [context.Process(target=worker_module._concurrent_studio_writer, args=(tmp_path, number, rounds, start))
+               for number in range(count)]
+    for worker in workers:
+        worker.start()
+    try:
+        for worker in workers:
+            worker.join(60)
+        assert all(worker.exitcode == 0 for worker in workers)
+    finally:
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(5)
+    for index in range(rounds):
+        with journal(tmp_path / str(index), create=False) as conn:
+            assert sorted(row["action"] for row in records(conn)) == [f"writer-{number}" for number in range(count)]
+
+
+@pytest.mark.parametrize("established", [False, True])
+def test_persistent_database_hard_link_is_refused_before_any_write(tmp_path, established):
+    import os
+    from auto_pm.infrastructure.studio_journal import journal
+
+    slot = tmp_path / "state"
+    with journal(slot):
+        pass
+    marker = slot / "studio-state-established"
+    if not established:
+        marker.unlink()
+    database = slot / "studio-state.sqlite"
+    mirror = tmp_path / "foreign copy"
+    os.link(database, mirror)
+    saved = mirror.read_bytes()
+    with pytest.raises(StudioStateError, match="唯一链接"):
+        with journal(slot, write=True):
+            pytest.fail("A multiply linked database was opened")
+    assert mirror.read_bytes() == saved and database.stat().st_nlink == 2
+    assert marker.exists() == established
+
+
+def test_markerless_foreign_journal_never_acquires_local_identity_marker(tmp_path):
+    from auto_pm.infrastructure.studio_journal import journal
+
+    source, candidate = tmp_path / "source", tmp_path / "another studio"
+    with journal(source):
+        pass
+    candidate.mkdir()
+    foreign = candidate / "studio-state.sqlite"
+    shutil.copyfile(source / "studio-state.sqlite", foreign)
+    original = foreign.read_bytes()
+    with pytest.raises(StudioStateError, match="身份不符"):
+        with journal(candidate, write=True):
+            pytest.fail("Foreign studio journal was accepted")
+    assert not (candidate / "studio-state-established").exists()
+    assert foreign.read_bytes() == original

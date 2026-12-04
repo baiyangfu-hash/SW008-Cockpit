@@ -1399,23 +1399,53 @@ class ContinuityStore:
             raise ContinuityStoreSchemaError("账本格式不受本次写入支持。请保留原数据并使用兼容版本。")
         return required
 
+    def _open_wal_writer(self, db_path: Path, *, initializing: bool) -> sqlite3.Connection:
+        """Serialize the first WAL conversion and return an ordinary, shared-mode connection."""
+        deadline = time.monotonic() + _WRITE_LOCK_TIMEOUT_SECONDS
+        while True:
+            conn = sqlite3.connect(db_path, timeout=0)
+            ready = False
+            busy = False
+            try:
+                self._validated_db_path()
+                if conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                    conn.execute(f"PRAGMA busy_timeout={int(_WRITE_LOCK_TIMEOUT_SECONDS * 1000)}")
+                    ready = True
+                    return conn
+                # WAL cannot be enabled inside a transaction. EXCLUSIVE locking_mode
+                # keeps the same file lock after COMMIT until this setup connection closes.
+                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+                conn.execute("BEGIN EXCLUSIVE")
+                self._require_write_format(conn, initializing=initializing)
+                conn.commit()
+                mode, = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                if mode != "wal":
+                    raise ContinuityStoreError("无法为账本启用 WAL，已停止写入。")
+            except sqlite3.OperationalError as error:
+                if (getattr(error, "sqlite_errorcode", 0) & 0xff) != sqlite3.SQLITE_BUSY:
+                    raise
+                busy = True
+            finally:
+                if not ready:
+                    conn.close()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ContinuityStoreError("等待账本启用 WAL 超时，其他连接仍在占用账本，请稍后重试。")
+            if busy:
+                time.sleep(min(0.025, remaining))
+
     @contextmanager
     def _sqlite_transaction(self, caller: str, *, initializing: bool) -> Iterator[sqlite3.Connection]:
         db_path = self._validated_db_path()
         if not db_path.exists():
             self._new_personal_ledger()
-        conn = sqlite3.connect(db_path, timeout=_WRITE_LOCK_TIMEOUT_SECONDS)
-        conn.row_factory = sqlite3.Row
         asked = time.monotonic()
+        conn = self._open_wal_writer(db_path, initializing=initializing)
+        conn.row_factory = sqlite3.Row
         acquired: float | None = None
         try:
             self._validated_db_path()
-            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
-                # Changing a foreign DELETE-mode file to WAL would change its bytes even on refusal.
-                self._require_write_format(conn, initializing=initializing)
-                conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute(f"PRAGMA busy_timeout={int(_WRITE_LOCK_TIMEOUT_SECONDS * 1000)}")
             conn.execute("BEGIN IMMEDIATE")
             acquired = time.monotonic()
             required = self._require_write_format(conn, initializing=initializing)
