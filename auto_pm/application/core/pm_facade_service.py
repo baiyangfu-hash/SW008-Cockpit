@@ -122,6 +122,7 @@ from auto_pm.domain.spec.core.vault import (
     validate_vault_document,
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
     is_plain_personal_workspace,
@@ -1584,8 +1585,9 @@ class PmFacadeService:
                     capture_output=True,
                     check=False,
                     timeout=60,
+                    env=clean_git_environment(),
                 )
-                if done.returncode != 0:
+                if done.returncode != 0 or done.stderr.strip():
                     return None
                 # Strict on purpose: a path that does not decode would otherwise become a different string and could slip past the
                 # protected-path comparison; "Git cannot say" (None) is the fail-closed answer.

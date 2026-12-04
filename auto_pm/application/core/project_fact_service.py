@@ -227,7 +227,9 @@ class ProjectFactService:
         )
 
     def _run_git(self, *args: str) -> subprocess.CompletedProcess[str]:
-        environment = os.environ.copy()
+        from auto_pm.infrastructure.control_root_guard import clean_git_environment
+
+        environment = clean_git_environment()
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         try:
             # Bytes in, strict decode here: with text=True on Windows the reader thread swallows a decode error
@@ -248,6 +250,8 @@ class ProjectFactService:
             stderr = (raw.stderr or b"").decode("utf-8")
         except UnicodeDecodeError as error:
             raise ProjectFactError(f"Git 输出不是合法 UTF-8，无法建立可信事实包: {error}") from error
+        if raw.returncode == 0 and stderr.strip():
+            raise ProjectFactError(f"Git 只读查询返回诊断，无法建立可信事实包: {stderr.strip()}")
         return subprocess.CompletedProcess(raw.args, raw.returncode, stdout, stderr)
 
     def _find_pm_session(self, project_path: Path, project_id: str) -> Path:

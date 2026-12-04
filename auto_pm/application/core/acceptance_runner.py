@@ -29,6 +29,7 @@ from auto_pm.contracts.acceptance_command import (
 )
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths
 from auto_pm.infrastructure.job_environment import without_credentials
 from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.infrastructure.studio_guard import studio_write
@@ -138,6 +139,7 @@ def execution_environment(base: Mapping[str, str] | None = None) -> dict[str, st
     env[f"GIT_CONFIG_KEY_{count}"] = "core.quotePath"
     env[f"GIT_CONFIG_VALUE_{count}"] = "false"
     env["GIT_CONFIG_COUNT"] = str(count + 1)
+    enable_windows_git_longpaths(env)
     return env
 
 

@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import ntpath
 import posixpath
 from pathlib import PurePath, PureWindowsPath
+
+
+def compact_run_station_name(slug: str) -> str:
+    """The tilde reserves this directory form; a branch or ordinary Run slug cannot contain it."""
+    digest = hashlib.sha256(slug.encode("utf-8")).digest()[:8]
+    return "~" + base64.b32encode(digest).decode("ascii").rstrip("=").lower()
+
+
+def fits_windows_git_discovery(root: PurePath, target: PurePath) -> bool:
+    """Git for Windows must read the linked marker and its admin files before loading core.longpaths."""
+    if not isinstance(target, PureWindowsPath):
+        return True
+    discovery = (target / ".git", root / ".git" / "worktrees" / target.name / "commondir")
+    return all(len(str(path).encode("utf-16-le")) // 2 < 260 for path in discovery)
 
 
 def _shortest(path: PurePath, start: PurePath) -> str:
@@ -32,6 +48,11 @@ def worktree_add_args(
     operand = _shortest(target, root)
     prefix: tuple[str, ...] = ()
     if isinstance(target, PureWindowsPath):
+        if not fits_windows_git_discovery(root, target):
+            raise error_type(
+                "Git for Windows 启动时无法读取这个深度的工位 .git 或管理目录。"
+                "请保留已有工位和账本，为新的工程选择较短的检出和个人数据路径。"
+            )
         prefix = ("-c", "core.longpaths=true")
         if len((operand + "/.git").encode("utf-8")) > 220:
             # A distant private profile or another drive can have a long target

@@ -31,6 +31,62 @@ PROJECT = PID + "_Fixture"
 PIN = "desk-synthetic-owner-2099"
 
 
+def test_deep_tracked_path_is_visible_to_git_facts_and_verification(tmp_path, monkeypatch):
+    """The same tracked file must be seen by every check after checkout on Windows."""
+    from auto_pm.application.core.acceptance_runner import execution_environment
+    from auto_pm.application.core.evidence_collection_service import EvidenceCollectionService
+    from auto_pm.application.core.gate_run_service import child_environment
+    from auto_pm.application.core.project_fact_service import ProjectFactService
+    from auto_pm.infrastructure.control_root_guard import governed_worktree_snapshot
+    from auto_pm.infrastructure.git_timeout import run_git_bounded
+
+    # A green run should not depend on setup-python or the runner enabling long paths.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.longpaths")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    root = tmp_path / "长目录"
+    root.mkdir()
+    def git(*args):
+        return run_git_bounded(["git", "-C", str(root), *args], default_timeout=15, error_cls=RuntimeError,
+                               where=root, check=True, capture_output=True).stdout
+    git("init", "--quiet")
+    config = root / ".git/config"
+    initial_config = config.read_bytes()
+    part = "synthetic-folder-" + "X" * 28
+    path = root.joinpath(*([part] * 6), "工程记录.txt")
+    assert len(str(path)) > 260
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"baseline\n")
+    git("add", "--", path.relative_to(root).as_posix())
+    git("-c", "user.name=Synthetic", "-c", "user.email=example@example.invalid", "commit", "-qm", "Fixture")
+    path.write_bytes(b"candidate\n")
+    relative = path.relative_to(root).as_posix()
+    assert tuple(governed_worktree_snapshot(root, root)[2]) == (relative,)
+    assert EvidenceCollectionService._git_output(root, "diff", "--name-only", "-z").rstrip("\0") == relative
+    project = ProjectFactService(str(root))
+    assert len(project._collect_git_fact().status) == 1
+    for env in (execution_environment(), child_environment()):
+        result = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "-z"], env=env, capture_output=True)
+        assert result.returncode == 0 and not result.stderr.strip(), result.stderr
+        assert result.stdout == relative.encode() + b"\0"
+        if os.name == "nt":
+            assert subprocess.check_output(["git", "-C", str(root), "config", "--bool", "--get", "core.longpaths"],
+                                           env=env).strip() == b"true"
+    assert config.read_bytes() == initial_config
+    assert os.environ["GIT_CONFIG_VALUE_0"] == "false"
+
+
+def test_git_status_with_diagnostics_is_not_a_clean_fact(tmp_path, monkeypatch):
+    from auto_pm.application.core import project_fact_service
+
+    def incomplete_status(*args, **kwargs):
+        return subprocess.CompletedProcess(args, 0, stdout=b"", stderr=b"tracked.txt: Filename too long\n")
+    reader = project_fact_service.ProjectFactService(str(tmp_path))
+    monkeypatch.setattr(project_fact_service.subprocess, "run", incomplete_status)
+    with pytest.raises(project_fact_service.ProjectFactError, match="Filename too long"):
+        reader._run_git("status", "--porcelain")
+
+
 def test_old_single_model_card_keeps_original_hash_payload():
     grant = PlanningExecutionGrant(adapter=ExecutionAdapterKind.CODEX, approved_model="model-previous")
     assert grant.model_dump(mode="json") == {"adapter": "codex", "approved_model": "model-previous",

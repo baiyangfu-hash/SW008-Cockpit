@@ -129,6 +129,11 @@ def test_long_unicode_profile_preserves_worktree_and_ledger(tmp_path, monkeypatc
     (root / "说明.txt").write_text("synthetic\n", encoding="utf-8")
     git(root, "add", ".")
     git(root, "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid", "commit", "-qm", "start")
+    hook_log = tmp_path / "post-checkout.log"
+    monkeypatch.setenv("SW008_SYNTHETIC_HOOK_LOG", hook_log.as_posix())
+    hook = root / ".git" / "hooks" / "post-checkout"
+    hook.write_bytes(b'#!/bin/sh\nprintf "%s %s %s\\n" "$1" "$2" "$3" >> "$SW008_SYNTHETIC_HOOK_LOG"\n')
+    hook.chmod(0o755)
     slot = register_personal_workspace(root)
     policy = WorktreePolicyService(root)
     plan = policy.select(run_id="RUN-longpath-test", allow_branch_creation=True, force_isolation=True)
@@ -138,6 +143,7 @@ def test_long_unicode_profile_preserves_worktree_and_ledger(tmp_path, monkeypatc
     assert len((args[-2] + "/.git").encode("utf-8")) <= 220
 
     policy.materialize(plan)
+    assert hook_log.read_text(encoding="utf-8").splitlines() == ["0" * len(plan.git_head) + " " + plan.git_head + " 1"]
     assert require_governed_worktree(root, target, expected_head=plan.git_head) == target
     assert personal_state_root(target) == slot
     assert (target / "说明.txt").read_text(encoding="utf-8") == "synthetic\n"
@@ -145,6 +151,7 @@ def test_long_unicode_profile_preserves_worktree_and_ledger(tmp_path, monkeypatc
     reuse = WorktreePolicyService(target, control_root=root, reuse_isolated_root=True)
     resumed = reuse.select(run_id="RUN-longpath-test", allow_branch_creation=False)
     assert reuse.materialize(resumed).worktree_path == target
+    assert len(hook_log.read_text(encoding="utf-8").splitlines()) == 1
     (target / "说明.txt").write_text("worktree edit\n", encoding="utf-8")
     assert not git(root, "status", "--porcelain")
     assert (root / "说明.txt").read_text(encoding="utf-8") == "synthetic\n"
@@ -165,6 +172,70 @@ def test_git_for_windows_handles_distant_private_worktrees():
     )
     with pytest.raises(RuntimeError, match="Git for Windows"):
         worktree_add_args(source / ("合成资料" * 20), distant, options, "HEAD", error_type=RuntimeError)
+
+
+def test_windows_discovery_counts_utf16_units_and_refuses_an_unusable_private_cabinet():
+    from pathlib import PureWindowsPath
+
+    from auto_pm.infrastructure.git_worktree_path import (
+        compact_run_station_name,
+        fits_windows_git_discovery,
+        worktree_add_args,
+    )
+
+    source = PureWindowsPath("C:/synthetic")
+    # Non-BMP characters occupy two UTF-16 code units in the native Windows pathname.
+    cabinet = source / ("目录🚦" * 55)
+    slug = "run-plan-0123456789abcdef"
+    target = cabinet / slug
+    assert not fits_windows_git_discovery(source, target)
+    compact = cabinet / compact_run_station_name(slug)
+    assert fits_windows_git_discovery(source, compact)
+    with pytest.raises(RuntimeError, match="启动时"):
+        worktree_add_args(source, cabinet / "too-deep" / compact.name, ("-b", "demo"), "HEAD", error_type=RuntimeError)
+
+
+def test_compact_run_checks_its_original_receipt_and_preserves_occupied_directories(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from auto_pm.application.core import agent_worktree_service as agents, worktree_policy_service as policy_module
+    from auto_pm.infrastructure.git_worktree_path import compact_run_station_name
+
+    # Activate the Windows discovery boundary on other platforms as well; Git and disk operations stay real.
+    monkeypatch.setattr(policy_module, "fits_windows_git_discovery", lambda root, target: target.name.startswith("~"))
+    root = tmp_path / "synthetic"
+    root.mkdir()
+    subprocess.run(["git", "-C", str(root), "init", "-qb", "main"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "baseline", "--allow-empty"], check=True, capture_output=True)
+    policy = policy_module.WorktreePolicyService(root)
+    run_id = "RUN-PLAN-0123456789ABCDEF"
+    def select():
+        return policy.select(run_id=run_id, allow_branch_creation=True, force_isolation=True)
+
+    selected = select()
+    assert selected.worktree_path.name == compact_run_station_name(run_id.lower())
+    assert selected.branch_name == "codex/" + run_id.lower()
+    legacy = selected.worktree_path.with_name(run_id.lower())
+    legacy.mkdir(parents=True)
+    (legacy / "original.txt").write_text("kept")
+    with pytest.raises(policy_module.WorktreePolicyError, match="已存在"):
+        select()
+    assert (legacy / "original.txt").read_text() == "kept"
+    legacy.rename(legacy.with_name("archived-by-synthetic-owner"))
+    policy.materialize(selected)
+    with pytest.raises(policy_module.WorktreePolicyError, match="已存在"):
+        select()
+
+    state = Mock(return_value="RUNNING")
+    stations = agents.AgentWorktreeService(root, run_state=state)
+    monkeypatch.setattr(agents, "caller_agent", lambda: "")
+    station = stations._inspect(selected.worktree_path, registered=True, branch=selected.branch_name, head=selected.git_head)
+    assert station.kind == "run-plan" and not stations._sweep_verdict(station, None).remove
+    state.assert_called_once_with(run_id)
+    assert not stations._sweep_verdict(replace(station, branch="codex/run-other"), None).remove
+    state.assert_called_once()
 
 
 def test_stale_or_different_owner_cannot_change_the_two_cards(two_cards):

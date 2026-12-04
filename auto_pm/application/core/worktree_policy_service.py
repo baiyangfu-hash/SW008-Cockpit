@@ -18,7 +18,11 @@ from auto_pm.infrastructure.control_root_guard import (
     require_governed_worktree,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
-from auto_pm.infrastructure.git_worktree_path import worktree_add_args
+from auto_pm.infrastructure.git_worktree_path import (
+    compact_run_station_name,
+    fits_windows_git_discovery,
+    worktree_add_args,
+)
 from auto_pm.infrastructure.studio_guard import studio_action
 
 
@@ -223,8 +227,14 @@ class WorktreePolicyService:
             raise WorktreePolicyError(str(error)) from error
 
     def _target_path(self, run_id: str) -> Path:
-        target = self._worktree_root() / self._slug(run_id)
+        directory = self._worktree_root()
+        slug = self._slug(run_id)
+        target = directory / slug
         self._validate_target_path(target)
+        if not fits_windows_git_discovery(self._root, target) and not os.path.lexists(target):
+            # Only a new Run may select a compact leaf; persisted receipt paths and existing stations keep their identity.
+            target = directory / compact_run_station_name(slug)
+            self._validate_target_path(target)
         return target
 
     def _worktree_root(self) -> Path:

@@ -39,7 +39,7 @@ from auto_pm.infrastructure.control_root_guard import (
     require_control_root,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
-from auto_pm.infrastructure.git_worktree_path import worktree_add_args
+from auto_pm.infrastructure.git_worktree_path import compact_run_station_name, worktree_add_args
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
@@ -1402,6 +1402,11 @@ class AgentWorktreeService:
             return SweepItem(target, station.kind, False, refusal)
         if station.kind == "run-plan":
             run_id = station.name.upper()
+            if station.name.startswith("~"):
+                prefix, _, slug = station.branch.partition("/")
+                if prefix != "codex" or not slug.startswith("run-") or compact_run_station_name(slug) != station.name:
+                    return SweepItem(target, "run-plan", False, "无法从登记分支确认这个短目录的原 Run，保留")
+                run_id = slug.upper()
             try:
                 state = self._run_state(run_id)
             except Exception as error:  # noqa: BLE001 - a ledger read failure keeps the worktree
@@ -2108,7 +2113,7 @@ def _posix_alive(pid: int) -> bool:
 def _kind(name: str) -> str:
     if base_agent(name):
         return "agent"
-    if RUN_PLAN_NAME.match(name):
+    if RUN_PLAN_NAME.match(name) or re.fullmatch(r"~[a-z2-7]{13}", name.lower()):
         return "run-plan"
     return "other"
 
