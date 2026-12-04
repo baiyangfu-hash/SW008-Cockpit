@@ -20,6 +20,9 @@ M1_SUITES = (
 
 M2_SUITES = (
     "test_m2a_tracks", "test_m2a_triage", "test_m2a_register", "test_m2a_daily", "test_m2a_workbench",
+    "test_m2b_desk", "test_m2b_focus", "test_m2b_specs", "test_m2_desk_handoff",
+    "test_spec_vault", "test_spec_vault_cli", "test_spec_vault_consumers",
+    "test_project_spec_snapshot", "test_spec_coverage_report",
 )
 
 RUN_REQUIRED_TESTS = """
@@ -32,7 +35,7 @@ suite, report = sys.argv[1:]
 if Path(suite).is_dir():
     # Local imports between disposable fixtures. Product imports still use the installed wheel.
     sys.path.append(str(Path(suite).resolve()))
-status = pytest.main(["-q", "-ra", "--import-mode=importlib", "--junitxml", report, suite])
+status = pytest.main(["-q", "-ra", "--durations=8", "--import-mode=importlib", "--junitxml", report, suite])
 if status:
     sys.exit(status)
 cases = ET.parse(report).findall(".//testcase")
@@ -296,7 +299,13 @@ def main() -> int:
                 stage("08-project-data-protection", [
                     str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(protection_tests), str(reports / "project-data-checks.xml"),
-                ], 480)
+                ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
+                quality_suite = trial / "test_m2c_quality.py"
+                quality_suite.write_bytes((source / "tests/unit_portable" / quality_suite.name).read_bytes())
+                stage("08-quality-outcomes", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(quality_suite), str(reports / "quality-outcomes.xml"),
+                ], 180)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",
@@ -305,10 +314,10 @@ def main() -> int:
                     "r = unittest.TextTestRunner().run(suite); sys.exit(not r.wasSuccessful() or bool(r.skipped))",
                     str(source / "tests/unit_portable/test_personal_planning.py"),
                 ], 120)
-                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume"):
+                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume", "quality-cases"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
-                        str(trial), scenario,
+                        str(trial), scenario, *([str(reports / "mission-quality")] if scenario == "quality-cases" else []),
                     ], 240)
     finally:
         # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
@@ -332,6 +341,12 @@ def main() -> int:
         protection_report = reports / "project-data-checks.xml"
         if protection_report.is_file():
             summary["project_data_checks_sha256"] = hashlib.sha256(protection_report.read_bytes()).hexdigest()
+        quality_report = reports / "quality-outcomes.xml"
+        if quality_report.is_file():
+            summary["quality_outcomes_sha256"] = hashlib.sha256(quality_report.read_bytes()).hexdigest()
+        quality_manifest = reports / "mission-quality" / "manifest.json"
+        if quality_manifest.is_file():
+            summary["mission_quality_manifest_sha256"] = hashlib.sha256(quality_manifest.read_bytes()).hexdigest()
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1 if any(step["result"] != "PASS" for step in steps) else 0

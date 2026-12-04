@@ -18,6 +18,11 @@ from auto_pm.infrastructure.control_root_guard import (
     require_governed_worktree,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_worktree_path import (
+    compact_run_station_name,
+    fits_windows_git_discovery,
+    worktree_add_args,
+)
 from auto_pm.infrastructure.studio_guard import studio_action
 
 
@@ -107,6 +112,8 @@ class WorktreePolicyService:
         if target.exists():
             raise WorktreePolicyError(f"隔离工作树目标已存在，拒绝复用: {target}")
         self._require_branch_absent(branch_name)
+        # Refuse an unrepresentable Windows path before a caller reserves its durable execution intent.
+        worktree_add_args(self._root, target, ("-b", branch_name), git_head, error_type=WorktreePolicyError)
         return WorktreePlan(
             worktree_mode=WorktreeMode.ISOLATED,
             worktree_path=target,
@@ -147,9 +154,9 @@ class WorktreePolicyService:
         self._validate_target_path(plan.worktree_path)
         plan.worktree_path.parent.mkdir(parents=True, exist_ok=True)
         self._validate_target_path(plan.worktree_path)
-        result = self._run_git(
-            "worktree", "add", "-b", plan.branch_name, str(plan.worktree_path), plan.git_head
-        )
+        result = self._run_git(*worktree_add_args(
+            self._root, plan.worktree_path, ("-b", plan.branch_name), plan.git_head, error_type=WorktreePolicyError,
+        ))
         if result.returncode != 0:
             details = result.stderr.strip() or result.stdout.strip() or "unknown git error"
             raise WorktreePolicyError(f"创建隔离工作树失败: {details}")
@@ -220,8 +227,14 @@ class WorktreePolicyService:
             raise WorktreePolicyError(str(error)) from error
 
     def _target_path(self, run_id: str) -> Path:
-        target = self._worktree_root() / self._slug(run_id)
+        directory = self._worktree_root()
+        slug = self._slug(run_id)
+        target = directory / slug
         self._validate_target_path(target)
+        if not fits_windows_git_discovery(self._root, target) and not os.path.lexists(target):
+            # Only a new Run may select a compact leaf; persisted receipt paths and existing stations keep their identity.
+            target = directory / compact_run_station_name(slug)
+            self._validate_target_path(target)
         return target
 
     def _worktree_root(self) -> Path:

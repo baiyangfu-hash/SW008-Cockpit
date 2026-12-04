@@ -146,10 +146,14 @@ class AgentRegistryStore(ContinuityStore):
         if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
-            if not self._table_exists(conn, TABLE):
-                return ()
-            rows = conn.execute(f"SELECT * FROM {TABLE} ORDER BY name").fetchall()
-        found = tuple(self._row(row) for row in rows)
+            return self._list_in_connection(conn, include_retired=include_retired)
+
+    @classmethod
+    def _list_in_connection(cls, conn: sqlite3.Connection, *, include_retired: bool = False) -> tuple[AgentRegistration, ...]:
+        if not cls._table_exists(conn, TABLE):
+            return ()
+        rows = conn.execute(f"SELECT * FROM {TABLE} ORDER BY name").fetchall()
+        found = tuple(cls._row(row) for row in rows)
         return found if include_retired else tuple(item for item in found if item.active)
 
     def register(self, name: str, *, by: str, source_ref: str, now: str) -> AgentRegistration:

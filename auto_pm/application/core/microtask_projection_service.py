@@ -364,8 +364,9 @@ class MicrotaskProjectionService:
             timeout=30,
             env=clean_git_environment(),
         )
-        if result.returncode != 0:
-            raise MicrotaskProjectionError("Git 无法证明 projection 边界")
+        if result.returncode != 0 or result.stderr.strip():
+            detail = result.stderr.decode("utf-8", errors="replace").strip()  # lenient-decode: diagnostic only
+            raise MicrotaskProjectionError(f"Git 无法证明 projection 边界: {detail}")
         return result.stdout
 
     def _utc_now(self) -> datetime:

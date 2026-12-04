@@ -134,10 +134,8 @@ class DecisionService:
                 "required_worktree_mode",
                 "declared_dirty_paths",
             }
-            if set(execution_grant) not in (
-                expected_grant_keys,
-                expected_grant_keys | {"plan_checklist"},
-            ):
+            optional = {"plan_checklist", "allowed_providers", "prerequisite_work_ids"}
+            if not expected_grant_keys <= execution_grant.keys() <= expected_grant_keys | optional:
                 raise DecisionValidationError("planning execution_grant schema 不精确")
             approval = {
                 "schema_version": "planning-approval.v2",

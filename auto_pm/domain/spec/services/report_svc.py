@@ -20,6 +20,8 @@ from auto_pm.domain.spec.core.config import (
     WorkspaceConfig,
 )
 from auto_pm.domain.spec.core.registry import SpecRegistry
+from auto_pm.domain.spec.core.vault import SpecVaultError, is_vault_target
+from auto_pm.infrastructure.utils.file_utils import write_file
 
 
 @dataclass
@@ -33,9 +35,9 @@ class ReportService:
     def __init__(self, workspace: Path, config: WorkspaceConfig | None = None) -> None:
         self.workspace = workspace
         self.config = config or WorkspaceConfig(workspace=workspace)
-        self.registry = SpecRegistry(workspace, registry_path=self.config.registry_path)
+        self.registry = SpecRegistry(workspace, config=self.config)
         if not self.registry.load():
-            raise FileNotFoundError(f"注册表文件不存在或格式错误: {self.registry.path}")
+            raise FileNotFoundError(self.registry.load_error)
 
     def generate(
         self,
@@ -49,14 +51,13 @@ class ReportService:
         else:
             content = self._generate_markdown_report(raw)
 
-        if output_path:
-            final_path = output_path
-        else:
-            default_name = "规范元数据汇总报告.md" if fmt == "markdown" else "规范元数据汇总报告.json"
-            final_path = self.workspace / "00_Obsidian_Base全局规范文件仓库" / default_name
-
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        final_path.write_text(content, encoding="utf-8")
+        if output_path is None:
+            raise SpecVaultError("请指定规范库外的报告输出文件（--output）。")
+        final_path = output_path
+        if is_vault_target(self.registry.path.parent.resolve(), final_path):
+            raise SpecVaultError(f"报告输出文件必须在规范库外：{final_path}")
+        self.config.guard_write(final_path)
+        write_file(str(final_path), content)
 
         return ReportOutput(
             content=content,

@@ -122,35 +122,44 @@ def test_only_the_exact_local_drive_spelling_is_eligible_for_a_second_check():
         assert not _transient_drive_spelling(original, PureWindowsPath(alternate))
 
 
-@pytest.mark.skipif(os.name != "nt", reason="requires native Windows final-path lookups and NTFS junctions")
 @pytest.mark.parametrize("install_junction", (False, True), ids=("file-moved", "replaced-with-junction"))
-def test_studio_guard_rechecks_a_file_that_moves_between_windows_lookups(tmp_path, monkeypatch, install_junction):
-    import _winapi
-    import ntpath
-
-    root = tmp_path.resolve(strict=True)
+def test_studio_guard_handles_a_move_between_native_path_checks(tmp_path, monkeypatch, install_junction):
+    root = tmp_path.resolve(strict=True) / "workspace"
+    root.mkdir()
     container = root / "original"
     container.mkdir()
     file = container / "studio-state.sqlite"
     file.write_bytes(b"synthetic")
-    saved = root / "saved"
-    original_lookup = ntpath._getfinalpathname
+    saved = root.parent / "saved"
     moved = False
 
-    def move_after_first_lookup(path):
+    def checked_lookup(path):
         nonlocal moved
         result = original_lookup(path)
         if not moved and Path(path) == file:
             moved = True
             container.rename(saved)
             if install_junction:
-                _winapi.CreateJunction(str(saved), str(container))
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(saved), str(container))
+                else:
+                    container.symlink_to(saved, target_is_directory=True)
         return result
 
-    # CPython looks up the path a second time before removing the extended drive prefix.
-    monkeypatch.setattr(ntpath, "_getfinalpathname", move_after_first_lookup)
+    if os.name == "nt":
+        # CPython repeats the OS lookup before removing the extended drive prefix.
+        import ntpath
+
+        original_lookup = ntpath._getfinalpathname
+        monkeypatch.setattr(ntpath, "_getfinalpathname", checked_lookup)
+    else:
+        # Move immediately after the last component check, before resolving the complete path.
+        original_lookup = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", checked_lookup)
     if install_junction:
-        with pytest.raises(ControlRootGuardError, match="symlink/junction"):
+        with pytest.raises(ControlRootGuardError, match="symlink/junction|解析后位于 workspace 外"):
             require_safe_workspace_path(root, file, label="工作室状态")
     else:
         assert require_safe_workspace_path(root, file, label="工作室状态") == file

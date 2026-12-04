@@ -429,8 +429,8 @@ class LocalExecutionOrchestrator:
             timeout=30,
             env=clean_git_environment(),
         )
-        if result.returncode != 0:
-            raise LocalExecutionOrchestratorError("Git 无法证明 microtask start 边界")
+        if result.returncode != 0 or result.stderr.strip():
+            raise LocalExecutionOrchestratorError(f"Git 无法证明 microtask start 边界: {result.stderr.strip()}")
         return result.stdout.strip()
 
 

@@ -32,6 +32,7 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+from auto_pm.domain.constraint.checker import ConstraintChecker
 from auto_pm.domain.constraint.guard import FileGuard
 from auto_pm.domain.constraint.loader import ConstraintLoader, ConstraintLoadError
 from auto_pm.domain.constraint.models import Constraint, Violation
@@ -146,9 +147,12 @@ def check_constraints(
 
     if not constraints:
         console.print("[yellow]未找到约束定义文件[/yellow]")
+        if gate:
+            raise SystemExit(1)
         return
 
     guard = FileGuard(workspace)
+    checker = ConstraintChecker(workspace, guard)
     violations: list[Violation] = []
 
     # ── 单文件模式 ──
@@ -160,6 +164,8 @@ def check_constraints(
 
         violations.extend(_check_file_encoding(fp, guard, constraints))
         violations.extend(_check_file_guard(fp, guard, constraints))
+        naming_rules = [rule for rule in constraints if rule.type == "naming"]
+        violations.extend(checker.check_file(fp, constraints=naming_rules))
 
     # ── 全量模式 ──
     else:
@@ -168,6 +174,8 @@ def check_constraints(
                 violations.extend(_check_encoding_scope(cst, workspace, guard))
             elif cst.type == "file_guard":
                 violations.extend(_check_guard_scope(cst, workspace, guard))
+            elif cst.type == "naming":
+                violations.extend(checker.check_constraint(cst))
 
     # ── 输出 ──
     if json_output:

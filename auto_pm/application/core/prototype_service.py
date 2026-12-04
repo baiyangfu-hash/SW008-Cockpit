@@ -6,6 +6,7 @@ Provides prototype bundling, validation, archiving, and scaffolding for PLC and 
 import os
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass
@@ -38,19 +39,21 @@ class PrototypeService:
             os.path.join(abs_proj, "03_HMI设计", "原型", "files"),
             os.path.join(abs_proj, "03_HMI设计"),
             os.path.join(abs_proj, "PRD", "原型"),
+            os.path.join(abs_proj, "02_规划", "Html原型预览"),
             os.path.join(abs_proj, "02_设计", "Html原型预览"),
             os.path.join(abs_proj, "ui", "prototype"),
             abs_proj,
         ]
 
         for cand in candidates:
-            if not os.path.exists(cand):
+            if not os.path.isdir(cand) or not Path(cand).resolve().is_relative_to(Path(abs_proj).resolve()):
                 continue
 
             # Find main HTML file
             html_file = None
-            for item in os.listdir(cand):
-                if item.endswith(".html") and "历史备份" not in item and "archive" not in item.lower():
+            for item in sorted(os.listdir(cand), key=lambda name: (name not in {"index.html", "HMI原型设计.html"}, name)):
+                if (item.endswith(".html") and "历史备份" not in item and "archive" not in item.lower()
+                        and not item.endswith("_bundle.html") and os.path.isfile(os.path.join(cand, item))):
                     html_file = os.path.join(cand, item)
                     break
 
@@ -59,7 +62,9 @@ class PrototypeService:
                 js_candidate = os.path.join(cand, "script.js")
                 css_file = css_candidate if os.path.exists(css_candidate) else None
                 js_file = js_candidate if os.path.exists(js_candidate) else None
-                return html_file, css_file, js_file
+                if all(not value or Path(value).resolve().is_relative_to(Path(abs_proj).resolve())
+                       for value in (html_file, css_file, js_file)):
+                    return html_file, css_file, js_file
 
         return None, None, None
 
@@ -87,24 +92,22 @@ class PrototypeService:
 
         bundled_files = [html_path]
 
-        # Inline CSS if external link exists
-        if css_path and os.path.exists(css_path):
+        css_placeholder_pattern = re.compile(r'<link\s+rel=["\']stylesheet["\']\s+href=["\']styles\.css["\']\s*/?>', re.IGNORECASE)
+        if css_placeholder_pattern.search(content):
+            if not css_path or not os.path.isfile(css_path):
+                return PrototypeBundleResult(False, "", "原型引用的 styles.css 缺失")
             with open(css_path, encoding="utf-8") as f:
                 css_code = f.read()
-
-            css_placeholder_pattern = re.compile(r'<link\s+rel=["\']stylesheet["\']\s+href=["\']styles\.css["\']\s*/?>', re.IGNORECASE)
-            if css_placeholder_pattern.search(content):
-                content = css_placeholder_pattern.sub(f"<style>\n/* Inlined styles.css */\n{css_code}\n</style>", content)
+            content = css_placeholder_pattern.sub(lambda _: f"<style>\n/* Inlined styles.css */\n{css_code}\n</style>", content)
             bundled_files.append(css_path)
 
-        # Inline JS if external script exists
-        if js_path and os.path.exists(js_path):
+        js_placeholder_pattern = re.compile(r'<script\s+src=["\']script\.js["\']\s*></script>', re.IGNORECASE)
+        if js_placeholder_pattern.search(content):
+            if not js_path or not os.path.isfile(js_path):
+                return PrototypeBundleResult(False, "", "原型引用的 script.js 缺失")
             with open(js_path, encoding="utf-8") as f:
                 js_code = f.read()
-
-            js_placeholder_pattern = re.compile(r'<script\s+src=["\']script\.js["\']\s*></script>', re.IGNORECASE)
-            if js_placeholder_pattern.search(content):
-                content = js_placeholder_pattern.sub(f"<script>\n/* Inlined script.js */\n{js_code}\n</script>", content)
+            content = js_placeholder_pattern.sub(lambda _: f"<script>\n/* Inlined script.js */\n{js_code}\n</script>", content)
             bundled_files.append(js_path)
 
         # Determine target output path
@@ -122,8 +125,18 @@ class PrototypeService:
         else:
             target_name = f"{base_no_ext}.html"
 
+        if os.path.basename(target_name) != target_name or target_name in {".", ".."} or "/" in target_name or "\\" in target_name:
+            return PrototypeBundleResult(False, "", "输出文件名或版本号必须限于当前工程")
         target_path = os.path.join(dest_dir, target_name)
+        if os.path.realpath(target_path) == os.path.realpath(html_path):
+            if output_filename:
+                return PrototypeBundleResult(False, target_path, "不能覆盖原型源文件")
+            target_path = os.path.join(dest_dir, f"{base_no_ext}_bundle.html")
 
+        if (not Path(target_path).resolve().is_relative_to(Path(abs_proj).resolve())
+                or os.path.islink(target_path)
+                or os.path.isfile(target_path) and os.stat(target_path).st_nlink > 1):
+            return PrototypeBundleResult(False, target_path, "原型输出路径不属于独立的工程文件")
         with open(target_path, "w", encoding="utf-8") as f:
             f.write(content)
 
@@ -254,11 +267,10 @@ class PrototypeService:
 
         if is_python_tpl:
             target_dir = os.path.join(abs_proj, "02_规划", "Html原型预览")
+            if not Path(target_dir).resolve().is_relative_to(Path(abs_proj).resolve()):
+                return PrototypeBundleResult(False, "", "原型目录不在登记工程内")
             os.makedirs(target_dir, exist_ok=True)
             target_html = os.path.join(target_dir, "index.html")
-            target_css = os.path.join(target_dir, "styles.css")
-            target_js = os.path.join(target_dir, "script.js")
-            target_mapping = os.path.join(target_dir, "app_bridge_mapping.json")
 
             if os.path.exists(target_html):
                 return PrototypeBundleResult(
@@ -268,27 +280,30 @@ class PrototypeService:
                 )
 
             tpl_dir = os.path.join(current_dir, "..", "..", "templates", "python_cockpit")
-            if os.path.exists(tpl_dir):
-                for f_name, t_path in [
-                    ("index.html", target_html),
-                    ("styles.css", target_css),
-                    ("script.js", target_js),
-                    ("app_bridge_mapping.json", target_mapping),
-                ]:
-                    src = os.path.join(tpl_dir, f_name)
-                    if os.path.exists(src):
-                        shutil.copy2(src, t_path)
-                        bundled_files.append(t_path)
-
-                return PrototypeBundleResult(
-                    success=True,
-                    output_path=target_html,
-                    message=f"Python Cockpit (STD-911) template successfully initialized at {target_dir}",
-                    bundled_files=bundled_files,
-                )
+            if not os.path.isdir(tpl_dir):
+                return PrototypeBundleResult(False, "", "缺少 Python 原型模板")
+            names = ("index.html", "styles.css", "script.js", "app_bridge_mapping.json")
+            for name in names:
+                if not os.path.isfile(os.path.join(tpl_dir, name)):
+                    return PrototypeBundleResult(False, "", f"模板缺少 {name}")
+                target = os.path.join(target_dir, name)
+                if os.path.lexists(target):
+                    return PrototypeBundleResult(False, target, "目标文件已存在，取消初始化以防覆盖")
+            for name in names:
+                target = os.path.join(target_dir, name)
+                shutil.copy2(os.path.join(tpl_dir, name), target)
+                bundled_files.append(target)
+            return PrototypeBundleResult(
+                success=True,
+                output_path=target_html,
+                message=f"Python Cockpit (STD-911) template successfully initialized at {target_dir}",
+                bundled_files=bundled_files,
+            )
         else:
             # Default: industrial-hmi (STD-910)
             hmi_dir = os.path.join(abs_proj, "03_HMI设计", "原型", "files")
+            if not Path(hmi_dir).resolve().is_relative_to(Path(abs_proj).resolve()):
+                return PrototypeBundleResult(False, "", "原型目录不在登记工程内")
             os.makedirs(hmi_dir, exist_ok=True)
 
             target_html = os.path.join(hmi_dir, "HMI原型设计.html")
@@ -296,12 +311,9 @@ class PrototypeService:
             target_js = os.path.join(hmi_dir, "script.js")
             target_mapping = os.path.join(abs_proj, "03_HMI设计", "hmi_tag_mapping.json")
 
-            if os.path.exists(target_html):
-                return PrototypeBundleResult(
-                    success=False,
-                    output_path=target_html,
-                    message="原型文件已存在，取消初始化以防覆盖",
-                )
+            for target in (target_html, target_css, target_js):
+                if os.path.lexists(target):
+                    return PrototypeBundleResult(False, target, "原型文件已存在，取消初始化以防覆盖")
 
             tpl_dir = os.path.join(current_dir, "..", "..", "templates", "industrial_hmi")
             if os.path.exists(tpl_dir):

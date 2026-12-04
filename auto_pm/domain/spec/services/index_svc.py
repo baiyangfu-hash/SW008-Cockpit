@@ -30,11 +30,12 @@ class IndexService:
     def __init__(self, workspace: Path, config: WorkspaceConfig | None = None) -> None:
         self.workspace = workspace
         self.config = config or WorkspaceConfig(workspace=workspace)
-        self.registry = SpecRegistry(workspace, registry_path=self.config.registry_path)
+        self.registry = SpecRegistry(workspace, config=self.config)
         if not self.registry.load():
-            raise FileNotFoundError(f"注册表文件不存在或格式错误: {self.registry.path}")
+            raise FileNotFoundError(self.registry.load_error)
 
     def run(self, domains: list[str] | None = None) -> IndexOutput:
+        self.config.guard_write()
         output = IndexOutput()
         raw = self.registry.raw
         if not raw:
@@ -42,6 +43,10 @@ class IndexService:
             return output
 
         domains_to_generate = domains or ["pm", "plc", "python"]
+
+        for d in domains_to_generate:
+            if d in DOMAIN_CONFIG:
+                self.config.guard_write(self.workspace / DOMAIN_CONFIG[d]["output_path"])
 
         for d in domains_to_generate:
             try:
@@ -53,7 +58,7 @@ class IndexService:
                 cfg = DOMAIN_CONFIG[d]
                 output_path = self.workspace / cfg["output_path"]
                 output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(content, encoding="utf-8")
+                self.config.write_text(output_path, content)
                 output.generated_files.append(output_path)
             except Exception as e:
                 output.errors.append(f"{d}: {e}")

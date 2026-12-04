@@ -20,11 +20,11 @@ V0.4.1 Step 3: 增加 not_applicable 口径，避免 Python 项目误报为 PLC 
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 from auto_pm.models import DashboardSummaryDTO
 
@@ -71,7 +71,9 @@ class DashboardService:
         risk_hints = self._collect_risk_hints(
             open_changes, failed_project_ids, not_applicable_ids
         )
-        test_pass_rate, test_total = self._collect_test_summary()
+        test_counts = self._collect_test_summary(projects)
+        test_total = sum(test_counts)
+        test_pass_rate = round(100 * test_counts[0] / test_total, 1) if test_total else 0.0
 
         summary = DashboardSummaryDTO(
             total_projects=len(projects),
@@ -85,6 +87,9 @@ class DashboardService:
             risk_hints=risk_hints,
             test_pass_rate=test_pass_rate,
             test_total=test_total,
+            test_passed=test_counts[0],
+            test_failed=test_counts[1],
+            test_skipped=test_counts[2],
         )
         log.info(
             "驾驶舱摘要统计: total=%d open_changes=%d failed_checks=%d "
@@ -337,56 +342,28 @@ class DashboardService:
                 failed_project_ids.append(project.project_id)
         return failed_project_ids, not_applicable_project_ids
 
-    def _collect_test_summary(self) -> tuple[float, int]:
-        """收集测试通过率摘要"""
-        cache_dir = self._find_pytest_cache()
-        if not cache_dir:
-            return 0.0, 0
+    def _collect_test_summary(self, projects: list[Any]) -> tuple[int, int, int]:
+        """Read the latest single pytest JUnit report. Cached nodeids never establish a pass."""
+        from auto_pm.domain.spec.core.checker_base import JUNIT_REPORT_PATHS
 
-        nodeids_file = os.path.join(cache_dir, "v", "cache", "nodeids")
-        lastfailed_file = os.path.join(cache_dir, "v", "cache", "lastfailed")
-
-        try:
-            with open(nodeids_file, encoding="utf-8") as f:
-                nodeids_data = json.load(f)
-            total = len(nodeids_data) if isinstance(nodeids_data, (dict, list)) else 0
-        except (OSError, json.JSONDecodeError):
-            log.debug("pytest nodeids 读取失败: %s", nodeids_file)
-            return 0.0, 0
-
-        if total == 0:
-            return 0.0, 0
-
-        try:
-            with open(lastfailed_file, encoding="utf-8") as f:
-                lastfailed_data = json.load(f)
-            failed = len(lastfailed_data) if isinstance(lastfailed_data, dict) else 0
-        except (OSError, json.JSONDecodeError):
-            failed = 0
-
-        passed = total - failed
-        pass_rate = round((passed / total) * 100, 1) if total > 0 else 0.0
-        log.debug("测试统计: total=%d failed=%d pass_rate=%.1f%%", total, failed, pass_rate)
-        return pass_rate, total
-
-    def _find_pytest_cache(self) -> str | None:
-        """定位 .pytest_cache 目录"""
-        try:
-            projects = self._project_service.list_projects_cached()
-            for project in projects:
-                if getattr(project, "stack", "") == "python":
-                    candidate = os.path.join(project.path, ".pytest_cache")
-                    if os.path.isdir(candidate):
-                        return candidate
-        except Exception as exc:  # pragma: no cover - 防御性日志
-            log.warning("查找 .pytest_cache 时列举项目失败: %s", exc)
-
+        roots = [Path(p.path) for p in projects if getattr(p, "stack", "") == "python"]
         if self._workspace_root:
-            candidate = os.path.join(self._workspace_root, ".pytest_cache")
-            if os.path.isdir(candidate):
-                return candidate
-
-        return None
+            roots.append(Path(self._workspace_root))
+        candidates = [root / rel for root in roots for rel in JUNIT_REPORT_PATHS]
+        try:
+            latest = max((p for p in candidates if p.is_file()), key=lambda p: p.stat().st_mtime_ns, default=None)
+            if latest is None:
+                return 0, 0, 0
+            document = ElementTree.parse(latest).getroot()
+            if document.tag not in {"testsuite", "testsuites"}:
+                return 0, 0, 0
+            cases = tuple(document.iter("testcase"))
+            failed = sum(c.find("failure") is not None or c.find("error") is not None for c in cases)
+            skipped = sum(c.find("skipped") is not None for c in cases)
+            return len(cases) - failed - skipped, failed, skipped
+        except (OSError, ElementTree.ParseError) as error:
+            log.warning("无法读取本轮测试报告: %s", error)
+            return 0, 0, 0
 
     @staticmethod
     def _collect_risk_hints(

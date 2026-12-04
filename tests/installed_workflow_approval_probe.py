@@ -71,6 +71,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
     assert Path(auto_pm.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
     assert not any((p / ".git").exists() for p in (base, *base.parents))
     luna = scenario == "luna-live"
+    quality = scenario == "quality-cases"
 
     def stage(name: str) -> None:
         if luna:
@@ -126,6 +127,9 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                 "project_id": PID, "project_name": "Synthetic Rehearsal", "stack": "python", "business_line": "SW",
             })
             put(f"{PROJECT}/pyproject.toml", '[project]\nname = "synthetic-rehearsal"\nversion = "0.0.1"\n')
+        table = f"{PROJECT}/io_points.csv"
+        if quality:
+            put(table, "station,signal_type,address,tag,signal_name,device,comment\nA,DI,I0.0,Flag,Input,Bench,Initial\n")
         for filename, original in before_files.items():
             put(f"{PROJECT}/{filename}", original)
         if luna:
@@ -220,6 +224,12 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                       "--adapter", "codex", "--approved-model", "synthetic-fixture", "--original-request", objective,
                       "--safety-circuit", "否", "--check", "git -C {worktree} diff --check => 0",
                       "--rollback", "discard only the synthetic worktree"]
+            if quality:
+                interpreter = Path(sys.executable).as_posix()
+                common[common.index("--check") + 1] = (
+                    f'"{interpreter}" -I -B -X utf8 -m auto_pm vartable parse --output-format json "{{worktree}}/{table}" => 0'
+                )
+                common.extend(["--scope", table, "--declared-dirty", table])
             invoke(*common)
         result = json.loads(invoke("orient", PID, "--json"))
         assert result["human_proof"]["status"] == "PIN_REQUIRED"
@@ -309,7 +319,7 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
                 "response_sha256": launches["response_sha256"], "challenge_nonce": launches["nonce"],
                 "inference_location": "external Codex Luna session", "github_hosted_inference": False,
                 "scope_origin": "installed CLI plan", "native_worker_launches": 1,
-                "gui_actions": ["save requirement", "approve scope and start", "final accept"],
+                "gui_actions": ["save requirement", "approve scope", "explicit start", "final accept"],
                 "approvals": "disposable synthetic reviewer only", "agent_steps": ["GUI-provided orient argv", "orient-provided plan argv and input schema"],
                 "baseline_value": 42, "verified_value": target, "approved_check_exit_codes": [check["exit_code"]],
                 "additional_checkout_check": {"command": "git diff --check", "exit_code": 0},
@@ -384,6 +394,10 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             f"p = pathlib.Path({test_path!r}); p.write_text(p.read_text().replace('42', '43'), encoding='utf-8')",
         )))
         worker_script = state / "synthetic_worker.py"
+        if quality:
+            with worker_script.open("a", encoding="utf-8") as stream:
+                stream.write(f"\npathlib.Path({table!r}).write_text('station,tag\\nA,Flag\\n', encoding='utf-8')\n")
+
         clean_executor = LocalCodexExecutor(command_prefix=(sys.executable, "-I", str(worker_script)))
         lease_token = secrets.token_urlsafe(40)
         options = dict(expected_plan_hash=card.plan_hash, lease_token=lease_token,
@@ -467,6 +481,9 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             summary["parked_and_resumed_same_run"] = True
         assert progress["next_legal_action"] == "VERIFY_RUN"
         assert launch_count.read_text() == "1"
+        if quality:
+            checks = load_probe("installed_m2c_quality_probe")
+            failed_path = checks.refuse_bad_candidates(fresh, store, root, approved.mission_id, receipt.run_id, lease_token, table)
         out, reason = fresh.verify_for_acceptance_with_reason(approved.mission_id, lease_token=lease_token)
         assert out.verified, reason
         assert out.run_id == receipt.run_id and launch_count.read_text() == "1"
@@ -483,12 +500,17 @@ def run(base: Path, scenario: str = "approve", evidence_dir: Path | None = None)
             assert "口令" in str(err)
         else:
             raise AssertionError("Empty final-acceptance proof did not refuse")
+        if quality:
+            checks.refuse_changed_delivery(fresh, store, root, approved.mission_id, receipt.run_id, table, pin)
+            summary["quality_cases"] = "bad-table/different-files/missing-malformed-modified-approval/post-verify-edits refused"
         if scenario in {"gui-accept", "personal-resume"}:
             gui_proof("accept", approved.mission_id)
         else:
             fresh.accept(approved.mission_id, approval_pin=pin)
         final_state = store.get_mission(approved.mission_id).state.value
         assert final_state == ("CLOSED" if scenario in {"gui-accept", "personal-resume"} else "ACCEPTED")
+        if quality and evidence_dir is not None:
+            checks.export_receipts(evidence_dir, store, root, card, approved.mission_id, receipt.run_id, out.checkpoint_id, failed_path)
         if personal:
             assert not (root / ".auto-pm" / "continuity.db").exists()
             assert request_id.encode() not in git("diff", "HEAD").stdout

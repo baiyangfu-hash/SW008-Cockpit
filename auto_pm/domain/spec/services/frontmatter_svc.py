@@ -42,9 +42,9 @@ class FrontmatterService:
     def __init__(self, workspace: Path, config: WorkspaceConfig | None = None) -> None:
         self.workspace = workspace
         self.config = config or WorkspaceConfig(workspace=workspace)
-        self.registry = SpecRegistry(workspace, registry_path=self.config.registry_path)
+        self.registry = SpecRegistry(workspace, config=self.config)
         if not self.registry.load():
-            raise FileNotFoundError(f"注册表文件不存在或格式错误: {self.registry.path}")
+            raise FileNotFoundError(self.registry.load_error)
 
     def preview(self, spec_id: str | None = None) -> list[FrontmatterItem]:
         raw_specs = self.registry.raw.get("specs", {})
@@ -70,8 +70,8 @@ class FrontmatterService:
             is_deprecated = lifecycle in ("deprecated", "archived")
 
             canonical_path = spec.get("canonical_path", "")
-            file_path = self.workspace / canonical_path
-            file_exists = file_path.exists()
+            file_path = self.config.resolve_document(canonical_path)
+            file_exists = file_path.is_file()
 
             if is_deprecated:
                 items.append(FrontmatterItem(
@@ -139,6 +139,10 @@ class FrontmatterService:
         return items
 
     def apply(self, items: list[FrontmatterItem]) -> FrontmatterOutput:
+        self.config.guard_write()
+        for item in items:
+            if item.status == "pending":
+                self.config.guard_write(item.file_path)
         modified_count = 0
         skipped_count = 0
         error_count = 0
@@ -151,7 +155,7 @@ class FrontmatterService:
             try:
                 content = item.file_path.read_text(encoding="utf-8")
                 new_content = item.new_frontmatter + "\n\n" + content
-                item.file_path.write_text(new_content, encoding="utf-8")
+                self.config.write_text(item.file_path, new_content)
                 item.status = "applied"
                 modified_count += 1
             except Exception as e:

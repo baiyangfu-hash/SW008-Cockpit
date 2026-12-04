@@ -89,6 +89,9 @@ class WorkbenchUseCases:
                     tech_debt_total=summary.tech_debt_total,
                     test_pass_rate=summary.test_pass_rate,
                     test_total=summary.test_total,
+                    test_passed=summary.test_passed,
+                    test_failed=summary.test_failed,
+                    test_skipped=summary.test_skipped,
                 ),
             )
         except Exception as exc:

@@ -1,5 +1,4 @@
 // User-facing card for one persisted scope that waits for the user's single approval.
-// It never renders internal identifiers; the request id and plan hash only travel with the signal.
 import QtQuick
 import QtQuick.Layouts
 import "../theme"
@@ -61,7 +60,8 @@ Rectangle {
                 { label: "改动范围", value: lines(card ? card.scope_paths : []) },
                 { label: "风险", value: lines(card ? card.risks : []) },
                 { label: "不做什么", value: lines(card ? card.non_goals : []) },
-                { label: "执行者", value: card && card.executor ? card.executor + "（独立工作树）" : "-" },
+                { label: "执行者", value: card && (card.allowed_providers || []).length
+                        ? "指定主办　" + card.allowed_providers.join("、") : (card && card.executor ? card.executor + "（独立工作树）" : "-") },
                 { label: "起草人", value: card && card.submitted_by ? card.submitted_by : "-" }
             ]
             delegate: RowLayout {
@@ -81,6 +81,26 @@ Rectangle {
                     Layout.fillWidth: true
                 }
             }
+        }
+
+        Text {
+            objectName: "scopePrerequisites"
+            visible: !!card && !!(card.prerequisite_work_ids || []).length
+            text: visible ? "领取前须完成　" + card.prerequisite_work_ids.join("、") : ""
+            color: Theme.textSecondary
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+
+        Text {
+            objectName: "scopeSpecFingerprint"
+            visible: !!card && !!card.spec_content_sha256 && card.spec_content_sha256.length > 0
+            text: visible ? "范围卡 SHA256：" + card.plan_hash + "\n规范原文 SHA256：\n"
+                            + card.spec_content_sha256.map(function(pair) { return pair.join("  ") }).join("\n") : ""
+            color: Theme.textSecondary
+            font.pixelSize: Theme.fontSizeSm
+            wrapMode: Text.WrapAnywhere
+            Layout.fillWidth: true
         }
 
         Text {
@@ -106,8 +126,8 @@ Rectangle {
         PrimaryButton {
             objectName: "approveScopeButton"
             visible: root.approvable
-            text: root.busy ? "正在办理并启动…" : root.continuingApproval ? "凭原批准继续"
-                  : root.authorizedWaiting ? "继续已批准的任务" : "批准范围并开始"
+            text: root.busy ? "正在核验范围…" : root.continuingApproval ? "凭原批准继续"
+                  : root.authorizedWaiting ? "完成工单登记" : "批准范围"
             enabled: root.approvable && !root.busy
             loading: root.busy
             Layout.alignment: Qt.AlignRight

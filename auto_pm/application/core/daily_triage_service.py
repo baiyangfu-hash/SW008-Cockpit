@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from auto_pm.application.core.agent_worktree_service import caller_agent
+from auto_pm.application.core.agent_registry import registered_roster
+from auto_pm.application.core.agent_worktree_service import BUILTIN_ROSTER, caller_agent
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.pm_intake_service import PmIntakeError, PmIntakeService
 from auto_pm.application.core.pm_triage_service import PmTriageService
@@ -28,6 +29,7 @@ from auto_pm.contracts.intake import (
     UrgentCriterion,
     parse_evidence,
 )
+from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.plan_checklist import AcceptanceCheck, PlanChecklist, plan_checklist_problems
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PmIntent
 from auto_pm.domain.change.track_classifier import ChangeTrackClassifier
@@ -55,6 +57,8 @@ class _DailyScopeFields(BaseModel):
     non_goals: tuple[str, ...] = ()
     adapter: ExecutionAdapterKind
     approved_model: str
+    allowed_providers: tuple[str, ...] = ()
+    prerequisite_work_ids: tuple[str, ...] = ()
 
 
 def _recommended_route(words: str) -> DailyRoute:
@@ -190,6 +194,11 @@ class DailyTriageService:
             spec_problem = ""
         except PmFacadeError as error:
             specs, spec_problem = (), str(error)
+        try:
+            providers = sorted(BUILTIN_ROSTER.keys() | registered_roster(self._root).keys())
+            roster_problem = ""
+        except (RuntimeError, OSError, ValueError) as error:
+            providers, roster_problem = [], f"本工作室 Agent 名册暂不可读：{error}"
         criteria = row["acceptance"]
         problems = list(plan_checklist_problems(
             PlanChecklist(original_request=item.ticket.original_words),
@@ -210,8 +219,35 @@ class DailyTriageService:
             "acceptance_criteria": criteria, "scope": scopes, "declared": list(scopes), "safety_circuit": "",
             "acceptance_checks": [], "risks": [], "rollback": "", "spec_sources": list(specs),
             "spec_problem": spec_problem, "missing": problems,
+            "available_providers": providers, "roster_problem": roster_problem,
             "handoff": {"argv_prefix": argv, "missing": problems,
                         "required_execution_options": ["--non-goal", "--adapter", "--approved-model"]},
+        }
+
+    def desk_handoff(self, project_id: str, mission_id: str) -> dict:
+        """Identify the approved order from its Mission and Decision, including orders created by the CLI."""
+        from auto_pm.infrastructure.desk_store import DeskStore
+
+        self._inbox.require_selected_project(project_id)
+        scope = PmFacadeService(self._root, execution_root=self._where).recover_planning_scope_card(mission_id)
+        store = DeskStore(self._root)
+        try:
+            approved, mission, work = store.approved_order(project_id, scope.request_id)
+        finally:
+            store.close_read_snapshot()
+        providers = approved.execution_grant.allowed_providers
+        if (not providers or scope.plan_hash != approved.plan_hash or mission.mission_id != mission_id
+                or providers != mission.authority.routing.allowed_providers):
+            raise PmIntakeError("当前看板条目没有匹配的授权主办工单，请刷新并核对原范围卡")
+        if mission.state not in {MissionState.AWAITING_APPROVAL, MissionState.ACTIVE, MissionState.PARKED,
+                                 MissionState.BLOCKED, MissionState.ACCEPTANCE_PENDING}:
+            raise PmIntakeError("当前工单已结束或尚未批准")
+        return {
+            "schema_version": "agent-desk-handoff.v1", "allowed_providers": list(providers), "project_id": project_id,
+            "request_id": approved.request_id, "plan_hash": approved.plan_hash, "mission_id": mission_id,
+            "work_id": work.work_id,
+            "argv": [*installed_cli_argv(str(self._where), str(self._root)), "agent", "desk", "orient",
+                     "--project-id", project_id, "--request-id", approved.request_id],
         }
 
     def submit_scope(
@@ -226,6 +262,8 @@ class DailyTriageService:
         form = self.prefill(project_id, item_id)
         known = {key: form[key] for key in ("scope", "declared", "acceptance_criteria")}
         entry = _DailyScopeFields.model_validate({**known, **fields})
+        if set(entry.allowed_providers) - set(form["available_providers"]):
+            raise PmIntakeError(form["roster_problem"] or "授权主办不在本工作室当前有效的名册中")
         if not set(form["acceptance_criteria"]).issubset(entry.acceptance_criteria):
             raise PmIntakeError("正式方案须保留原分诊单的已知验收条件")
         prefix = self._inbox.registered_relative_path(project_id)
@@ -241,6 +279,7 @@ class DailyTriageService:
             scope_paths=entry.scope, risks=entry.risks, non_goals=entry.non_goals, classification=item.classification,
             intake_item_id=item_id, execution_grant=PlanningExecutionGrant(
                 adapter=entry.adapter, approved_model=entry.approved_model, declared_dirty_paths=entry.declared,
+                allowed_providers=entry.allowed_providers, prerequisite_work_ids=entry.prerequisite_work_ids,
                 plan_checklist=PlanChecklist(original_request=item.ticket.original_words,
                     safety_circuit=entry.safety_circuit, acceptance_checks=entry.acceptance_checks, rollback=entry.rollback),
             ),

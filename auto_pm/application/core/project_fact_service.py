@@ -26,6 +26,12 @@ from auto_pm.contracts.project_fact_snapshot import (
     SpecSnapshotFact,
     SpecVersionDrift,
 )
+from auto_pm.domain.spec.core.vault import (
+    SpecVaultError,
+    read_vault_registry,
+    resolve_spec_vault,
+    validate_vault_document,
+)
 
 log = logging.getLogger(__name__)
 
@@ -182,6 +188,7 @@ class ProjectFactService:
             ("Git SHA", snapshot.git.head, current.git.head),
             ("Git 工作树状态", snapshot.git.status, current.git.status),
             ("PM_SESSION 指纹", snapshot.pm_session.sha256, current.pm_session.sha256),
+            ("规范注册表路径", snapshot.spec_snapshot.registry.path, current.spec_snapshot.registry.path),
             (
                 "规范注册表指纹",
                 snapshot.spec_snapshot.registry.sha256,
@@ -220,7 +227,9 @@ class ProjectFactService:
         )
 
     def _run_git(self, *args: str) -> subprocess.CompletedProcess[str]:
-        environment = os.environ.copy()
+        from auto_pm.infrastructure.control_root_guard import clean_git_environment
+
+        environment = clean_git_environment()
         environment["GIT_OPTIONAL_LOCKS"] = "0"
         try:
             # Bytes in, strict decode here: with text=True on Windows the reader thread swallows a decode error
@@ -241,6 +250,8 @@ class ProjectFactService:
             stderr = (raw.stderr or b"").decode("utf-8")
         except UnicodeDecodeError as error:
             raise ProjectFactError(f"Git 输出不是合法 UTF-8，无法建立可信事实包: {error}") from error
+        if raw.returncode == 0 and stderr.strip():
+            raise ProjectFactError(f"Git 只读查询返回诊断，无法建立可信事实包: {stderr.strip()}")
         return subprocess.CompletedProcess(raw.args, raw.returncode, stdout, stderr)
 
     def _find_pm_session(self, project_path: Path, project_id: str) -> Path:
@@ -295,19 +306,21 @@ class ProjectFactService:
         return changes
 
     def _collect_spec_snapshot(self, pm_session_content: str) -> SpecSnapshotFact:
-        registry_path = self._workspace_root / "00_Obsidian_Base全局规范文件仓库" / "spec_registry.json"
-        if not registry_path.is_file():
-            raise ProjectFactError(f"缺少规范注册表: {registry_path}")
+        project_versions = self._extract_project_spec_versions(pm_session_content)
         try:
-            registry_payload = json.loads(self._read_text(registry_path))
-        except json.JSONDecodeError as error:
-            raise ProjectFactError(f"规范注册表格式无效: {registry_path}") from error
-
-        versions = self._extract_registry_versions(registry_payload)
+            vault = resolve_spec_vault(self._workspace_root)
+            specs = read_vault_registry(vault)["specs"]
+            if vault.bound:
+                for spec_id, version in project_versions.items():
+                    if spec_id not in specs:
+                        raise ProjectFactError(f"项目引用的规范 {spec_id}（项目版本 {version}）未登记")
+                    validate_vault_document(vault, spec_id, specs[spec_id])
+        except SpecVaultError as error:
+            raise ProjectFactError(str(error)) from error
+        versions = {spec_id: str(entry["version"]) for spec_id, entry in specs.items() if "version" in entry}
         if not versions:
             raise ProjectFactError("规范注册表不包含可用的版本信息")
 
-        project_versions = self._extract_project_spec_versions(pm_session_content)
         drifts = [
             SpecVersionDrift(
                 spec_id=spec_id,
@@ -318,30 +331,11 @@ class ProjectFactService:
             if spec_id in versions and project_version != versions[spec_id]
         ]
         return SpecSnapshotFact(
-            registry=self._fingerprint_file(registry_path),
+            registry=self._fingerprint_file(vault.registry_path),
             registry_versions=dict(sorted(versions.items())),
             project_versions=dict(sorted(project_versions.items())),
             drifts=drifts,
         )
-
-    @staticmethod
-    def _extract_registry_versions(payload: object) -> dict[str, str]:
-        if not isinstance(payload, dict):
-            return {}
-        specs = payload.get("specs")
-        if isinstance(specs, dict):
-            return {
-                str(spec_id): str(info["version"])
-                for spec_id, info in specs.items()
-                if isinstance(info, dict) and "version" in info
-            }
-        if isinstance(specs, list):
-            return {
-                str(item["spec_id"]): str(item["version"])
-                for item in specs
-                if isinstance(item, dict) and "spec_id" in item and "version" in item
-            }
-        return {}
 
     @staticmethod
     def _extract_project_spec_versions(pm_session_content: str) -> dict[str, str]:
@@ -434,9 +428,6 @@ class ProjectFactService:
     def _collect_available_checks(self, runtime_root: Path, stack: str) -> list[AvailableCheckFact]:
         has_python_project = stack.lower() == "python"
         has_pyproject = (runtime_root / "pyproject.toml").is_file()
-        registry_exists = (
-            self._workspace_root / "00_Obsidian_Base全局规范文件仓库" / "spec_registry.json"
-        ).is_file()
         return [
             AvailableCheckFact(
                 check_id="python-check",
@@ -470,8 +461,8 @@ class ProjectFactService:
             AvailableCheckFact(
                 check_id="spec-check",
                 command="python -m auto_pm -w <workspace> spec check",
-                available=registry_exists,
-                reason="缺少 spec_registry.json" if not registry_exists else "",
+                # collect() already read the selected registry to create this fact package.
+                available=True,
             ),
         ]
 

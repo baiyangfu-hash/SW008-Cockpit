@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
@@ -28,6 +29,8 @@ from auto_pm.contracts.acceptance_command import (
 )
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths
+from auto_pm.infrastructure.job_environment import without_credentials
 from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.infrastructure.studio_guard import studio_write
 
@@ -125,7 +128,7 @@ def execution_environment(base: Mapping[str, str] | None = None) -> dict[str, st
     made *inside* a script (not only a top-level ``git`` command) also prints Chinese paths as they are.
     """
 
-    env = {key: value for key, value in (os.environ if base is None else base).items() if "LEASE" not in key.upper()}
+    env = without_credentials(os.environ if base is None else base)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["NO_COLOR"] = "1"
@@ -136,6 +139,7 @@ def execution_environment(base: Mapping[str, str] | None = None) -> dict[str, st
     env[f"GIT_CONFIG_KEY_{count}"] = "core.quotePath"
     env[f"GIT_CONFIG_VALUE_{count}"] = "false"
     env["GIT_CONFIG_COUNT"] = str(count + 1)
+    enable_windows_git_longpaths(env)
     return env
 
 
@@ -272,9 +276,8 @@ def run_acceptance_checks(
     """
 
     root = Path(cwd)
-    environment = execution_environment() if env is None else dict(env)
-    if extra_env:
-        environment.update(extra_env)
+    source_env = os.environ if env is None else env
+    environment = execution_environment({**source_env, **(extra_env or {})})
     if not root.is_dir():
         return tuple(_failed(check, (), False, f"执行目录不存在：{root}") for check in checks)
     return tuple(
@@ -307,7 +310,7 @@ def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]
         directory = planning_record_path(control_root, *REPORT_DIRECTORY)
         directory.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-        path = directory / f"{run_id}-{stamp}.json"
+        path = directory / f"{run_id}-{stamp}-{uuid.uuid4().hex}.json"
         payload = {
             "schema_version": "acceptance-run.v1",
             "run_id": run_id,
@@ -315,5 +318,10 @@ def write_report(control_root: str | Path, run_id: str, runs: Sequence[CheckRun]
             "all_passed": all(run.passed for run in runs),
             "checks": [run.as_dict() for run in runs],
         }
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        staged = path.with_suffix(".tmp")
+        try:
+            staged.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
         return path

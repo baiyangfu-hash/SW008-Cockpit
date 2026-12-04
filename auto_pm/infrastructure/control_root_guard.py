@@ -7,7 +7,7 @@ import stat
 from collections.abc import Iterable
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 
-from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths, run_git_bounded_text
 
 
 class ControlRootGuardError(RuntimeError):
@@ -17,7 +17,7 @@ class ControlRootGuardError(RuntimeError):
 def clean_git_environment() -> dict[str, str]:
     """Copy the process environment without caller-controlled Git repository overrides.
 
-    The only ``GIT_`` variables that survive are ours: they switch off ``core.safecrlf`` so that Git's advisory
+    The only ``GIT_`` variables that survive are ours: they enable long Windows paths and switch off ``core.safecrlf`` so that Git's advisory
     "LF will be replaced by CRLF" notice cannot masquerade as a diagnostic.  Every caller rejects any stderr output
     as "Git facts contain diagnostics", and without this a repository whose line-ending settings differ from the
     working copy would reject every verification (TD-SW008-050).  Real diagnostics are unaffected.
@@ -33,6 +33,7 @@ def clean_git_environment() -> dict[str, str]:
             "GIT_CONFIG_VALUE_0": "false",
         }
     )
+    enable_windows_git_longpaths(environment)
     return environment
 
 

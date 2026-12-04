@@ -25,7 +25,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -39,6 +39,7 @@ from auto_pm.infrastructure.control_root_guard import (
     require_control_root,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug, worktree_add_args
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
@@ -387,6 +388,11 @@ def caller_agent() -> str:
     ``AI_AGENT`` (D-75) counts as a marker: ``claude-code_…`` is ``claude``, an unrecognised value is "?".
     """
 
+    return _caller_agent_from_roster(AGENT_ROSTER)
+
+
+def _caller_agent_from_roster(roster: Collection[str]) -> str:
+    """Resolve markers against the exact roster visible to the current operation."""
     found: set[str] = set()
     marker = os.environ.get("AUTO_PM_AGENT", "").strip()
     if marker:
@@ -399,11 +405,11 @@ def caller_agent() -> str:
     if generic:
         # AI_AGENT is the generic convention (Claude Code sets e.g. ``claude-code_2-1-317_agent``).  A value that starts with a
         # roster name is that agent; any other non-empty value is an agent we cannot name, so it is refused ("?"), not let through.
-        named = [name for name in sorted(AGENT_ROSTER) if re.match(rf"{re.escape(name)}(?![a-z0-9])", generic)]
+        named = [name for name in sorted(roster) if re.match(rf"{re.escape(name)}(?![a-z0-9])", generic)]
         found.add(named[0] if named else _UNKNOWN_CALLER)
     if not found:
         return ""
-    if len(found) > 1 or not found <= set(AGENT_ROSTER):
+    if len(found) > 1 or not found <= set(roster):
         return _UNKNOWN_CALLER
     return found.pop()
 
@@ -686,7 +692,9 @@ class AgentWorktreeService:
         self._require_inside(path)
         self._stations_dir.mkdir(parents=True, exist_ok=True)
         self._require_inside(path)
-        added = self._git("worktree", "add", "--no-track", "-b", branch, str(path), base_ref)
+        added = self._git(*worktree_add_args(
+            self._root, path, ("--no-track", "-b", branch), base_ref, error_type=AgentWorktreeError,
+        ))
         if added.returncode != 0:
             raise AgentWorktreeError(f"建工位失败：{_detail(added)}")
         self._record_borrow(agent, branch)
@@ -1394,6 +1402,11 @@ class AgentWorktreeService:
             return SweepItem(target, station.kind, False, refusal)
         if station.kind == "run-plan":
             run_id = station.name.upper()
+            if station.name.startswith("~"):
+                slug = verified_compact_run_slug(station.name, station.branch)
+                if not RUN_PLAN_NAME.fullmatch(slug):
+                    return SweepItem(target, "run-plan", False, "无法从登记分支确认这个短目录的原 Run，保留")
+                run_id = slug.upper()
             try:
                 state = self._run_state(run_id)
             except Exception as error:  # noqa: BLE001 - a ledger read failure keeps the worktree
@@ -1713,7 +1726,7 @@ class AgentWorktreeService:
         locked: bool = False,
         deep: bool = True,
     ) -> Station:
-        kind = _kind(path.name)
+        kind = _kind(path.name, branch)
         broken = _broken_reason(path)
         if broken:
             # Never run Git inside it: with no ``.git`` of its own, Git walks up and answers for the control root
@@ -2097,9 +2110,13 @@ def _posix_alive(pid: int) -> bool:
     return True
 
 
-def _kind(name: str) -> str:
+def _kind(name: str, branch: str = "") -> str:
     if base_agent(name):
         return "agent"
+    if is_compact_run_station(name):
+        original = verified_compact_run_slug(name, branch)
+        # With an unverifiable name the run-plan sweep always preserves the directory.
+        return "run-plan" if not original or RUN_PLAN_NAME.fullmatch(original) else "other"
     if RUN_PLAN_NAME.match(name):
         return "run-plan"
     return "other"

@@ -176,7 +176,11 @@ def read_workspace_preference() -> Path | None:
 
 def write_workspace_preference(workspace: str) -> None:
     """用同一目录中的临时文件原子替换用户偏好。"""
-    config_file = Path(get_config_file_path())
+    write_user_preference(Path(get_config_file_path()), workspace)
+
+
+def write_user_preference(config_file: Path, value: str) -> None:
+    """原子写入当前用户目录中的单项偏好。"""
     config_file.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = config_file.with_name(f"{uuid4().hex}.tmp")
     staged = False
@@ -187,7 +191,7 @@ def write_workspace_preference(workspace: str) -> None:
             opener=lambda path, flags: os.open(path, flags, 0o600),
         ) as temporary:
             staged = True
-            temporary.write(workspace)
+            temporary.write(value)
             temporary.flush()
             os.fsync(temporary.fileno())
         os.replace(temporary_path, config_file)

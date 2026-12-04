@@ -15,6 +15,47 @@ from PySide6.QtTest import QTest
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 
 
+def _card_matches(item, mission: str) -> bool:
+    if not mission:
+        return True
+    while item is not None:
+        card = item.property("card")
+        if hasattr(card, "toVariant"):
+            card = card.toVariant()
+        if isinstance(card, dict) and card.get("mission_id") == mission:
+            return True
+        item = item.parentItem()
+    return False
+
+
+def _click_visible(window, lookup, name: str) -> None:
+    """Scroll within legal Flickable bounds, then click a freshly located on-screen control."""
+    for _ in range(100):
+        item = lookup()
+        if item is not None and item.isVisible() and item.isEnabled():
+            pos = item.mapToScene(item.boundingRect().center())
+            visible = window.contentItem().boundingRect().contains(pos)
+            parent = item.parentItem()
+            while parent is not None:
+                local = parent.mapFromScene(pos)
+                if parent.clip() and not parent.boundingRect().contains(local):
+                    visible = False
+                if parent.metaObject().indexOfProperty("contentY") >= 0 and not 0 < local.y() < parent.height():
+                    origin = float(parent.property("originY"))
+                    end = origin + max(0, float(parent.property("contentHeight")) - parent.height())
+                    offset = float(parent.property("contentY")) + local.y() - parent.height() / 2
+                    parent.setProperty("contentY", max(origin, min(end, offset)))
+                    break  # The layout and even the card delegate can change while scrolling.
+                parent = parent.parentItem()
+            else:
+                if visible:
+                    QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                                     QPoint(round(pos.x()), round(pos.y())))
+                    return
+        QTest.qWait(40)
+    raise AssertionError(f"Could not bring enabled control {name!r} into the visible cockpit viewport")
+
+
 def exercise(
     root: Path, pin: str, pid: str, action: str, mission_id: str = "", *, objective: str = "", acceptance: str = "",
     trace: Callable[[str], None] | None = None, studio_sync: Path | None = None,
@@ -28,9 +69,9 @@ def exercise(
         try:
             window, = [r for r in app.topLevelWindows() if r.isVisible()]
 
-            def find(name):
+            def find(name, mission=""):
                 def walk(item):
-                    if item.objectName() == name and item.isVisible() and item.width() > 0:
+                    if item.objectName() == name and item.isVisible() and item.width() > 0 and _card_matches(item, mission):
                         return item
                     for c in item.childItems():
                         if (value := walk(c)) is not None:
@@ -51,20 +92,9 @@ def exercise(
                     time.sleep(0.02)
                 raise AssertionError(f"Timed out waiting for the GUI action: {window.property('statusMessage')}")
 
-            def click(item):
-                assert item.isEnabled()
-                pos = item.mapToScene(item.boundingRect().center())
-                if not 0 < pos.y() < window.height():
-                    flick = item.parentItem()
-                    while flick and flick.metaObject().indexOfProperty("contentY") < 0:
-                        flick = flick.parentItem()
-                    assert flick is not None
-                    flick.setProperty("contentY", max(0, flick.property("contentY") + pos.y() - window.height()/2))
-                    QTest.qWait(120)
-                    pos = item.mapToScene(item.boundingRect().center())
-                assert 0 < pos.y() < window.height()
-                QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
-                                 QPoint(round(pos.x()), round(pos.y())))
+            def click(item, mission=""):
+                name = item.objectName()
+                _click_visible(window, lambda: find(name, mission), name)
 
             if action == "resume-studio":
                 assert studio_sync is not None
@@ -131,7 +161,7 @@ def exercise(
 
             def submit_proof(step: str, mission: str) -> None:
                 name = "approveScopeButton" if step == "scope" else "acceptMissionButton"
-                click(until(lambda: button if (button := find(name)) and button.isEnabled() else None))
+                click(until(lambda: button if (button := find(name, mission)) and button.isEnabled() else None), mission)
                 field = until(lambda: find("humanProofInput"))
                 assert field.property("displayText") == ""
                 assert not until(lambda: find("humanProofSubmit")).isEnabled()
@@ -143,7 +173,7 @@ def exercise(
                     assert store.list_pending_planning_scope_cards(pid)
                 else:
                     assert store.get_mission(mission).state.value == "ACCEPTANCE_PENDING"
-                click(until(lambda: button if (button := find(name)) and button.isEnabled() else None))
+                click(until(lambda: button if (button := find(name, mission)) and button.isEnabled() else None), mission)
                 field = until(lambda: find("humanProofInput"))
                 assert field.property("text") == ""
                 field.setProperty("text", pin)
@@ -158,7 +188,12 @@ def exercise(
             if action == "scope-run-accept":
                 assert trace is not None
                 submit_proof("scope", "")
-                trace("GUI scope accepted; awaiting native verification")
+                mission, = store.list_missions(pid)
+                assert not store.list_runs(mission.root_work_id, include_terminal=True)
+                trace("GUI scope accepted; zero runs before the explicit start")
+                start_button = until(lambda: button if (button := find("startMissionButton"))
+                                     and button.isVisible() and button.isEnabled() else None)
+                click(start_button)
 
                 def ready_for_acceptance():
                     missions = store.list_missions(pid)
@@ -166,7 +201,7 @@ def exercise(
                         return missions[0]
                     return None
 
-                # The same GUI worker starts the isolated process and verifies it. Only
+                # The explicit start starts the isolated process and verifies it. Only
                 # observe the ledger while waiting; the harness cannot advance the Mission.
                 ready = until(ready_for_acceptance, attempts=9000)
                 trace("native verification reached final review")

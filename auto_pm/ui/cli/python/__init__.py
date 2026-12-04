@@ -253,6 +253,12 @@ def cmd_repair(
         for item in not_repaired:
             console.print(f"  - {item}")
         ctx.exit(1)
+    remaining = [item for item in py_svc.check_project_spec(proj.path, project_id)["checks"] if not item["ok"]]
+    if remaining:
+        console.print("[yellow]当前工程仍有未通过的检查：[/yellow]")
+        for item in remaining:
+            console.print(f"  - {item['name']} {item['detail']}")
+        ctx.exit(1)
     if not items:
         console.print("[green]项目完全合规，无需修复。[/green]")
 

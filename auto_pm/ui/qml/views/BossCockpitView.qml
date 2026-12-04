@@ -107,6 +107,7 @@ Item {
     signal evidenceRequested(string projectId)
     signal startConfirmed(string missionId)
     signal acceptanceConfirmed(string missionId, bool pinRequired)
+    signal focusRequested(var choice)
     signal syncRetryRequested(string missionId)
     signal scopeApprovalConfirmed(string requestId, string planHash, bool pinRequired)
     signal actionAlertDismissed()
@@ -448,6 +449,12 @@ Item {
                 delegate: Components.MissionBoard {
                     Layout.fillWidth: true
                     board: modelData
+                    onCopyDeskRequested: function(projectId, missionId) {
+                        var result = pmCockpitBridge.copyDeskHandoff(projectId, missionId)
+                        if (!result.success) root.scopeError(result.message)
+                        root.dailyReceipt = result.message
+                    }
+                    onFocusRequested: function(choice) { root.focusRequested(choice) }
                 }
             }
 

@@ -2018,7 +2018,7 @@ class ContinuityStore:
             return self._get_planning_draft(row)
 
     def get_planning_draft_specs(
-        self, request_id: str
+        self, request_id: str, *, require_binding: bool = True
     ) -> tuple[tuple[str, str, str], ...]:
         """Read the immutable spec bindings used to hash one planning card."""
 
@@ -2032,7 +2032,7 @@ class ContinuityStore:
                 FROM planning_draft_spec_bindings WHERE request_id=? ORDER BY spec_id""",
                 (request_id,),
             ).fetchall()
-        if not rows:
+        if not rows and require_binding:
             raise ContinuityStoreError("PlanningDraft 尚未绑定真实规范版本")
         return tuple(
             (str(row["spec_id"]), str(row["canonical_path"]), str(row["version"]))
@@ -2047,6 +2047,14 @@ class ContinuityStore:
             return conn.execute(
                 "SELECT 1 FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
             ).fetchone() is not None
+
+    def approved_plan_hash_for_decision(self, decision_id: str) -> str | None:
+        """The original approval hash, also for team ledgers and imported legacy Decisions."""
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT plan_hash FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
+            ).fetchone()
+        return str(row["plan_hash"]) if row is not None else None
 
     def get_planning_draft_decision_id(
         self, request_id: str, change_id: str, plan_hash: str
@@ -2411,6 +2419,7 @@ class ContinuityStore:
                 risks=card.risks,
                 non_goals=card.non_goals,
                 spec_sources=card.spec_sources,
+                spec_content_sha256=card.spec_content_sha256,
                 execution_grant=card.execution_grant,
             )
         except ValueError as error:
@@ -3303,10 +3312,12 @@ class ContinuityStore:
 
     def get_execution_intent(self, operation_id: str) -> ExecutionIntent | None:
         """Read the durable intent without deriving state from a Run or worktree."""
-        key = self._execution_intent_key(operation_id)
         with self._read_connection() as conn:
-            row = self._event_by_key(conn, key)
-            return None if row is None else self._execution_intent_from_event(row, operation_id)
+            return self._get_execution_intent(conn, operation_id)
+
+    def _get_execution_intent(self, conn: sqlite3.Connection, operation_id: str) -> ExecutionIntent | None:
+        row = self._event_by_key(conn, self._execution_intent_key(operation_id))
+        return None if row is None else self._execution_intent_from_event(row, operation_id)
 
     def reserve_execution_intent(
         self, intent: ExecutionIntent
@@ -3332,6 +3343,18 @@ class ContinuityStore:
                     return existing, False
                 receipt = intent.receipt
                 work = self._get_work(conn, receipt.work_id)
+                desk_mission = self._desk_mission_of_work(conn, work)
+                if desk_mission is not None:
+                    from auto_pm.application.core.desk_access import order_run_id
+
+                    actor = self._require_desk_actor(conn, desk_mission, work, expected_provider=receipt.executor_id)
+                    if (intent.operation_id != f"desk:{desk_mission.mission_id}"
+                            or receipt.mission_id != desk_mission.mission_id
+                            or receipt.run_id != order_run_id(desk_mission.mission_id)
+                            or receipt.adapter.value != "manual" or receipt.owner_id != f"manual:{actor}"
+                            or receipt.worktree_mode.value != "ISOLATED" or receipt.owned_paths != work.scope_paths
+                            or receipt.declared_dirty_paths != desk_mission.authority.routing.declared_dirty_paths):
+                        raise ContinuityStoreError("工位派发与当前批准的主办、运行号或范围不一致")
                 if work.state not in {WorkState.READY, WorkState.IN_PROGRESS}:
                     raise ContinuityStoreError("只有 READY/IN_PROGRESS Work 可以准备执行")
                 if work.subject_project_id != receipt.subject_project_id or not all(
@@ -3495,7 +3518,9 @@ class ContinuityStore:
                         raise ContinuityStoreError("个人微任务仓库与当前任务及个人账本不匹配")
                 elif not any(
                     target.is_relative_to((base / ".auto-pm" / "microtasks").resolve())
-                    for base in (self.workspace_root, Path(receipt.worktree_path))
+                    or (target.parent == (base / ".auto-pm" / "m").resolve()
+                        and target == microtask_repository_path(base, plan.operation_id))
+                    for base in (Path(receipt.worktree_path), self.workspace_root)
                 ):
                     raise ContinuityStoreError("MicrotaskPlan repository_path 越界")
                 self._append_event(
@@ -3802,6 +3827,10 @@ class ContinuityStore:
     def get_work(self, work_id: str) -> WorkItem:
         with self._read_connection() as conn:
             return self._get_work(conn, work_id)
+
+    def desk_mission_for_work(self, work_id: str) -> Mission | None:
+        with self._read_connection() as conn:
+            return self._desk_mission_of_work(conn, self._get_work(conn, work_id))
 
     def get_mission(self, mission_id: str) -> Mission:
         with self._read_connection() as conn:
@@ -4692,6 +4721,18 @@ class ContinuityStore:
             stored_values["created_at"] = now
             stored_values["updated_at"] = now
             work = self._get_work(conn, stored_values["work_id"])
+            # Alternate CLI and SDK starts must refer to the exact authorized manual dispatch.
+            desk_mission = self._desk_mission_of_work(conn, work)
+            if desk_mission is not None:
+                from auto_pm.application.core.desk_access import order_run_id
+
+                actor = self._require_desk_actor(conn, desk_mission, work)
+                op = self._get_execution_intent(conn, "desk:" + desk_mission.mission_id)
+                if (op is None or run_id != order_run_id(desk_mission.mission_id) or executor_id != "manual:" + actor
+                        or adapter != "manual" or tuple(owned_paths) != work.scope_paths
+                        or tuple(declared_dirty_paths) != desk_mission.authority.routing.declared_dirty_paths
+                        or op.receipt.owner_id != executor_id or op.receipt.worktree_path != stored_values["worktree_path"]):
+                    raise ContinuityStoreError("Run 必须来自本工单已登记的主办与隔离工位")
             if work.state not in {WorkState.READY, WorkState.IN_PROGRESS}:
                 raise ContinuityStoreError("只有 READY/IN_PROGRESS Work 可以创建 Run")
             if not all(
@@ -5227,6 +5268,8 @@ class ContinuityStore:
                 "result_version": expected_version + 1,
             }
             current = self._get_run(conn, run_id)
+            if self._desk_mission_of_work(conn, self._get_work(conn, current.work_id)) is not None:
+                raise ContinuityStoreError("手动领取只记录工单回执，不能记录成模型进程启动")
             if current.version != expected_version or current.state is not RunState.READY:
                 raise ContinuityStoreError("Run 不存在、非 READY 或版本冲突")
             if current.executor_id != owner_id:
@@ -6883,6 +6926,7 @@ class ContinuityStore:
             if lease_seconds > 3_600:
                 raise ContinuityStoreError("新 lease 移交 lease_seconds 必须在 60 到 3600 之间")
             handoff = self._validated_handoff_receipt(conn, handoff_id)
+            self._require_original_desk_holder(conn, handoff.run_id, receiver_id)
             if handoff.to_owner != receiver_id:
                 raise ContinuityStoreError("接收方与 Handoff to_owner 不一致")
             self._refuse_if_parked(conn, handoff.run_id, "不能接手（pm takeover）")
@@ -8607,6 +8651,7 @@ class ContinuityStore:
             "new_token_sha256": self._lease_token_fingerprint(new_token),
         }
         with self._transaction() as conn:
+            self._require_original_desk_holder(conn, run_id, claimant_id)
             existing = self._event_by_key(conn, idempotency_key)
             if existing is not None:
                 payload = self._validated_event_payload(existing, label="lease 回收")
@@ -8727,6 +8772,43 @@ class ContinuityStore:
                 now=observed_at,
             )
         )
+
+    def _desk_mission_of_work(self, conn: sqlite3.Connection, work: WorkItem) -> Mission | None:
+        if not self._table_exists(conn, "mission_items"):
+            return None
+        rows = conn.execute(
+            "SELECT mission_id FROM mission_items WHERE subject_project_id=? AND json_extract(authority_json,'$.decision_id')=? "
+            "AND json_array_length(authority_json,'$.routing.allowed_providers')>0",
+            (work.subject_project_id, work.authorization_ref),
+        ).fetchall()
+        if len(rows) > 1:
+            raise ContinuityStoreError("工单授权对应多个 Mission")
+        return self._get_mission(conn, rows[0][0]) if rows else None
+
+    def _require_desk_actor(
+        self, conn: sqlite3.Connection, mission: Mission, work: WorkItem, *, expected_provider: str = "",
+    ) -> str:
+        from auto_pm.application.core.desk_access import DeskCredentialStore, _validate_work_order
+
+        try:
+            actor, _ = DeskCredentialStore._session_in_connection(self.workspace_root, conn, expected_provider=expected_provider)
+            _validate_work_order(lambda work_id: self._get_work(conn, work_id), mission, work, actor)
+        except (ValueError, RuntimeError) as error:
+            raise ContinuityStoreError(str(error)) from error
+        return actor
+
+    def _require_original_desk_holder(self, conn: sqlite3.Connection, run_id: str, requested_owner: str) -> None:
+        run = self._get_run(conn, run_id)
+        mission = self._desk_mission_of_work(conn, self._get_work(conn, run.work_id))
+        if mission is not None:
+            from auto_pm.application.core.desk_access import DeskCredentialStore
+
+            try:
+                actor, _ = DeskCredentialStore._session_in_connection(self.workspace_root, conn)
+            except (ValueError, RuntimeError) as error:
+                raise ContinuityStoreError(str(error)) from error
+            if requested_owner != run.executor_id or requested_owner != "manual:" + actor:
+                raise ContinuityStoreError("该 Run 只允许原授权主办接续")
 
     def _parked_mission_of_work(self, conn: sqlite3.Connection, work: WorkItem) -> str | None:
         """The parked Mission whose Decision authorizes ``work``, if any (TD-071): a parked card's
@@ -9124,6 +9206,8 @@ class ContinuityStore:
                 raise ContinuityStoreError("搁着的 Mission 缺少未拿回的搁着记录（数据不一致）")
             park = MissionPark.model_validate(dict(park_row))
             run = self._get_run(conn, park.run_id)
+            if mission.authority.routing.allowed_providers and new_owner_id != run.executor_id:
+                raise ContinuityStoreError("拿回原工单必须沿用原主办")
             if run.state is not RunState.BLOCKED:
                 raise ContinuityStoreError(f"搁着的 Run 应为 BLOCKED（当前 {run.state.value}）")
             restored_state = self._state_after_unpark(

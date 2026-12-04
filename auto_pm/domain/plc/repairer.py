@@ -107,20 +107,15 @@ class PlcRepairer:
         project_id = self._checker.resolve_project_id(project_path)
         project_name = os.path.basename(project_path)
 
-        # 2. 遍历检查项，对 FAIL 项执行修复；Spec Snapshot 的 WARN 也允许自动补齐
+        # 工程的规范基线只经 project snapshot --apply 显式更新。
         for item in result.before_check.items:
-            should_repair = item.status == "fail" or (
-                item.item == "Spec Snapshot" and item.status == "warn"
-            )
-            if not should_repair:
+            if item.status != "fail":
                 continue
 
             if item.item == ".plc.json":
                 self._repair_plc_json(project_path, project_id, project_name, result, dry_run)
             elif item.item == "PM_SESSION":
                 self._repair_pm_session(project_path, project_id, project_name, result, dry_run)
-            elif item.item == "Spec Snapshot":
-                self._repair_spec_snapshot(project_path, result, dry_run)
             elif item.item == "PRD 目录":
                 self._repair_prd_dir(project_path, project_id, project_name, result, dry_run)
             elif (doc_name := self._is_prd_doc_item(item.item)) is not None:
@@ -438,151 +433,6 @@ class PlcRepairer:
             status="fixed",
             detail="已创建最小 PM_SESSION 骨架",
         )
-
-    def _repair_spec_snapshot(
-        self,
-        project_path: str,
-        result: RepairResult,
-        dry_run: bool,
-    ) -> None:
-        """修复 Spec Snapshot 版本漂移
-
-        读取 PM_SESSION 中的 Spec Snapshot 表格，对比 spec_registry.json，
-        将漂移的版本号更新为注册表中的最新版本。
-
-        Args:
-            project_path: 项目根目录绝对路径
-            result: 修复结果对象
-            dry_run: 仅预览不执行
-        """
-        from auto_pm.plc.spec_snapshot import (
-            compare_versions,
-            ensure_spec_snapshot_section,
-            load_spec_registry,
-            parse_spec_snapshot,
-            update_spec_snapshot,
-        )
-
-        # 1. 查找 PM_SESSION 文件路径
-        project_id = self._checker.resolve_project_id(project_path)
-        pm_session_path = os.path.join(project_path, f"PM_SESSION_{project_id}.md")
-
-        if not os.path.isfile(pm_session_path):
-            # PM_SESSION 不存在，跳过（由 _repair_pm_session 处理）
-            result.add(
-                item="Spec Snapshot",
-                action="修复 Spec Snapshot 版本漂移",
-                destructive=False,
-                status="skipped",
-                detail="PM_SESSION 文件不存在，跳过",
-            )
-            return
-
-        # 2. 解析 Spec Snapshot 并加载注册表
-        registry = load_spec_registry(self.workspace_root)
-        snapshot = parse_spec_snapshot(pm_session_path)
-
-        # 3. 边界情况：registry 缺失时无法修复
-        if registry is None:
-            result.add(
-                item="Spec Snapshot",
-                action="修复 Spec Snapshot 版本漂移",
-                destructive=False,
-                status="skipped",
-                detail="spec_registry.json 不可用，无法修复",
-            )
-            return
-
-        # 4. Spec Snapshot 缺失时，补齐基线章节而不是直接跳过
-        if not snapshot:
-            spec_ids = self._select_spec_snapshot_baseline(registry)
-            detail = f"将补齐 Spec Snapshot 区块，写入 {len(spec_ids)} 条规范基线"
-            if dry_run:
-                result.add(
-                    item="Spec Snapshot",
-                    action="[DRY-RUN] 补齐 Spec Snapshot 区块",
-                    destructive=False,
-                    status="skipped",
-                    detail=detail,
-                )
-                return
-
-            success = ensure_spec_snapshot_section(
-                pm_session_path,
-                registry,
-                spec_ids=spec_ids,
-            )
-            result.add(
-                item="Spec Snapshot",
-                action="补齐 Spec Snapshot 区块",
-                destructive=False,
-                status="fixed" if success else "failed",
-                detail=detail if success else "写入 Spec Snapshot 区块失败",
-            )
-            return
-
-        # 5. 对比版本，获取漂移项
-        drifts = compare_versions(snapshot, registry)
-
-        if not drifts:
-            result.add(
-                item="Spec Snapshot",
-                action="修复 Spec Snapshot 版本漂移",
-                destructive=False,
-                status="skipped",
-                detail="无版本漂移，无需修复",
-            )
-            return
-
-        # 6. 构造漂移描述
-        drift_descs = [f"{d.spec_id} {d.snapshot_version}→{d.registry_version}" for d in drifts]
-        drift_summary = ", ".join(drift_descs)
-
-        # 7. 执行修复或预览
-        if dry_run:
-            result.add(
-                item="Spec Snapshot",
-                action="[DRY-RUN] 更新 Spec Snapshot 版本号",
-                destructive=False,
-                status="skipped",
-                detail=f"将更新 {len(drifts)} 条规范版本: {drift_summary}",
-            )
-            return
-
-        # 8. 调用公共函数更新 PM_SESSION（V0.3.2 提取为 spec_snapshot.update_spec_snapshot）
-        success = update_spec_snapshot(pm_session_path, drifts)
-        if success:
-            result.add(
-                item="Spec Snapshot",
-                action="更新 Spec Snapshot 版本号",
-                destructive=False,
-                status="fixed",
-                detail=f"更新 {len(drifts)} 条规范版本: {drift_summary}",
-            )
-        else:
-            result.add(
-                item="Spec Snapshot",
-                action="更新 Spec Snapshot 版本号",
-                destructive=False,
-                status="failed",
-                detail=f"写入 PM_SESSION 失败或无内容变更: {drift_summary}",
-            )
-
-    @staticmethod
-    def _select_spec_snapshot_baseline(registry: dict[str, str]) -> list[str]:
-        preferred_ids = [
-            "PM-042",
-            "DEV-001",
-            "PROJ-016",
-            "LSP-905",
-            "LSP-906",
-            "LSP-907",
-            "TOOL-908",
-            "STD-850",
-            "STD-901",
-        ]
-        selected = [spec_id for spec_id in preferred_ids if spec_id in registry]
-        return selected or sorted(registry)
 
     def _repair_prd_dir(
         self,
