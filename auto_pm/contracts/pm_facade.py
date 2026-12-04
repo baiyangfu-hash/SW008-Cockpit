@@ -21,6 +21,7 @@ from auto_pm.contracts.execution_adapter import ExecutionAdapterKind, WorktreeMo
 from auto_pm.contracts.intake import IntakeClassification
 from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.plan_checklist import PlanChecklist
+from auto_pm.contracts.planning_workflow import ScopeApprovalStage
 
 
 class PmIntent(BaseModel):
@@ -337,6 +338,8 @@ class SubmittedPlanningScopeCard(BaseModel):
     objective: str
     revision: int
     superseded: bool
+    approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
+    existing_mission_id: str = ""
     submitted_by: str
     submitted_at: str
 
@@ -366,6 +369,7 @@ class PlanningDraftOverview(BaseModel):
     change_id: str
     card_revision: int
     approved: bool
+    approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
 
     @field_validator("created_at")
     @classmethod

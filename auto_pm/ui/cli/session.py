@@ -37,6 +37,7 @@ from auto_pm.application.core.pm_session_service import (
     PmSessionCheckService,
     PmSessionParser,
     generate_view,
+    select_pm_session,
 )
 from auto_pm.ui.cli.caller_path import CallerPath
 from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
@@ -86,28 +87,6 @@ def _find_pm_session_files(root: Path) -> list[Path]:
     return sorted(candidates)
 
 
-def _find_pm_session_file(project_root: Path, project_id: str | None = None) -> Path:
-    """查找项目目录下的 PM_SESSION 文件"""
-    if project_id:
-        target = project_root / f"PM_SESSION_{project_id}.md"
-        if target.exists():
-            return target
-    # 模糊查找
-    candidates = list(project_root.glob("PM_SESSION_*.md"))
-    # 排除备份文件
-    candidates = [c for c in candidates if ".bak" not in c.name and "archive" not in c.name]
-    if not candidates:
-        raise FileNotFoundError(
-            f"在 {project_root} 下未找到 PM_SESSION_*.md 文件"
-        )
-    if len(candidates) > 1:
-        raise ValueError(
-            f"在 {project_root} 下找到多个 PM_SESSION 文件: {candidates}，"
-            f"请通过 --project-id 指定"
-        )
-    return candidates[0]
-
-
 @click.group(name="pm-session")
 def pm_session_group() -> None:
     """PM_SESSION 管理 - 检查/归档/视图（CHG-088 Stage 2）"""
@@ -142,7 +121,7 @@ def cmd_check(
     root = project_root if project_root else ws
 
     # 当未指定 --project-root 时，递归扫描工作空间中的所有 PM_SESSION 文件
-    if project_root is None:
+    if project_root is None and not project_id:
         pm_files = _find_pm_session_files(ws)
         if not pm_files:
             console.print(
@@ -175,7 +154,7 @@ def cmd_check(
 
     # 指定了 --project-root 时，单文件检查
     try:
-        pm_file = _find_pm_session_file(root, project_id)
+        pm_file = select_pm_session(root, project_id, workspace=project_root is None and bool(project_id))
     except (FileNotFoundError, ValueError) as e:
         console.print(f"[red]错误: {e}[/red]")
         raise SystemExit(2) from e
@@ -273,7 +252,9 @@ def cmd_archive(
     ws = _resolve_workspace(workspace, ctx)
 
     if auto_mode:
-        _cmd_archive_auto(ws, dry_run, not no_backup)
+        if project_id:
+            raise click.UsageError("--auto 是批量操作；指定项目时请用 --section 选择归档章节。")
+        _cmd_archive_auto(project_root or ws, dry_run, not no_backup)
         return
 
     if section_number is None:
@@ -282,14 +263,14 @@ def cmd_archive(
 
     root = project_root if project_root else ws
     try:
-        pm_file = _find_pm_session_file(root, project_id)
+        pm_file = select_pm_session(root, project_id, workspace=project_root is None and bool(project_id))
     except (FileNotFoundError, ValueError) as e:
         console.print(f"[red]错误: {e}[/red]")
         raise SystemExit(2) from e
 
     # 自动生成归档文件路径
     if archive_file is None:
-        archive_dir = root / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME
+        archive_dir = pm_file.parent / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME
         # 从 PM_SESSION 文件名提取 project_id
         stem = pm_file.stem  # PM_SESSION_SW-2026-008
         pid = stem.replace("PM_SESSION_", "") if stem.startswith("PM_SESSION_") else "PROJECT"
@@ -494,7 +475,7 @@ def cmd_view(
     ws = _resolve_workspace(workspace, ctx)
     root = project_root if project_root else ws
     try:
-        pm_file = _find_pm_session_file(root, project_id)
+        pm_file = select_pm_session(root, project_id, workspace=project_root is None and bool(project_id))
     except (FileNotFoundError, ValueError) as e:
         console.print(f"[red]错误: {e}[/red]")
         raise SystemExit(2) from e

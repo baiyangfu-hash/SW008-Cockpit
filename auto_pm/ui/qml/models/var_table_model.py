@@ -21,15 +21,20 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import (
+    Property,
     QAbstractTableModel,
     QModelIndex,
     QPersistentModelIndex,
     Qt,
+    Signal,
     Slot,
 )
+
+from auto_pm.domain.vartable.io_points_document import IoPointsDocument
 
 # ── 8 列定义 ──────────────────────────────────────────────
 COLUMNS: tuple[str, ...] = (
@@ -139,10 +144,88 @@ class VarTableModel(QAbstractTableModel):
     支持 setEntries / setData / 批量操作 / 撤销重做。
     """
 
+    sourceChanged = Signal()
+    historyChanged = Signal()
+
     def __init__(self, parent: Any = None) -> None:
         super().__init__(parent)
         self._rows: list[list[str]] = []  # 每行为 8 字段字符串列表
         self._undo_stack = UndoStack(max_size=100)
+        self.document: IoPointsDocument | None = None
+        self._dirty = False
+        self._generation = 0
+        self.file_message = ""
+        self._unsaved: dict[tuple[str, Path], tuple[IoPointsDocument, list[list[str]], UndoStack]] = {}
+        self.dataChanged.connect(self._edited)
+
+    def _edited(self) -> None:
+        self._dirty = True
+        self.historyChanged.emit()
+
+    @Property(str, notify=sourceChanged)
+    def boundProjectId(self) -> str:
+        return self.document.project_id if self.document else ""
+
+    @Property(bool, notify=historyChanged)
+    def dirty(self) -> bool:
+        return self._dirty
+
+    @Property(str, notify=sourceChanged)
+    def fileMessage(self) -> str:
+        return self.file_message
+
+    @Property(int, notify=sourceChanged)
+    def generation(self) -> int:
+        """Change when replacing displayed data, including samples and recovered edits."""
+        return self._generation
+
+    @Property(int, notify=sourceChanged)
+    def entryCount(self) -> int:
+        return len(self._rows)
+
+    @Property(bool, notify=historyChanged)
+    def undoAvailable(self) -> bool:
+        return self.canUndo()
+
+    @Property(bool, notify=historyChanged)
+    def redoAvailable(self) -> bool:
+        return self.canRedo()
+
+    def set_file_message(self, message: str) -> None:
+        self.file_message = message
+        self.sourceChanged.emit()
+
+    def leave_document(self) -> None:
+        """Retain unsaved edits in this window when moving to another project or demo."""
+        if self.document and self._dirty:
+            key = self.document.project_id, self.document.path
+            self._unsaved[key] = (self.document, self._rows, self._undo_stack)
+        self.clear()
+
+    def restore_edits(self, project_id: str, path: Path) -> bool:
+        saved = self._unsaved.pop((project_id, path), None)
+        if saved is None:
+            return False
+        self._generation += 1
+        self.beginResetModel()
+        self.document, self._rows, self._undo_stack = saved
+        self._dirty = True
+        self.endResetModel()
+        self.historyChanged.emit()
+        self.set_file_message("已恢复当前工程在本窗口中的未保存编辑")
+        return True
+
+    def bind_document(self, document: IoPointsDocument) -> None:
+        self.setEntries(document.rows)
+        self.document = document
+        self.set_file_message("已载入 " + document.path.name)
+
+    def saved_document(self, document: IoPointsDocument) -> None:
+        self.document = document
+        self._dirty = False
+        self.historyChanged.emit()
+        self.set_file_message("变量表保存成功")
+
 
     # ── QAbstractTableModel 必须实现 ───────────────────────
 
@@ -242,6 +325,7 @@ class VarTableModel(QAbstractTableModel):
         QML 端传入 [[station, signal_type, address, tag, signal_name, device, comment], ...]
         模型内部补齐 # 列。
         """
+        self._generation += 1
         self.beginResetModel()
         self._rows = []
         for entry in entries:
@@ -265,16 +349,25 @@ class VarTableModel(QAbstractTableModel):
             else:
                 continue
             self._rows.append(row)
-        self._undo_stack.clear()
+        self._undo_stack = UndoStack()
+        self.document = None
+        self._dirty = False
         self.endResetModel()
+        self.historyChanged.emit()
+        self.set_file_message("")
 
     @Slot()
     def clear(self) -> None:
         """清空变量表"""
+        self._generation += 1
         self.beginResetModel()
         self._rows = []
-        self._undo_stack.clear()
+        self._undo_stack = UndoStack()
+        self.document = None
+        self._dirty = False
         self.endResetModel()
+        self.historyChanged.emit()
+        self.set_file_message("")
 
     @Slot(int, int, str, result=bool)
     def setCell(self, row: int, col: int, value: str) -> bool:

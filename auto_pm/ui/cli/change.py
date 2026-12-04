@@ -38,6 +38,7 @@ from auto_pm.change.constants import (
     URGENCY_LEVELS,
 )
 from auto_pm.change.track_classifier import ChangeTrack, ChangeTrackClassifier
+from auto_pm.infrastructure.personal_planning import change_ledger_directory
 from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.models import ChangeRequest
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval, require_approval_pin
@@ -525,7 +526,7 @@ def cmd_verify(
 
     \b
     --ledger-check: 对账门禁，检测台账与 CHG 文件的一致性
-      退出码 0 = 对账无差异，且所有变更单都已在 HEAD 提交里（门禁通过）
+      退出码 0 = 对账无差异，共享变更单另需在 HEAD 提交里（门禁通过）
       退出码 1 = 项目不存在
       退出码 2 = 有差异（门禁失败，需用 ledger reconcile --fix 修复），或有变更单未提交（先提交再验证）
     --section5-dry-run: 只读扫描存量变更单 §5.1 机读路径清单，不修改文件、不阻断（退出码 0）
@@ -543,9 +544,13 @@ def cmd_verify(
         console.print(f"[red]错误: 项目不存在: {project_id}[/red]")
         ctx.exit(1)
 
+    directory = change_ledger_directory(
+        app_ctx.workspace_root, project_id, project_path, shared=bool(ctx.meta.get("shared_changes"))
+    )
+    console.print(f"  台账目录: {directory}", markup=False)
     if section5_dry_run:
-        change_svc = ChangeService(app_ctx.workspace_root)
-        dry_report = change_svc.dry_run_section5_paths(project_id, project_path=str(project_path))
+        change_svc = _changes(ctx)
+        dry_report = change_svc.dry_run_section5_paths(project_id, project_path=str(directory))
         counts = dry_report["counts"]
         console.print()
         console.print(f"[bold cyan]═══ 变更单 §5.1 机读路径存量干跑（只读）: {project_id} ═══[/bold cyan]")
@@ -568,17 +573,16 @@ def cmd_verify(
     from auto_pm.change.ledger_reconciler import LedgerReconciler
 
     reconciler = LedgerReconciler()
-    diff = reconciler.reconcile(project_path)
+    diff = reconciler.reconcile(str(directory))
 
     console.print()
     console.print(f"[bold cyan]═══ 变更单对账门禁: {project_id} ═══[/bold cyan]")
     console.print(f"  [cyan]结果:[/cyan] {diff.summary()}")
 
-    from auto_pm.ui.cli.ledger import exit_with_tracking, print_chg_tracking_warning
+    from auto_pm.ui.cli.ledger import exit_with_tracking
 
     if diff.is_clean:
         console.print("[green]✅ 门禁通过: 台账与变更单文件一致[/green]")
-        exit_with_tracking(ctx, 0, project_path, verbose=verbose, block=True)
     else:
         console.print("[red]❌ 门禁失败: 检测到差异[/red]")
         if diff.missing_in_ledger:
@@ -587,9 +591,13 @@ def cmd_verify(
             console.print(f"  [yellow]台账孤儿 {len(diff.orphan_in_ledger)} 条: {', '.join(diff.orphan_in_ledger)}[/yellow]")
         if diff.status_mismatches:
             console.print(f"  [red]状态不一致 {len(diff.status_mismatches)} 条[/red]")
-        console.print("[dim]提示: 运行 `auto-pm ledger reconcile <PID> --fix` 自动修复缺失行和状态不一致[/dim]")
-        print_chg_tracking_warning(project_path, verbose=verbose, block=True)
-        ctx.exit(2)
+        target = " --shared" if ctx.meta.get("shared_changes") else ""
+        console.print(f"[dim]提示: 运行 `auto-pm ledger reconcile {project_id}{target} --fix` 自动修复缺失行和状态不一致[/dim]")
+
+    code = 0 if diff.is_clean else 2
+    if directory != Path(project_path):
+        ctx.exit(code)
+    exit_with_tracking(ctx, code, directory, verbose=verbose, block=True)
 
 
 @change_group.command(name="transition")

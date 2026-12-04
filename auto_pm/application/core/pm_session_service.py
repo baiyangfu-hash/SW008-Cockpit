@@ -44,6 +44,46 @@ ARCHIVE_DIR_PARENT = PG_CLOSING_DIR
 LEGACY_ARCHIVE_DIR_PARENT = "00_项目管理"
 ARCHIVE_FILE_PATTERN = "PM_SESSION_{project_id}_archive_{version}.md"
 
+
+def select_pm_session(root: Path, project_id: str | None = None, *, workspace: bool = False) -> Path:
+    """Resolve a single project's legacy session. Explicit IDs never fall back to another file."""
+    if workspace:
+        from auto_pm.application.core.project_service import ProjectService
+
+        projects = ProjectService(str(root))
+        if project_id:
+            selected = projects.get_project(project_id)
+            if selected is None:
+                raise FileNotFoundError(f"未找到指定项目：{project_id}")
+        else:
+            candidates = projects.list_projects()
+            if len(candidates) > 1:
+                raise ValueError("工作区有多个工程，请先选择项目或指定 --project-root。")
+            selected = candidates[0] if candidates else None
+        if selected:
+            root = Path(selected.path)
+            # Bound personal checkouts use a local task ID while older files
+            # retain the project's original ID. Resolve this only in that checkout.
+            if selected.project_id.startswith("LOCAL-"):
+                from auto_pm.application.core.project_scanner import ProjectScanner
+
+                metadata = ProjectScanner(str(root)).try_identify_project(str(root))
+                project_id = metadata.project_id if metadata else selected.project_id
+            else:
+                project_id = selected.project_id
+    files = sorted(path for path in root.glob("PM_SESSION_*.md")
+                   if path.is_file() and ".bak" not in path.name and "archive" not in path.name.lower())
+    if project_id:
+        files = [path for path in files if path.name == f"PM_SESSION_{project_id}.md"]
+    if not files:
+        raise FileNotFoundError(f"{root} 中没有项目 {project_id or ''} 的 PM_SESSION 文件")
+    if len(files) > 1:
+        raise ValueError(f"{root} 中有多份 PM_SESSION 文件，请指定项目编号。")
+    file = files[0]
+    if file.is_symlink() or file.resolve().parent != root.resolve():
+        raise ValueError(f"会话文件不属于所选工程目录：{file}")
+    return file
+
 # §8 Handoff Notes 条目识别前缀（CHG-109 条目级归档）
 SECTION8_CURRENT_STATE_PREFIX = "- current_state"
 SECTION8_SKILL_HANDOFF_PREFIX = "- skill_handoff"

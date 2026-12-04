@@ -11,6 +11,20 @@ import sys
 import tempfile
 import time
 
+RUN_REQUIRED_TESTS = """
+import sys
+import xml.etree.ElementTree as ET
+import pytest
+
+suite, report = sys.argv[1:]
+status = pytest.main(["-q", "-ra", "--import-mode=importlib", "--junitxml", report, suite])
+if status:
+    sys.exit(status)
+cases = ET.parse(report).findall(".//testcase")
+if not cases or any(case.find("skipped") is not None for case in cases):
+    sys.exit("Required installed-product cases were skipped or missing")
+"""
+
 PROBE = r"""
 import importlib, importlib.metadata as md, json, sys
 from pathlib import Path
@@ -247,12 +261,22 @@ def main() -> int:
                     (source / "tests/unit_portable" / plain_folder_probe.name).read_bytes()
                 )
                 stage("08-personal-plain-drafts", [
-                    str(python), "-I", "-X", "utf8", "-c",
-                    "import pytest, sys, xml.etree.ElementTree as ET; "
-                    "status = pytest.main(['-q', '--import-mode=importlib', '--junitxml', sys.argv[2], sys.argv[1]]); "
-                    "sys.exit(status or int(next(ET.parse(sys.argv[2]).iter('skipped'), None) is not None))",
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
                     str(plain_folder_probe), str(reports / "plain-draft-checks.xml"),
                 ], 120)
+                # Keep the protection tests outside the checkout so all product imports come from the wheel.
+                protection_tests = trial / "project-data-tests"
+                protection_tests.mkdir()
+                for name in ("vartable", "implementation_privacy", "change_ledger", "project_identity",
+                             "delivery_selection", "hooks"):
+                    test_file = f"test_m1_{name}.py"
+                    (protection_tests / test_file).write_bytes(
+                        (source / "tests/unit_portable" / test_file).read_bytes()
+                    )
+                stage("08-project-data-protection", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(protection_tests), str(reports / "project-data-checks.xml"),
+                ], 240)
                 # Execute the private, single-checkout authority regression against this installed wheel.
                 stage("08-personal-scope-identity", [
                     str(python), "-I", "-X", "utf8", "-c",

@@ -277,7 +277,8 @@ class ContinuityResumeService:
                 human_proof = proof
             if proof.status == "BLOCKED":
                 planning = tuple(item.with_readiness(proof) for item in planning)
-                if next_action in {"AWAIT_USER_ACCEPTANCE", "AWAIT_HUMAN_SCOPE_REVIEW"}:
+                if next_action in {"AWAIT_USER_ACCEPTANCE", "AWAIT_HUMAN_SCOPE_REVIEW",
+                                   "RESUME_SCOPE_APPROVAL", "START_APPROVED_SCOPE"}:
                     next_action = "RESTORE_APPROVAL_POLICY"
 
         read_set = tuple(item.path for item in context.read_set) + (

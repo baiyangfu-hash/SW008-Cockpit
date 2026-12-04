@@ -315,24 +315,27 @@ class WorkbenchUseCases:
                 business_line, _ = resolve_business_line(project_id, business_line or None)
             except InvalidBusinessLineError as error:
                 return CommandOutcome(False, str(error))
-            self.template_service.copy_template(
-                template_name,
-                dest_path,
-                {
-                    "project_id": project_id,
-                    "project_name": project_name,
-                    "description": project_name,
-                    "version": "V1.0.0",
-                    "stack": stack,
-                    "mode": mode if stack == "plc" else "",
-                    "business_line": business_line,
-                },
-            )
-            if hasattr(self.project_service, "retrofit_project_by_path"):
-                try:
-                    self.project_service.retrofit_project_by_path(dest_path)
-                except Exception:
-                    pass
+            from auto_pm.application.core.project_service import ProjectService
+
+            with ProjectService(self.project_service.workspace_root).reserve_project_destination(project_id, dest_path):
+                self.template_service.copy_template(
+                    template_name,
+                    dest_path,
+                    {
+                        "project_id": project_id,
+                        "project_name": project_name,
+                        "description": project_name,
+                        "version": "V1.0.0",
+                        "stack": stack,
+                        "mode": mode if stack == "plc" else "",
+                        "business_line": business_line,
+                    },
+                )
+                if hasattr(self.project_service, "retrofit_project_by_path"):
+                    try:
+                        self.project_service.retrofit_project_by_path(dest_path)
+                    except Exception:
+                        pass
             if self.project_service.is_cache_available():
                 self.project_service.sync_to_cache(force_full=True)
             try:

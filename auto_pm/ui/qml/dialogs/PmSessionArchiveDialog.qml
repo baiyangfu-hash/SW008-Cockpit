@@ -13,6 +13,7 @@ Item {
     id: root
 
     property bool _isOpen: false
+    property string projectId: ""
     property string section: "8"
     property int keepRecent: 3
     property var archiveResult: null
@@ -27,6 +28,7 @@ Item {
     z: 998
 
     function open(pid) {
+        root.projectId = pid || ""
         root._isOpen = true
         root.archiveResult = null
         root.isExecuting = false
@@ -184,7 +186,8 @@ Item {
                         spacing: 8
 
                         Text {
-                            text: root.archiveResult && root.archiveResult.is_dry_run
+                            text: root.archiveResult && root.archiveResult.success === false ? root.archiveResult.message
+                                : root.archiveResult && root.archiveResult.is_dry_run
                                 ? "📋 预览结果（未实际修改）"
                                 : "✅ 归档完成"
                             font.pixelSize: 14
@@ -195,7 +198,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "章节: §" + root.archiveResult.archived_sections.join(", ") + " " + root.archiveResult.section_title
                                 : ""
                             font.pixelSize: 12
@@ -205,7 +208,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "章节总行数: " + root.archiveResult.section_total_lines
                                 : ""
                             font.pixelSize: 12
@@ -213,7 +216,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "归档行数: " + root.archiveResult.archived_line_count
                                 : ""
                             font.pixelSize: 12
@@ -221,7 +224,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "保留: " + root.archiveResult.keep_recent + (root.section === "8" ? " 条" : " 行")
                                 : ""
                             font.pixelSize: 12
@@ -229,7 +232,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "主文件行数: " + root.archiveResult.main_file_lines_before + " → " + root.archiveResult.main_file_lines_after
                                 : ""
                             font.pixelSize: 12
@@ -237,7 +240,7 @@ Item {
                         }
 
                         Text {
-                            text: root.archiveResult
+                            text: root.archiveResult && root.archiveResult.archived_sections
                                 ? "归档文件: " + root.archiveResult.archive_file
                                 : ""
                             font.pixelSize: 11
@@ -262,7 +265,7 @@ Item {
                     enabled: !root.isExecuting
                     onClicked: {
                         root.isExecuting = true
-                        var res = systemBridge.archivePmSession(root.section, root.keepRecent, true)
+                        var res = systemBridge.archivePmSession(root.section, root.keepRecent, true, root.projectId)
                         root.archiveResult = res
                         root.isExecuting = false
                     }
@@ -276,10 +279,10 @@ Item {
                     enabled: !root.isExecuting && root.archiveResult !== null && root.archiveResult.is_dry_run
                     onClicked: {
                         root.isExecuting = true
-                        var res = systemBridge.archivePmSession(root.section, root.keepRecent, false)
+                        var res = systemBridge.archivePmSession(root.section, root.keepRecent, false, root.projectId)
                         root.archiveResult = res
                         root.isExecuting = false
-                        if (res && !res.is_dry_run) {
+                        if (res && res.archived_sections && !res.is_dry_run) {
                             root.archived()
                         }
                     }

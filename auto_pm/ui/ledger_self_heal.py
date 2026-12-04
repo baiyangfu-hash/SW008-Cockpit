@@ -35,7 +35,14 @@ def heal_project_ledgers(workspace_root: str, projects: Iterable[_Project], reco
     except PersonalWorkspaceError as error:
         sys.stderr.write(f"[WARNING] {phase}自动对账已跳过：{error}\n")
         return
+    projects = list(projects)
+    roots_by_id: dict[str, set[Path]] = {}
     for project in projects:
+        roots_by_id.setdefault(project.project_id, set()).add(Path(project.path).resolve())
+    for project in projects:
+        if len(roots_by_id[project.project_id]) != 1:
+            sys.stderr.write(f"[WARNING] 项目 {project.project_id} 对应多个目录，{phase}自动对账已跳过。\n")
+            continue
         try:
             context = WorkspaceContextService(workspace_root).resolve(
                 project_id=project.project_id, start_path=Path(workspace_root)

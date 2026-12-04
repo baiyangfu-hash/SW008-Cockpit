@@ -700,18 +700,22 @@ class PmCockpitService:
             )
             return ()
 
-        def blocked_reason(scope_paths: tuple[str, ...]) -> str:
+        def blocked_reason(scope_paths: tuple[str, ...], existing_mission_id: str) -> str:
             if proof.status == "BLOCKED":
                 return proof.reason
             if not self._approver and proof.status != "PIN_REQUIRED":
                 return _APPROVER_MISSING_REASON
             # TD-071 card 3: past the soft limit or over an open card's paths, the button stays off and
             # the reason says why; the user's word is given on the command line (pm approve --admission-release-ref).
+            if existing_mission_id:
+                # Continuing this already-admitted Mission never competes with its own scope.
+                return ""
             verdict = admission_verdict(facts.missions, scope_paths)
             return _clip(verdict.reason() + _ADMISSION_RELEASE_HINT) if verdict.needs_user_release else ""
 
         return tuple(
             PmCockpitPendingScopeCard(
+                approval_stage=item.approval_stage,
                 project_id=mapping.project_id,
                 project_name=self._project_name(mapping),
                 request_id=item.card.request_id,
@@ -729,10 +733,10 @@ class PmCockpitService:
                 submitted_by=item.submitted_by,
                 submitted_at=item.submitted_at,
                 approver=self._approver,
-                can_approve=not blocked_reason(item.card.scope_paths),
+                can_approve=not blocked_reason(item.card.scope_paths, item.existing_mission_id),
                 approval_pin_required=proof.status == "PIN_REQUIRED",
                 needs_policy_repair=proof.status == "BLOCKED",
-                approve_blocked_reason=blocked_reason(item.card.scope_paths),
+                approve_blocked_reason=blocked_reason(item.card.scope_paths, item.existing_mission_id),
             )
             for item in submitted
         )

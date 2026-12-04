@@ -418,8 +418,6 @@ def cmd_create(
     if auto_id:
         bl = business_line or "SW"
         try:
-            from auto_pm.core.project_service import ProjectService
-
             svc = ProjectService(app_ctx.workspace_root)
             project_id = svc.generate_project_code(bl)
             console.print(f"[green]自动生成项目编号: {project_id}[/green]")
@@ -485,6 +483,7 @@ def cmd_create(
                 ctx.exit(1)
 
     if dry_run:
+        ProjectService(app_ctx.workspace_root).check_project_destination(project_id, dest_path)
         console.print(f"[yellow][DRY-RUN] 将创建项目: {dest_path}[/yellow]")
         console.print(f"  模板: {template_name}")
         console.print(f"  编号: {project_id}")
@@ -543,7 +542,8 @@ def cmd_create(
         data["station_instances"] = list(stations)
 
     try:
-        tpl_svc.copy_template(template_name, dest_path, data)
+        with ProjectService(app_ctx.workspace_root).reserve_project_destination(project_id, dest_path):
+            tpl_svc.copy_template(template_name, dest_path, data)
         # 不再往 PM_SESSION 里写 Spec Snapshot（TD-SW008-583）：PM_SESSION 已退役，读快照的检查也已退役（TD-561）；
         # 以前按 PM_SESSION_<项目号>.md 找文件，共享库模式生成的是 PM_SESSION_<库名>.md，找不到就让建项目退出码 1。
         # 审计日志：记录项目创建操作（电气部门试用期间操作追溯）
@@ -1151,21 +1151,8 @@ def cmd_snapshot(
     # 定位 PM_SESSION 文件
     pm_session_path = os.path.join(proj.path, f"PM_SESSION_{project_id}.md")
     if not os.path.isfile(pm_session_path):
-        # 尝试模糊匹配
-        found = None
-        try:
-            for f in os.listdir(proj.path):
-                if f.startswith("PM_SESSION_") and f.endswith(".md"):
-                    found = f
-                    break
-        except OSError:
-            pass
-        if found:
-            pm_session_path = os.path.join(proj.path, found)
-        else:
-            console.print(f"[red]错误: PM_SESSION 文件不存在: {pm_session_path}[/red]")
-            console.print("[yellow]提示: 请先使用 `auto-pm project retrofit` 补全项目结构[/yellow]")
-            ctx.exit(1)
+        console.print(f"[red]错误: PM_SESSION 文件不存在: {pm_session_path}[/red]")
+        ctx.exit(1)
 
     # 加载 spec_registry.json
     registry = load_spec_registry(app_ctx.workspace_root)
@@ -1335,6 +1322,11 @@ def cmd_import(
         if notice:
             console.print(f"[yellow]提示: {notice}[/yellow]")
 
+    svc = ProjectService(app_ctx.workspace_root)
+    project_id = svc.import_project_id(source_path)
+    ctx.with_resource(svc.reserve_project_destination(
+        project_id, dest_path, replace=force, moving_from=source_path if move else None
+    ))
     if os.path.exists(dest_path):
         if not force:
             console.print(f"[red]错误: 目标路径已存在: {dest_path}（使用 --force 覆盖）[/red]")
@@ -1407,7 +1399,6 @@ def cmd_import(
         ctx.exit(1)
 
     # 导入后补全 .copier-answers.yml（如果仍缺少）
-    svc = ProjectService(app_ctx.workspace_root)
     try:
         svc.retrofit_project_by_path(dest_path, stack_hint=stack if stack != "unknown" else None)
         console.print("[green].copier-answers.yml 已补全[/green]")
@@ -1415,8 +1406,6 @@ def cmd_import(
         pass  # 已有 .copier-answers.yml，正常
     except Exception as e:
         console.print(f"[yellow]补全元数据失败: {e}[/yellow]")
-
-    project_id = ProjectService._extract_id_from_dirname(dest_path)
 
     console.print(f"  项目编号: {project_id}")
     console.print(f"  技术栈: {stack}")

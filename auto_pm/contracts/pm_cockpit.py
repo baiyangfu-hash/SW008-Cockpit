@@ -15,7 +15,7 @@ from auto_pm.contracts.execution_adapter import (
     ExecutionActivityStage,
     ExecutionFailureCode,
 )
-from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem, ScopeApprovalStage
 
 
 class CockpitUserAction(StrEnum):
@@ -180,6 +180,7 @@ class PmCockpitPendingScopeCard(BaseModel):
     schema_version: Literal["pm-cockpit-pending-scope-card.v1"] = "pm-cockpit-pending-scope-card.v1"
     project_id: str = Field(min_length=1)
     project_name: str = Field(min_length=1)
+    approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
     request_id: str = Field(min_length=1)
     plan_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     revision: int = Field(ge=1)

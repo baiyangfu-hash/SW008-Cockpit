@@ -13,7 +13,7 @@ from auto_pm.application.core.protocols import ChangeServiceProtocol, ProjectSer
 from auto_pm.domain.change.constants import APPROVING_STATUSES
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler, ReconcileDiff
 from auto_pm.domain.models import ChangeRequest, ChangeSummary
-from auto_pm.infrastructure.personal_planning import personal_project_cabinet
+from auto_pm.infrastructure.personal_planning import change_ledger_directory
 from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.ui.contracts.commands.change_commands import (
     CreateChangeCommand,
@@ -274,13 +274,11 @@ class ChangeFacade:
                     success=False, message=f"项目不存在: {project_id}", payload=None
                 )
 
-            state = personal_state_root(self._workspace_root) if self._workspace_root else None
-            if state is not None:
-                project_path = str(personal_project_cabinet(state, project_id))
+            if self._workspace_root:
+                project_path = str(change_ledger_directory(self._workspace_root, project_id, project_path))
             if auto_fix:
-                diff: ReconcileDiff = self._ledger_reconciler.auto_fix(project_path)
-            else:
-                diff = self._ledger_reconciler.reconcile(project_path)
+                self._ledger_reconciler.auto_fix(project_path)
+            diff: ReconcileDiff = self._ledger_reconciler.reconcile(project_path)
 
             dto = LedgerReconcileResultDTO(
                 project_id=project_id,

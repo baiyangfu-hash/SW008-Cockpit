@@ -14,6 +14,9 @@ Rectangle {
 
     readonly property bool approvable: !!card && card.can_approve === true
 
+    readonly property bool continuingApproval: !!card && card.approval_stage === "RESUME_APPROVAL"
+    readonly property bool authorizedWaiting: !!card && card.approval_stage === "AUTHORIZED_AWAITING_WORK"
+
     implicitHeight: content.implicitHeight + Theme.spacingLg * 2
     color: Theme.surface
     radius: Theme.radiusMd
@@ -33,7 +36,9 @@ Rectangle {
         RowLayout {
             Layout.fillWidth: true
             Text {
-                text: (root.approvable ? "待您批准的范围 · " : "范围已保存 · ")
+                text: (root.continuingApproval ? "审批中断，可接续 · "
+                       : root.authorizedWaiting ? "已批准，待开工 · "
+                       : root.approvable ? "待您批准的范围 · " : "范围已保存 · ")
                       + (card && card.project_name ? card.project_name : "项目")
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontSizeLg
@@ -101,7 +106,8 @@ Rectangle {
         PrimaryButton {
             objectName: "approveScopeButton"
             visible: root.approvable
-            text: root.busy ? "正在批准并启动…" : "批准范围并开始"
+            text: root.busy ? "正在办理并启动…" : root.continuingApproval ? "凭原批准继续"
+                  : root.authorizedWaiting ? "继续已批准的任务" : "批准范围并开始"
             enabled: root.approvable && !root.busy
             loading: root.busy
             Layout.alignment: Qt.AlignRight

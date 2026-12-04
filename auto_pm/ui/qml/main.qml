@@ -20,6 +20,7 @@
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import "theme"
 import "views"
@@ -50,26 +51,37 @@ ApplicationWindow {
 
     // ── 全局导航函数（保留 V1.0.0 接口）
     function selectProjectContext(projectId, projectName) {
+        dialogLayer.closePmSessionArchive()
+        var detail = workbenchBridge.getProjectById(projectId)
+        if (!detail || detail.project_id !== projectId) {
+            mainWindow.currentProjectId = ""
+            mainWindow.currentProjectName = ""
+            mainWindow.currentPage = "projectList"
+            projectIdentityDialog.open()
+            return false
+        }
         mainWindow.currentProjectId = projectId
         mainWindow.currentProjectName = projectName
-        if (typeof workbenchBridge !== "undefined" && workbenchBridge !== null) {
-            var detail = workbenchBridge.getProjectById(projectId)
-            if (detail) {
-                mainWindow.currentProjectPhase = detail.phase || "developing"
-                mainWindow.currentProjectStack = detail.stack || "python"
-            } else {
-                mainWindow.currentProjectPhase = "developing"
-                mainWindow.currentProjectStack = "python"
-            }
-        }
+        mainWindow.currentProjectPhase = detail.phase || "developing"
+        mainWindow.currentProjectStack = detail.stack || "python"
         mainWindow.currentPage = "workspace"
         workspaceView.setProject(projectId, projectName)
+        return true
+    }
+
+    Controls.Dialog {
+        id: projectIdentityDialog
+        objectName: "projectIdentityDialog"
+        anchors.centerIn: parent
+        modal: true
+        title: "无法确定工程"
+        standardButtons: Controls.Dialog.Ok
+        Label { text: "项目编号缺失或对应多个工程，请通过设置打开准确的工程目录。" }
     }
 
     function switchToProjectTab(projectId, projectName, tabIndex) {
-        selectProjectContext(projectId, projectName)
-        mainWindow.currentPage = "workspace"
-        workspaceView.switchTab(tabIndex)
+        if (selectProjectContext(projectId, projectName))
+            workspaceView.switchTab(tabIndex)
     }
 
     function navigateToPage(pageKey) {
@@ -85,6 +97,7 @@ ApplicationWindow {
     function applyWorkspaceChange(result) {
         settingsView.resultMessage = result ? result.message : "工作空间切换失败：未知错误"
         if (result && result.runtime_reloaded) {
+            dialogLayer.closePmSessionArchive()
             mainWindow.currentProjectId = ""
             mainWindow.currentProjectName = ""
             projectModel.setProjects(workbenchBridge.listProjects())
@@ -231,7 +244,8 @@ ApplicationWindow {
             SettingsView {
                 id: settingsView
                 onBackToProjectList: mainWindow.currentPage = "projectList"
-                onRequestArchivePmSession: dialogLayer.openPmSessionArchive()
+                currentProjectId: mainWindow.currentProjectId
+                onRequestArchivePmSession: dialogLayer.openPmSessionArchive(mainWindow.currentProjectId)
                 onRequestShowAbout: dialogLayer.openAbout()
                 onRequestShowGlobalSettings: dialogLayer.openGlobalSettings(settingsView.settingsData.workspace_root || "")
                 onRequestChangeWorkspaceFolder: (folder) => mainWindow.applyWorkspaceChange(workbenchBridge.saveWorkspaceFolder(folder))

@@ -105,6 +105,8 @@ class DecisionService:
         """Validate externally supplied human approval without creating evidence."""
 
         resolved_approver = approver.strip()
+        if not resolved_approver or resolved_approver != approver:
+            raise DecisionValidationError("planning 批准人必须是规范非空字符串")
         if _PLAN_HASH.fullmatch(plan_hash) is None:
             raise DecisionValidationError("planning plan_hash 必须是 64 位小写 SHA256")
         if not is_user_confirmation(approval_evidence_ref):

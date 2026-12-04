@@ -74,12 +74,17 @@ from auto_pm.contracts.mission import (
     user_evidence_problem,
 )
 from auto_pm.contracts.orchestration import OrchestrationOutcome
-from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
+from auto_pm.contracts.planning_workflow import PlanningWorkflowItem, ScopeApprovalStage
 from auto_pm.contracts.pm_facade import (
     PlanningDraft,
     PlanningDraftOverview,
     PlanningScopeCard,
     SubmittedPlanningScopeCard,
+)
+from auto_pm.domain.change.decision_service import (
+    DecisionError,
+    DecisionNotFoundError,
+    DecisionService,
 )
 from auto_pm.infrastructure.continuity_internal import codec as continuity_codec
 from auto_pm.infrastructure.control_root_guard import (
@@ -1906,6 +1911,8 @@ class ContinuityStore:
         plan_hash: str,
         approver: str,
         approval_evidence_ref: str,
+        *,
+        expected_revision: int | None = None,
     ) -> str:
         """Reserve one immutable Decision identity for one exact human approval."""
 
@@ -1916,6 +1923,20 @@ class ContinuityStore:
             raise ContinuityStoreError("Planning Decision 绑定字段必须是规范非空字符串")
         now = self._utc_now()
         with self._transaction() as conn:
+            # Planning submissions use this same write lock and cannot replace a reserved approval.
+            # Revision zero is for legacy drafts that have never submitted a versioned card.
+            latest = None
+            if self._table_exists(conn, "planning_scope_cards"):
+                latest = conn.execute(
+                    "SELECT revision, plan_hash FROM planning_scope_cards WHERE request_id=? "
+                    "ORDER BY revision DESC LIMIT 1",
+                    (request_id,),
+                ).fetchone()
+            latest_revision = int(latest["revision"]) if latest is not None else 0
+            if (expected_revision is not None and latest_revision != expected_revision) or (
+                latest is not None and not hmac.compare_digest(str(latest["plan_hash"]), plan_hash)
+            ):
+                raise ContinuityStoreError("范围卡已重新修订，请核对最新版本后再批准")
             bound_change = conn.execute(
                 "SELECT change_id FROM planning_draft_chg_bindings WHERE request_id=?",
                 (request_id,),
@@ -2052,8 +2073,12 @@ class ContinuityStore:
             )
             if persisted_approval != values:
                 raise ContinuityStoreError("Mission 输入与 PlanningDraft 批准链不一致")
-            identity = "\n".join((request_id, *values)).encode("utf-8")
-            return f"MISSION-{hashlib.sha256(identity).hexdigest()[:16].upper()}"
+            return self._planning_mission_id(request_id, decision_id, change_id, plan_hash)
+
+    @staticmethod
+    def _planning_mission_id(request_id: str, decision_id: str, change_id: str, plan_hash: str) -> str:
+        identity = "\n".join((request_id, decision_id, change_id, plan_hash)).encode("utf-8")
+        return f"MISSION-{hashlib.sha256(identity).hexdigest()[:16].upper()}"
 
     def submit_planning_scope_card(self, card: PlanningScopeCard, submitted_by: str) -> int:
         """Persist a scope-card revision using the same operation as classified planning."""
@@ -2196,7 +2221,10 @@ class ContinuityStore:
                 PlanningWorkflowItem(
                     project_id=subject_project_id, request_id=item.card.request_id, objective=item.objective,
                     revision=item.revision, plan_hash=item.card.plan_hash,
-                    next_action="AWAIT_HUMAN_SCOPE_REVIEW", actor="human",
+                    next_action=("RESUME_SCOPE_APPROVAL" if item.approval_stage is ScopeApprovalStage.RESUME_APPROVAL
+                                 else "START_APPROVED_SCOPE" if item.approval_stage is ScopeApprovalStage.AUTHORIZED_AWAITING_WORK
+                                 else "AWAIT_HUMAN_SCOPE_REVIEW"),
+                    actor="human",
                 )
                 for item in submitted
             )
@@ -2211,6 +2239,46 @@ class ContinuityStore:
         with self._read_connection() as conn:
             return self._pending_planning_cards(conn, subject_project_id)
 
+    def _scope_approval_progress(
+        self, conn: sqlite3.Connection, request_id: str, project_id: str
+    ) -> tuple[ScopeApprovalStage, str]:
+        """Project reservations, issued Decisions and completed Mission/Work handoffs separately."""
+        binding = conn.execute(
+            "SELECT * FROM planning_draft_decision_bindings WHERE request_id=?", (request_id,)
+        ).fetchone()
+        if binding is None:
+            return ScopeApprovalStage.AWAITING_REVIEW, ""
+        decision_id, change_id, plan_hash = (str(binding[key]) for key in ("decision_id", "change_id", "plan_hash"))
+        mission_id = self._planning_mission_id(request_id, decision_id, change_id, plan_hash)
+        mission = conn.execute(
+            "SELECT state FROM mission_items WHERE mission_id=? AND subject_project_id=?", (mission_id, project_id)
+        ).fetchone()
+        if mission is not None:
+            # A terminal or started Mission already has its own continuation path. For a new
+            # Mission, creating a PLANNED Work is insufficient: authorization must also have landed.
+            if mission["state"] not in (MissionState.DRAFT.value, MissionState.AWAITING_APPROVAL.value) or conn.execute(
+                "SELECT 1 FROM work_items WHERE subject_project_id=? AND authorization_ref=? "
+                "AND work_id GLOB 'WORK-MSN-*' AND kind='WBS' AND state<>'PLANNED'",
+                (project_id, decision_id),
+            ).fetchone() is not None:
+                return ScopeApprovalStage.HANDED_OFF, mission_id
+
+        # Older installations and interrupted processes have the same durable artifacts: no
+        # migration or new status flag is needed. Use the original cabinet's verified Decision reader.
+        try:
+            decision = DecisionService(self.workspace_root, planning=True).get_decision(decision_id)
+        except DecisionNotFoundError:
+            return ScopeApprovalStage.RESUME_APPROVAL, mission_id if mission is not None else ""
+        except DecisionError as error:
+            raise ContinuityStoreError("无法核对范围卡已签发的决定") from error
+        proof = decision.metadata.get("planning_approval")
+        if (decision.project_id != project_id or decision.change_id != change_id
+                or decision.approver != binding["approver"] or not isinstance(proof, dict)
+                or proof.get("request_id") != request_id or proof.get("plan_hash") != plan_hash
+                or proof.get("approval_evidence_ref") != binding["approval_evidence_ref"]):
+            raise ContinuityStoreError("签发决定与范围卡的预留记录不一致")
+        return ScopeApprovalStage.AUTHORIZED_AWAITING_WORK, mission_id if mission is not None else ""
+
     def _pending_planning_cards(
         self, conn: sqlite3.Connection, subject_project_id: str
     ) -> tuple[SubmittedPlanningScopeCard, ...]:
@@ -2222,15 +2290,17 @@ class ContinuityStore:
             WHERE d.subject_project_id=?
             AND c.revision = (SELECT MAX(revision) FROM planning_scope_cards
                               WHERE request_id = c.request_id)
-            AND NOT EXISTS (SELECT 1 FROM planning_draft_decision_bindings b
-                            WHERE b.request_id = c.request_id)
             ORDER BY c.created_at, c.request_id""",
             (subject_project_id,),
         ).fetchall()
-        return tuple(
-            self._submitted_planning_scope_card(conn, row, latest_revision=int(row["revision"]))
-            for row in rows
-        )
+        pending = []
+        for row in rows:
+            progress = self._scope_approval_progress(conn, str(row["request_id"]), subject_project_id)
+            if progress[0] is not ScopeApprovalStage.HANDED_OFF:
+                pending.append(self._submitted_planning_scope_card(
+                    conn, row, latest_revision=int(row["revision"]), progress=progress
+                ))
+        return tuple(pending)
 
     def get_submitted_planning_scope_card(
         self, request_id: str, plan_hash: str
@@ -2278,10 +2348,7 @@ class ContinuityStore:
                             (request_id,),
                         ).fetchone()[0]
                     )
-                approved = conn.execute(
-                    "SELECT 1 FROM planning_draft_decision_bindings WHERE request_id=?",
-                    (request_id,),
-                ).fetchone()
+                stage, _ = self._scope_approval_progress(conn, request_id, subject_project_id)
                 try:
                     overviews.append(
                         PlanningDraftOverview(
@@ -2289,7 +2356,8 @@ class ContinuityStore:
                             created_at=str(row["created_at"]),
                             change_id="" if bound is None else str(bound["change_id"]),
                             card_revision=revision,
-                            approved=approved is not None,
+                            approved=stage in (ScopeApprovalStage.AUTHORIZED_AWAITING_WORK, ScopeApprovalStage.HANDED_OFF),
+                            approval_stage=stage,
                         )
                     )
                 except ValueError as error:
@@ -2330,7 +2398,8 @@ class ContinuityStore:
             raise ContinuityStoreError("范围卡内容不合法") from error
 
     def _submitted_planning_scope_card(
-        self, conn: sqlite3.Connection, row: sqlite3.Row, *, latest_revision: int
+        self, conn: sqlite3.Connection, row: sqlite3.Row, *, latest_revision: int,
+        progress: tuple[ScopeApprovalStage, str] | None = None,
     ) -> SubmittedPlanningScopeCard:
         """Decode and verify one stored revision; any mismatch fails the whole read."""
 
@@ -2350,7 +2419,11 @@ class ContinuityStore:
                 or self._rebuilt_planning_scope_card(draft, card) != card
             ):
                 raise ContinuityStoreError(f"范围卡记录与其内容不一致: {request_id}")
+            if progress is None and int(row["revision"]) == latest_revision:
+                progress = self._scope_approval_progress(conn, request_id, card.subject_project_id)
             return SubmittedPlanningScopeCard(
+                approval_stage=progress[0] if progress is not None else ScopeApprovalStage.AWAITING_REVIEW,
+                existing_mission_id=progress[1] if progress is not None else "",
                 card=card,
                 objective=draft.objective,
                 revision=int(row["revision"]),
