@@ -41,7 +41,13 @@ internal static class Launch
             using (var process = Process.Start(start))
             {
                 process.WaitForExit();
-                if (process.ExitCode != 0) throw new InvalidOperationException("GUI exit code " + process.ExitCode);
+                if (process.ExitCode != 0)
+                {
+                    string message = "GUI exit code " + process.ExitCode
+                        + " (0x" + process.ExitCode.ToString("X8") + ")";
+                    File.AppendAllText(Path.Combine(data, "startup.log"), message + Environment.NewLine);
+                    throw new InvalidOperationException(message);
+                }
             }
             return 0;
         }

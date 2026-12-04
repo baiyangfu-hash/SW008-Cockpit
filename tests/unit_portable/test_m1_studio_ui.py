@@ -153,3 +153,128 @@ def test_paused_professional_hook_preserves_team_guard(tmp_path):
     assert blocked.returncode != 0
     assert "工作室暂停" in blocked.stderr and "team-guard-enforced" in blocked.stderr, blocked.stderr
     assert team.read_bytes() == original
+
+
+@pytest.mark.usefixtures("account")
+def test_new_project_wizard_disposes_both_native_dialogs_and_closes_cleanly(tmp_path):
+    # Isolate Qt shutdown as the portable launcher does, including native object destruction.
+    script = """
+import os, sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QObject, QPoint, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.application.core.studio_state_service import studio_status
+
+app = QApplication([])
+base = Path(sys.argv[2])
+destination = base / "engineering projects"
+destination.mkdir()
+session = PersonalCockpit(base / "demo", lambda: None)
+def fill():
+    dialog = app.activeModalWidget()
+    assert dialog.windowTitle() == "新建 Python 工程"
+    for field in dialog.findChildren(QLineEdit):
+        field.setText("Greenhouse" if field.accessibleName() == "工程名称" else str(destination))
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == "创建并打开").click()
+def launch():
+    chooser = app.activeModalWidget()
+    QTimer.singleShot(100, fill)
+    chooser.findChild(QPushButton, "createPythonProject").click()
+QTimer.singleShot(100, launch)
+assert session.choose_folder()
+window, = session.engine.rootObjects()
+assert window.isVisible() and window.title() == "我的驾驶舱"
+assert not any(w.title() in ("选择工程", "新建 Python 工程") for w in app.topLevelWindows())
+assert (session.workspace / "main.py").is_file()
+def item(name):
+    return window.findChild(QObject, name)
+def until(check):
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        if check():
+            return
+        QTest.qWait(25)
+        time.sleep(.01)
+    raise AssertionError(window.property("statusMessage"))
+until(lambda: bool(item("planningProject").property("currentValue")))
+item("planningKind").setProperty("currentIndex", 0)
+item("planningObjective").setProperty("text", "Synthetic greenhouse")
+item("planningAcceptance").setProperty("text", "Synthetic draft persists")
+save = item("savePlanningDraft")
+assert save.isEnabled()
+pos = save.mapToScene(save.boundingRect().center())
+QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                 QPoint(round(pos.x()), round(pos.y())))
+if os.name != "nt" and any((p / ".git").exists() for p in session.workspace.parents):
+    # The managed Linux temp directory has an unreadable ancestor .git. The normal
+    # product must refuse an unversioned project's draft under that policy.
+    assert "Git" in window.property("statusMessage"), window.property("statusMessage")
+else:
+    draft = window.property("planningDraft")
+    if hasattr(draft, "toVariant"):
+        draft = draft.toVariant()
+    assert draft and draft["objective"] == "Synthetic greenhouse", draft
+prior = session.workspace
+def cancel_new():
+    chooser = app.activeModalWidget()
+    QTimer.singleShot(100, lambda: app.activeModalWidget().reject())
+    chooser.findChild(QPushButton, "createPythonProject").click()
+    assert app.activeModalWidget() == chooser
+    chooser.reject()
+QTimer.singleShot(100, cancel_new)
+assert not session.choose_folder()
+assert session.workspace == prior and session.engine.rootObjects()[0] == window and window.isVisible()
+assert [w for w in app.topLevelWindows() if w.title() in ("选择工程", "新建 Python 工程")] == []
+QTimer.singleShot(0, window.close)
+assert app.exec() == 0
+assert shutdown_cockpit(session.engine, session.bridge)
+state = studio_status(session.workspace)
+assert state["mode"] == "PAUSED" and state["windows"] == 0
+print("new-project-window-closed", flush=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", script, str(Path(auto_pm.__file__).resolve().parent.parent),
+         str(tmp_path)], cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=60,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+    )
+    assert result.returncode == 0, result.stderr
+    assert "new-project-window-closed" in result.stdout
+
+
+def test_owned_window_pool_waits_for_native_callback_exit(tmp_path, monkeypatch):
+    import threading
+
+    from PySide6.QtCore import QCoreApplication
+
+    from auto_pm.ui.boss_qml_window import build_cockpit_bridge
+    from auto_pm.ui.qml.bridges.pm_cockpit_bridge import _SnapshotWorker
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QCoreApplication.instance() or QCoreApplication([])
+    bridge = build_cockpit_bridge(str(tmp_path))
+    started, complete = threading.Event(), threading.Event()
+
+    publish_result = _SnapshotWorker.run
+
+    def return_later(worker):
+        publish_result(worker)
+        started.set()
+        complete.wait(timeout=5)
+
+    monkeypatch.setattr(_SnapshotWorker, "run", return_later)
+    assert bridge.requestSnapshot()["accepted"]
+    try:
+        assert started.wait(2)
+        # The result is published but Qt is still in the callback. Keep the
+        # worker/bridge valid until it returns; a short timeout must retain both.
+        assert not bridge.pending_tasks()
+        assert not bridge.shutdown(timeout_ms=10)
+        assert bridge._snapshot_worker is not None and bridge._snapshot_worker.done
+    finally:
+        complete.set()
+        assert bridge.shutdown(timeout_ms=2000)
+    assert app is not None

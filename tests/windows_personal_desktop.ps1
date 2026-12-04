@@ -92,6 +92,7 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
             if ($LASTEXITCODE -ne 0) { throw "Could not select the project: $stage" }
         }
         $gui = Wait-Window $launcher '我的驾驶舱'
+        $null = $gui.Handle   # Keep the original GUI process available for exit-code diagnostics.
         if ($NewProjectName) {
             $created = @(Get-ChildItem -Directory -LiteralPath $parent)
             if ($created.Count -ne 1 -or -not $created[0].Name.EndsWith("_$NewProjectName")) {
@@ -131,7 +132,14 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
             throw "Unexpected studio state with a visible desktop window: $beforeStatus"
         }
         if (-not $gui.CloseMainWindow()) { throw 'Normal window close refused' }
-        if (-not $launcher.WaitForExit(15000) -or $launcher.ExitCode -ne 0) { throw 'Launcher did not exit cleanly' }
+        if (-not $launcher.WaitForExit(15000)) {
+            $gui.Refresh()
+            if ($gui.HasExited) {
+                throw ("{0}: launcher still open after GUI exit {1} (0x{1:X8})" -f $stage, $gui.ExitCode)
+            }
+            throw ("${stage}: GUI still active after normal close (PID {0}, title '{1}')" -f $gui.Id, $gui.MainWindowTitle)
+        }
+        if ($launcher.ExitCode -ne 0) { throw ("${stage}: launcher exited with {0}" -f $launcher.ExitCode) }
         if (-not $gui.WaitForExit(1500)) { throw 'GUI process survived normal close' }
         $afterStatus = & $bundledPython -I -B -X utf8 -m auto_pm -w $root studio status
         if ($LASTEXITCODE -ne 0) { throw "Unable to read state after closing $stage" }

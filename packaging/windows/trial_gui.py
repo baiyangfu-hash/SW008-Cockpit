@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import faulthandler
 import hashlib
 import json
 import os
@@ -77,10 +78,12 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    with (DATA / "startup.log").open("a", encoding="utf-8", buffering=1) as log:
-        sys.stdout = sys.stderr = log
-        try:
-            sys.exit(main())
-        except Exception:
-            traceback.print_exc(file=log)
-            sys.exit(1)
+    # Keep the native crash destination alive during Qt and interpreter teardown.
+    log = (DATA / "startup.log").open("a", encoding="utf-8", buffering=1)
+    sys.stdout = sys.stderr = log
+    faulthandler.enable(file=log)
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc(file=log)
+        sys.exit(1)

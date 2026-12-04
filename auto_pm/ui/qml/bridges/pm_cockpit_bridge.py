@@ -237,7 +237,8 @@ class PmCockpitBridge(QObject):
         )
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._owns_thread_pool = thread_pool is None
+        self._thread_pool = QThreadPool(self) if thread_pool is None else thread_pool
         self._start_workers: dict[str, _StartWorker] = {}
         self._start_poll_timer = QTimer(self)
         self._start_poll_timer.setInterval(50)
@@ -359,7 +360,7 @@ class PmCockpitBridge(QObject):
     def beginShutdown(self) -> None:
         """Seal the cockpit for good: no new work from any entry and no start again; never waits, never deletes anything, safe to repeat."""
         self._closing = True
-        self.stopSnapshotRefresh()
+        self._disable_snapshot_delivery()
         window = self._window_session
         if window is not None:
             self._window_session = None
@@ -690,11 +691,17 @@ class PmCockpitBridge(QObject):
     def shutdown(self, timeout_ms: int = 60_000) -> bool:
         """Refuse new work, then wait (bounded) for the tasks already running; never touches the shared pool."""
         self.beginShutdown()
-        deadline = time.monotonic() + timeout_ms / 1000
-        while self.pending_tasks():
-            if time.monotonic() >= deadline:
+        if self._owns_thread_pool:
+            # A runnable publishes its result before Qt returns from its native
+            # callback. Join this window's pool before destroying the engine/bridge.
+            if not self._thread_pool.waitForDone(timeout_ms):
                 return False
-            time.sleep(0.02)
+        else:
+            deadline = time.monotonic() + timeout_ms / 1000
+            while self.pending_tasks():
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
         self._disable_snapshot_delivery()
         return True
 

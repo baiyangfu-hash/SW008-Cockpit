@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QTimer, QUrl, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, QUrl, Slot
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import (
@@ -32,6 +32,17 @@ from auto_pm.infrastructure.personal_workspace import (
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+
+
+def _exec_picker(dialog: QDialog) -> bool:
+    # Qt's modal loop hides the native dialog when accepted. Its signal callbacks
+    # close over its widgets, so waiting for Python GC can keep hidden native
+    # windows alive until the QApplication itself is being torn down.
+    try:
+        return dialog.exec() == QDialog.DialogCode.Accepted
+    finally:
+        dialog.deleteLater()
+        QCoreApplication.sendPostedEvents(dialog, QEvent.Type.DeferredDelete)
 
 
 class PersonalCockpit(QObject):
@@ -158,7 +169,7 @@ class PersonalCockpit(QObject):
         browse.clicked.connect(browse_parent)
         create.clicked.connect(create_project)
         name.setFocus()
-        dialog.exec()
+        _exec_picker(dialog)
         return created
 
     def choose_folder(self, previous: Path | None = None, problem: str = "") -> bool:
@@ -231,7 +242,7 @@ class PersonalCockpit(QObject):
             demo.clicked.connect(lambda: submit_folder(True))
             cancel.clicked.connect(dialog.reject)
             entry.setFocus()
-            return dialog.exec() == QDialog.DialogCode.Accepted
+            return _exec_picker(dialog)
         finally:
             self._choosing = False
 
