@@ -40,7 +40,7 @@ from auto_pm.application.core.pm_session_service import (
     select_pm_session,
 )
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_selected_workspace, checked_workspace_file, project_for_target
 
 console = Console()
 
@@ -247,14 +247,17 @@ def cmd_archive(
     §8 特殊处理（CHG-109）：--keep-recent N 表示保留最新 N 条 skill_handoff 条目，
     current_state* 和归档说明始终保留，其余旧 skill_handoff 条目归档。
     """
-    if not dry_run:
-        require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
+    if not dry_run:
+        check_selected_workspace(ctx, ws)
+
+    if project_root and not dry_run:
+        checked_workspace_file(ctx, project_root)
 
     if auto_mode:
         if project_id:
             raise click.UsageError("--auto 是批量操作；指定项目时请用 --section 选择归档章节。")
-        _cmd_archive_auto(project_root or ws, dry_run, not no_backup)
+        _cmd_archive_auto(ctx, project_root or ws, dry_run, not no_backup)
         return
 
     if section_number is None:
@@ -276,6 +279,8 @@ def cmd_archive(
         pid = stem.replace("PM_SESSION_", "") if stem.startswith("PM_SESSION_") else "PROJECT"
         archive_file = archive_dir / f"PM_SESSION_{pid}_archive_auto.md"
 
+    if not dry_run:
+        _check_session_files(ctx, pm_file, archive_file, project_id, archive=True, backup=not no_backup)
     parser = PmSessionParser()
     parse_result = parser.parse_file(pm_file)
     section = parse_result.get_section(section_number)
@@ -333,7 +338,28 @@ def cmd_archive(
         console.print(f"  备份文件: {result.backup_file}")
 
 
+def _check_session_files(ctx: click.Context, source: Path, target: Path, requested: str | None,
+                         *, archive: bool = False, backup: bool = False) -> None:
+    src = checked_workspace_file(ctx, source, writable=archive)
+    if backup:
+        saved = checked_workspace_file(ctx, source.with_suffix(source.suffix + ".bak_archive"), writable=True)
+        if saved == target.absolute():
+            raise click.ClickException("归档目标与备份文件重合。")
+    dst = checked_workspace_file(ctx, target, writable=True)
+    owner = project_for_target(ctx, src)
+    if (requested and owner != requested) or project_for_target(ctx, dst) != owner:
+        raise click.ClickException("会话文件、目标文件与所选工程归属不一致。")
+    if src == dst:
+        raise click.ClickException("目标文件不得覆盖来源会话。")
+
+
+def _auto_archive_target(pm_file: Path) -> Path:
+    pid = pm_file.stem.removeprefix("PM_SESSION_")
+    return pm_file.parent / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME / f"PM_SESSION_{pid}_archive_auto.md"
+
+
 def _cmd_archive_auto(
+    ctx: click.Context,
     ws: Path,
     dry_run: bool,
     create_backup: bool,
@@ -353,6 +379,10 @@ def _cmd_archive_auto(
     auto_sections = ["5", "6", "8"]  # 自动归档的章节
     auto_threshold = 150  # 行数阈值
     svc = PmSessionArchiveService()
+    if not dry_run:
+        for file in pm_files:
+            _check_session_files(ctx, file, _auto_archive_target(file), None, archive=True, backup=create_backup)
+
     total_archived = 0
     total_files = 0
 
@@ -376,10 +406,7 @@ def _cmd_archive_auto(
         console.print(f"  [yellow]{rel_path}: {line_count} 行 -> 需归档[/yellow]")
 
         # 自动生成归档文件路径
-        stem = pm_file.stem
-        pid = stem.replace("PM_SESSION_", "") if stem.startswith("PM_SESSION_") else "PROJECT"
-        archive_dir = pm_file.parent / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME
-        archive_file = archive_dir / f"PM_SESSION_{pid}_archive_auto.md"
+        archive_file = _auto_archive_target(pm_file)
 
         file_archived = 0
         for sec in auto_sections:
@@ -470,9 +497,11 @@ def cmd_view(
     提取 §2 Current Focus + §3 Status Summary + §9 Next Actions，
     生成简洁的只读 markdown 视图。
     """
-    if output:  # without --output the view goes to stdout and nothing is written
-        require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
+    if output:
+        check_selected_workspace(ctx, ws)
+        if project_root:
+            checked_workspace_file(ctx, project_root)
     root = project_root if project_root else ws
     try:
         pm_file = select_pm_session(root, project_id, workspace=project_root is None and bool(project_id))
@@ -485,6 +514,7 @@ def cmd_view(
     view_content = generate_view(parse_result)
 
     if output:
+        _check_session_files(ctx, pm_file, output, project_id)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(view_content, encoding="utf-8")
         ok_icon = "✅" if _supports_unicode_output() else "[OK]"

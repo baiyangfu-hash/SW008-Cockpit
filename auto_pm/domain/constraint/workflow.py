@@ -37,8 +37,9 @@ def _quoted_for_shell(value: str) -> str:
 class WorkflowEngine:
     """工作流引擎"""
 
-    def __init__(self, workspace_root: Path, guard: FileGuard | None = None) -> None:
+    def __init__(self, workspace_root: Path, guard: FileGuard | None = None, *, execution_root: Path | None = None) -> None:
         self._workspace_root = Path(workspace_root)
+        self._execution_root = execution_root or self._workspace_root
         self._guard = guard or FileGuard(workspace_root)
         self._runs_file = planning_record_path(
             self._workspace_root, ".auto-pm", "constraint", "workflow_runs.json"
@@ -166,7 +167,7 @@ class WorkflowEngine:
                     completed = subprocess.run(
                         cmd,
                         shell=True,
-                        cwd=str(self._workspace_root),
+                        cwd=str(self._execution_root),
                         capture_output=True,
                         timeout=_COMMAND_TIMEOUT_SECONDS,
                     )

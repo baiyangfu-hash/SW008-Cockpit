@@ -20,7 +20,7 @@ from auto_pm.application.core.pr_ready_service import PrReadyService, render
 from auto_pm.application.core.pr_settle_service import PrSettleError, PrSettleService
 from auto_pm.application.core.pr_settle_service import render as render_settle
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime
 from auto_pm.ui.cli.worktree import AGENTS, resolve_station_name
 
 console = Console()
@@ -69,7 +69,7 @@ def open_cmd(
 ) -> None:
     """为 AGENT 的工位 <前缀><CARD> 推送分支并开 PR（只开不合）"""
     if not dry_run:  # --dry-run pushes nothing and opens nothing
-        require_runtime_identity_for_workspace(ctx)
+        check_workspace_runtime(ctx)
     app_ctx: AppContext = ctx.obj
     root = app_ctx.control_root or app_ctx.workspace_root or os.getcwd()
     try:

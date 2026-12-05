@@ -12,9 +12,10 @@ import click
 from rich.console import Console
 from rich.table import Table
 
+from auto_pm.application.core.workspace_context_service import WorkspaceContextError, WorkspaceContextService
 from auto_pm.domain.constraint.workflow import WorkflowEngine
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime, checked_workspace_file
 
 console = Console()
 
@@ -82,11 +83,22 @@ def list_workflows(ctx: click.Context) -> None:
 @click.option("--file", "-f", "file_path", type=CallerPath(exists=True), help="目标文件路径")
 @click.pass_context
 def run_workflow(ctx: click.Context, name: str, file_path: str | None) -> None:
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     workspace_root = _resolve_workspace(ctx)
-    engine = WorkflowEngine(workspace_root)
-
-    target_file = Path(file_path).resolve() if file_path else None
+    target_file = checked_workspace_file(ctx, Path(file_path)) if file_path else None
+    context = WorkspaceContextService(str(workspace_root))
+    try:
+        if target_file is None or target_file.parent == workspace_root:
+            mappings = context.active_project_mappings()
+            if len(mappings) != 1:
+                raise click.ClickException("工作区含多个工程，请用 --file 指定工程内文件。")
+            project = context.registered_project_path(mappings[0].project_id)
+        else:
+            selected = context.resolve(start_path=target_file.parent)
+            project = context.registered_project_path(selected.subject_project_id)
+    except WorkspaceContextError as error:
+        raise click.ClickException(str(error)) from error
+    engine = WorkflowEngine(workspace_root, execution_root=project)
 
     try:
         run_record = engine.run(name, file_path=target_file)

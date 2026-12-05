@@ -124,6 +124,7 @@ class WorkspaceConfig:
     registry_path: str = DEFAULT_REGISTRY_PATH
     output_paths: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_OUTPUT_PATHS))
     use_spec_vault: bool = True
+    workspace_writes_only: bool = False
 
     @cached_property
     def vault(self) -> SpecVault | None:
@@ -137,6 +138,23 @@ class WorkspaceConfig:
         return self.vault.resolve_document(canonical_path)
 
     def guard_write(self, target: Path | None = None) -> None:
+        if self.workspace_writes_only and target is not None:
+            from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_safe_workspace_path
+            from .vault import SpecVaultError
+
+            try:
+                local = require_safe_workspace_path(self.workspace, target, label="规范写入文件")
+            except ControlRootGuardError as error:
+                raise SpecVaultError(str(error)) from error
+            parts = tuple(p.casefold() for p in local.relative_to(self.workspace).parts)
+            if any(p in {".git", "sys-2026-001_workspacegovernance"} for p in parts):
+                raise SpecVaultError("规范文件不得写入工作室治理目录。")
+            if ".auto-pm" in parts:
+                pid = self.workspace.name.partition("_")[0] if "_" in self.workspace.name else "UNKNOWN"
+                if local != self.workspace / ".auto-pm" / f"retry_tracker_{pid}.json":
+                    raise SpecVaultError("规范文件不得写入工作室内部状态目录。")
+            if local.exists() and (not local.is_file() or local.stat().st_nlink != 1):
+                raise SpecVaultError("规范写入需要工作空间内独立的普通文件。")
         # 缓存的服务可能早于用户改选规范库。写入时也核对当前选择。
         if self.vault is not None:
             self.vault.guard_write(target)
