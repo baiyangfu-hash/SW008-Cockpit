@@ -73,3 +73,27 @@ def test_same_file_hard_link_and_git_metadata_preserved(root):
         result = convert(root, table, "--output", str(target))
         assert result.exit_code and table.read_bytes() == linked.read_bytes() == old
         assert config.read_bytes() == config_before
+
+
+def test_read_only_output_preserves_platform_overwrite_rules_and_cleans_staging(root):
+    import os
+    import stat
+
+    open_personal(root)
+    table = source(root)
+    target = root / "prior.json"
+    target.write_bytes(b"prior export")
+    target.chmod(stat.S_IREAD)
+    before = set(root.iterdir())
+    try:
+        result = convert(root, table, "--output", str(target))
+        if os.name == "nt":
+            assert result.exit_code and "无法导出变量表" in result.output, result.output
+            assert target.read_bytes() == b"prior export"
+        else:
+            assert result.exit_code == 0, result.output
+            assert json.loads(target.read_bytes())["entries"][0]["tag"] == "FixtureFlag"
+        assert set(root.iterdir()) == before
+        assert not target.stat().st_mode & stat.S_IWUSR
+    finally:
+        target.chmod(stat.S_IREAD | stat.S_IWRITE)
