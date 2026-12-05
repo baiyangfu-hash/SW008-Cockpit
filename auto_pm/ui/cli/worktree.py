@@ -33,7 +33,7 @@ from auto_pm.application.core.agent_worktree_service import (
     roster_names,
 )
 from auto_pm.application.core.station_presence import Presence, list_presence, record_presence
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime
 
 console = Console()
 
@@ -107,9 +107,9 @@ def shared_station_refusal(agent: str) -> str:
 def _service(ctx: click.Context, *, measure_size: bool = True) -> AgentWorktreeService:
     app_ctx: AppContext = ctx.obj
     root = app_ctx.control_root or app_ctx.workspace_root or os.getcwd()
-    ensure_session_id(root)
     try:
         service = AgentWorktreeService(root, measure_size=measure_size)
+        ensure_session_id(root)
         # D-180 B: any worktree command of a conversation that holds a station is proof it is still there (throttled).
         alias = caller_alias()
         if alias:
@@ -228,7 +228,7 @@ def worktree_group() -> None:
 @click.pass_context
 def open_cmd(ctx: click.Context, agent: str, card: str, no_fetch: bool) -> None:
     """为 AGENT 开工位，分支 <前缀><CARD>，从最新 main 起"""
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     service = _service(ctx, measure_size=False)
     agent = resolve_station_name(service, agent, opening=True)
     try:
@@ -311,7 +311,7 @@ def list_cmd(ctx: click.Context, as_json: bool, no_size: bool, deep: bool) -> No
 @click.pass_context
 def close_cmd(ctx: click.Context, agent: str, no_fetch: bool, shared: bool) -> None:
     """收 AGENT 的工位：无未提交改动、提交都已推送才删；已并进 main 的再删本地分支"""
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     service = _service(ctx, measure_size=False)
     agent = resolve_station_name(service, agent)
     refusal = "" if shared else shared_station_refusal(agent)
@@ -333,7 +333,7 @@ def release_cmd(ctx: click.Context, agent: str | None, mine: bool) -> None:
     """回收一个会话别名工位（对话结束时用）：先把未提交和未跟踪的内容存成救援引用，再收目录；分支保留"""
     if mine == (agent is not None):
         _fail(AgentWorktreeError("要么给出别名，要么用 --self，二选一"))
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     service = _service(ctx, measure_size=False)
     if mine:
         agent = caller_alias()
@@ -357,6 +357,7 @@ def release_cmd(ctx: click.Context, agent: str | None, mine: bool) -> None:
     console.print(f"[green]已回收工位[/green] {result.path}（分支 {result.branch} 保留）")
     if result.rescue_ref:
         console.print(f"工位里有没提交的内容，已存为救援引用 {result.rescue_ref}；找回：git checkout {result.rescue_ref} -- .")
+        console.print(f'若当时有独立暂存的改动，可用 git show "{result.rescue_ref}^2:文件路径" 读取暂存版本。')
     else:
         console.print("工位是干净的，没有需要救援的内容")
 
@@ -433,7 +434,7 @@ def reclaim_cmd(ctx: click.Context, stale: bool, apply: bool) -> None:
     """快捷回收：列出（加 --apply 则回收）持有对话已不在的会话别名工位；回收前一样先存救援引用，分支保留"""
     del stale
     if apply:
-        require_runtime_identity_for_workspace(ctx)
+        check_workspace_runtime(ctx)
     service = _service(ctx, measure_size=False)
     try:
         found = service.reclaim_stale(apply=apply)
@@ -469,7 +470,7 @@ def sweep_cmd(
     if apply and dry_run:
         _fail(AgentWorktreeError("--apply 和 --dry-run 只能选一个"))
     if apply:  # the default is a listing: it deletes nothing, so it asks the guard nothing
-        require_runtime_identity_for_workspace(ctx)
+        check_workspace_runtime(ctx)
     service = _service(ctx, measure_size=False)
     try:
         report = service.sweep(

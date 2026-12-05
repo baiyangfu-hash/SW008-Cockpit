@@ -881,17 +881,22 @@ class AgentWorktreeService:
     def _save_rescue_ref(self, path: Path, agent: str) -> str:
         """工位里有任何没进分支的东西（改动、未跟踪文件）就存成救援引用并返回引用名；干净则返回空串。"""
 
-        status = self._git("status", "--porcelain=v1", "--untracked-files=all", cwd=path)
+        status = self._git(
+            "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=traditional", cwd=path
+        )
         if status.returncode != 0:
             raise AgentWorktreeError(f"回收前读不出工位状态：{_detail(status)}；不回收")
-        if not status.stdout.strip():
+        entries = [entry for entry in status.stdout.split("\0") if entry]
+        if any(entry.startswith("!! ") and not _is_tool_cache(entry[3:]) for entry in entries):
+            raise StationRefusedError("工位含被 Git 忽略的非缓存文件，救援快照无法保存。请先移存这些文件再回收。")
+        if not any(not entry.startswith("!! ") for entry in entries):
             return ""
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         ref = f"refs/rescue/{agent}/{stamp}"
         temp_index = runtime_data_root(self._root) / "tmp" / f"rescue-{agent}-{stamp}.index"
         temp_index.parent.mkdir(parents=True, exist_ok=True)
         env = {
-            **os.environ,
+            **clean_git_environment(),
             "GIT_INDEX_FILE": str(temp_index),
             "GIT_AUTHOR_NAME": "auto-pm",
             "GIT_AUTHOR_EMAIL": "auto-pm@localhost",
@@ -914,11 +919,19 @@ class AgentWorktreeService:
             return step.stdout.strip()
 
         try:
-            run("read-tree", "HEAD")
+            head = self._out("rev-parse", "HEAD", cwd=path)
+            staged_tree = self._out("write-tree", cwd=path)
+            parents = ["-p", head]
+            if staged_tree != self._out("rev-parse", f"{head}^{{tree}}", cwd=path):
+                # The first parent remains the original branch. The optional second
+                # parent preserves staged-only content even after a subsequent edit.
+                index_commit = run("commit-tree", staged_tree, "-p", head, "-m", f"rescue index {agent} {stamp}")
+                parents.extend(("-p", index_commit))
+            run("read-tree", staged_tree)
             run("add", "-A", "--", ".")
             tree = run("write-tree")
-            commit = run("commit-tree", tree, "-p", "HEAD", "-m", f"rescue {agent} {stamp}")
-            updated = self._git("update-ref", ref, commit)
+            commit = run("commit-tree", tree, *parents, "-m", f"rescue {agent} {stamp}")
+            updated = self._git("update-ref", ref, commit, "")
             if updated.returncode != 0:
                 raise AgentWorktreeError(f"存救援快照失败（update-ref）：{_detail(updated)}；不回收")
         finally:
