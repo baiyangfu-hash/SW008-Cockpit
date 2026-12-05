@@ -152,7 +152,7 @@ def closure_blockers(control_root: str | Path, project_id: str) -> list[str]:
 
     try:
         store = ContinuityStore(control_root)
-        if not store.db_path.is_file():
+        if not store.ledger_exists():
             return []
         return [
             f"Mission {mission.mission_id} 已关（CLOSED），但收口记录不是 COMPLETED"
@@ -171,7 +171,7 @@ def accepted_blockers(control_root: str | Path, project_id: str) -> list[str]:
     advice = "先在驾驶舱点确认验收收口，或用 pm close"
     try:
         store = ContinuityStore(control_root)
-        if not store.db_path.is_file():
+        if not store.ledger_exists():
             return []
         found = [
             f"Mission {mission.mission_id} 已验收（ACCEPTED）还没收口；{advice}"

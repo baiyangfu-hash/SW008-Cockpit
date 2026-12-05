@@ -60,12 +60,16 @@ from auto_pm.contracts.plan_checklist import (
     parse_acceptance_check,
 )
 from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PlanningScopeCard, PmIntent
-from auto_pm.domain.change.change_service import ChangeService
-from auto_pm.domain.change.constants import TransitionGuardError
+from auto_pm.domain.change.constants import DOMAINS
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure import memory_gate_status
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.personal_workspace import (
+    is_plain_personal_workspace,
+    personal_state_root,
+)
 from auto_pm.infrastructure.state_backup import read_state_backup_status
+from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.cli.approval_pin import (
     approval_pin_enforced,
     read_approval_pin,
@@ -196,7 +200,7 @@ def _live_run_owners(root: str, project_id: str) -> OwnerLookup | None:
         return None
     try:
         store = ContinuityStore(root)
-        return live_run_owner_lookup(store, project_id) if store.db_path.is_file() else None
+        return live_run_owner_lookup(store, project_id) if store.ledger_exists() else None
     except Exception:  # noqa: BLE001 - a hint must never stop the command it decorates
         return None
 
@@ -247,12 +251,14 @@ def _control_root_sync_notice(ctx: click.Context, *, project_id: str = "", scope
         service = ControlRootSyncService(root, owner_of=owners) if owners else ControlRootSyncService(root)
         scope = scope_paths or service.project_scope(project_id)
         report = service.check(scope)
+        show_team_claims = personal_state_root(root) is None
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [控制根同步] 未能核对控制根与 origin/main：{error}", err=True)
         return
     for line in report.lines():
         click.echo(f"⚠️ [控制根同步] {line}", err=True)
-    _claims_notice(root, scope)
+    if show_team_claims:
+        _claims_notice(root, scope)
 
 
 def _require_control_root(ctx: click.Context) -> None:
@@ -383,7 +389,7 @@ def _resolve_filing(
         require_runtime_identity(ctx, project_id)
         if not dry_run:  # a dry run creates nothing, not even an empty ledger
             _ensure_continuity_store(ctx)  # after the identity check: a refused caller must not create anything
-        classification, item_id = PmIntakeService(app_ctx.control_root).plan_classification(
+        classification, item_id = PmIntakeService(app_ctx.workspace_root, control_root=app_ctx.control_root).plan_classification(
             project_id,
             request_id=request_id,
             kind=_enum_or_none(IntakeKind, kind),
@@ -413,6 +419,8 @@ def _dry_run_plan(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     plan_checklist: PlanChecklist,
     classification: IntakeClassification,
@@ -438,6 +446,8 @@ def _dry_run_plan(
             execution_grant=PlanningExecutionGrant(
                 adapter=ExecutionAdapterKind(cast(str, adapter)),
                 approved_model=approved_model,
+                allowed_providers=allowed_providers,
+                prerequisite_work_ids=prerequisite_work_ids,
                 declared_dirty_paths=declared_dirty_paths,
                 plan_checklist=plan_checklist,
             ),
@@ -569,6 +579,8 @@ def _submit_scope_card(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     plan_checklist: PlanChecklist,
     submitted_by: str,
@@ -597,6 +609,8 @@ def _submit_scope_card(
             execution_grant=PlanningExecutionGrant(
                 adapter=ExecutionAdapterKind(cast(str, adapter)),
                 approved_model=approved_model,
+                allowed_providers=allowed_providers,
+                prerequisite_work_ids=prerequisite_work_ids,
                 declared_dirty_paths=declared_dirty_paths,
                 plan_checklist=plan_checklist,
             ),
@@ -627,40 +641,6 @@ def _emit_plan_approval(card: PlanningScopeCard, work_state: str) -> None:
     )
 
 
-def _approve_planning_change(ctx: click.Context, card: PlanningScopeCard, approver: str) -> None:
-    app_ctx: AppContext = ctx.find_root().obj
-    changes = ChangeService(str(app_ctx.control_root))
-    change = changes.get_change_request(card.change_id, project_id=card.subject_project_id)
-    if change is None:
-        raise click.ClickException("PlanningScopeCard 绑定的 CHG 不存在")
-    remaining = {
-        "draft": ("submitted", "under_review", "approved"),
-        "submitted": ("under_review", "approved"),
-        "under_review": ("approved",),
-    }
-    try:
-        for state in remaining.get(change.status, ()):
-            change = changes.transition_status(
-                card.change_id,
-                state,
-                approver=approver,
-                comment=f"user approved planning scope {card.plan_hash}",
-                project_id=card.subject_project_id,
-            )
-    except (TransitionGuardError, ValueError) as error:
-        raise click.ClickException(str(error)) from error
-    if change is None or change.status not in {
-        "approved",
-        "implementing",
-        "pending_acceptance",
-        "accepting",
-        "completed",
-    }:
-        raise click.ClickException(
-            f"PlanningScopeCard 绑定的 CHG 不可批准: {change.status if change else '状态流转后读不到 CHG'}"
-        )
-
-
 @pm_group.command(name="plan")
 @click.option("--mission-id", default="", help="兼容旧入口：已有 Mission 编号")
 @click.option("--project-id", default="", help="【新需求必填】所属项目 PID")
@@ -676,6 +656,8 @@ def _approve_planning_change(ctx: click.Context, card: PlanningScopeCard, approv
     default=None,
     help="【必填】执行端",
 )
+@click.option("--allowed-provider", "allowed_providers", multiple=True, help="允许领取此单的已登记主办，可重复。默认采用手动模式")
+@click.option("--requires-work", "prerequisite_work_ids", multiple=True, help="须在领单前完成的同项目 Work，可重复")
 @click.option("--approved-model", default="", help="【必填】批准使用的模型")
 @click.option(
     "--declared-dirty",
@@ -704,6 +686,8 @@ def plan_pm(
     non_goals: tuple[str, ...],
     adapter: str | None,
     approved_model: str,
+    allowed_providers: tuple[str, ...],
+    prerequisite_work_ids: tuple[str, ...],
     declared_dirty_paths: tuple[str, ...],
     submitted_by: str,
     dry_run: bool,
@@ -723,7 +707,12 @@ def plan_pm(
     （例如驾驶舱保存的草稿）起草并持久化范围卡。新需求必须分类（--kind 或 --inbox-id）。
     标【必填】的参数缺一个就拒绝并一次列全缺了哪些；带 --mission-id（兼容旧入口）时都不用填。
     """
+    if allowed_providers:
+        adapter = adapter or "manual"
+        approved_model = approved_model or "manual"
     new_values = (
+        allowed_providers,
+        prerequisite_work_ids,
         project_id,
         request_id,
         objective,
@@ -799,6 +788,8 @@ def plan_pm(
             non_goals=non_goals,
             adapter=adapter,
             approved_model=approved_model,
+            allowed_providers=allowed_providers,
+            prerequisite_work_ids=prerequisite_work_ids,
             declared_dirty_paths=declared_dirty_paths,
             plan_checklist=_plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx),
             classification=classification,
@@ -816,6 +807,8 @@ def plan_pm(
         non_goals=non_goals,
         adapter=adapter,
         approved_model=approved_model,
+        allowed_providers=allowed_providers,
+        prerequisite_work_ids=prerequisite_work_ids,
         declared_dirty_paths=declared_dirty_paths,
         plan_checklist=_plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx),
         submitted_by=submitted_by,
@@ -832,7 +825,8 @@ def plan_pm(
 def drafts_pm(ctx: click.Context, project_id: str) -> None:
     """列出项目的全部规划草稿（含驾驶舱保存的草稿）及其范围卡阶段。"""
     try:
-        _require_control_root(ctx)
+        if not is_plain_personal_workspace(_control_root_path(ctx)):
+            _require_control_root(ctx)
         overview = _facade(ctx).list_planning_drafts(project_id)
     except (PmFacadeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error
@@ -897,7 +891,7 @@ def _ensure_continuity_store(ctx: click.Context) -> None:
 def _intake(ctx: click.Context) -> PmIntakeService:
     app_ctx: AppContext = ctx.find_root().obj
     _require_control_root(ctx)
-    return PmIntakeService(app_ctx.control_root)
+    return PmIntakeService(app_ctx.workspace_root, control_root=app_ctx.control_root)
 
 
 def _note_actor() -> str:
@@ -938,7 +932,7 @@ def _emit_item(item_json: dict[str, Any], *, created: bool | None = None) -> Non
 @click.option("--affects", required=True, help="影响了什么（项目、WBS 行、文件、依赖）")
 @click.option("--duplicate-check", required=True, help="查重做了什么、结论是什么")
 @click.option("--duplicate-of", "duplicate_of", multiple=True, help="与之重复的条目、台账或变更单编号")
-@click.option("--evidence", "evidence", multiple=True, help="【必填，至少一条】取证，可重复：file:|cmd:|ledger:|chg:|commit:")
+@click.option("--evidence", "evidence", multiple=True, help="【必填】可重复。file: 相对所选工程；ledger:/chg:/commit: 核验工程内的记录；cmd: 仅记录命令。")
 @click.option(
     "--urgent-criterion",
     type=click.Choice(_CRITERION_CHOICES, case_sensitive=False),
@@ -990,6 +984,7 @@ def inbox_add(
     try:
         service = _intake(ctx)
         require_runtime_identity(ctx, project_id)
+        service.require_selected_project(project_id)
         missing = [flag for flag, values in (("--evidence", evidence), ("--alternative", alternatives)) if not values]
         if missing:  # said in plain words before anything is created, instead of a raw validation dump
             raise click.ClickException(f"入箱必须带 {'、'.join(missing)}（各至少一个）；--evidence 的写法见 --help")
@@ -1054,8 +1049,8 @@ def inbox_note(ctx: click.Context, project_id: str, title: str, original_words: 
     try:
         service = _intake(ctx)
         require_runtime_identity(ctx, project_id)
+        service.require_selected_project(project_id)
         _control_root_sync_notice(ctx, project_id=project_id)
-        _ensure_continuity_store(ctx)  # first use of a fresh clone (D6); only after the identity check
         note, created = service.note(
             request_id=request_id or f"NOTE-REQ-{uuid.uuid4().hex}",
             project_id=project_id,
@@ -1127,11 +1122,11 @@ def _decide_options(function: _F) -> _F:
     options = (
         click.argument("item_id"),
         click.option("--ticket-hash", required=True, help="用户看到并确认的条目内容哈希"),
-        click.option("--approver", required=True, help="真实人类审批人"),
+        click.option("--approver", default="", help="旧单无口令时填写真实人类审批人"),
         click.option(
             "--approval-evidence-ref",
-            required=True,
-            help="非模型自签的 user-confirmation 证据引用",
+            default="",
+            help="旧单无口令时填写原始 user-confirmation 证据引用",
         ),
         click.option("--note", default="", help="一行备注"),
     )
@@ -1161,6 +1156,7 @@ def inbox_confirm(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             note=note,
+            pin=read_approval_pin(ctx.find_root().obj.control_root, summary=f"请核对分诊单 {item_id} 和摘要 {ticket_hash}"),
         )
     except (PmIntakeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error
@@ -1188,6 +1184,7 @@ def inbox_reject(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             note=note,
+            pin=read_approval_pin(ctx.find_root().obj.control_root, summary=f"请核对分诊单 {item_id} 和摘要 {ticket_hash}"),
         )
     except (PmIntakeError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error
@@ -1387,7 +1384,7 @@ def approve_pm(
         from_draft=False,
     )
     checklist = _plan_checklist(original_request, safety_circuit, checks, rollback, ctx=ctx)
-    preview = _planning_scope_card(
+    card = _planning_scope_card(
         ctx,
         project_id=project_id,
         request_id=request_id,
@@ -1404,33 +1401,9 @@ def approve_pm(
         intake_item_id=intake_item_id,
         preview_only=True,
     )
-    if not hmac.compare_digest(preview.plan_hash, plan_hash):
+    if not hmac.compare_digest(card.plan_hash, plan_hash):
         raise click.ClickException("PlanningScopeCard plan_hash 已过期或内容发生漂移")
-    card = _planning_scope_card(
-        ctx,
-        project_id=project_id,
-        request_id=request_id,
-        objective=objective,
-        acceptance=acceptance,
-        scope_paths=scope_paths,
-        risks=risks,
-        non_goals=non_goals,
-        adapter=adapter,
-        approved_model=approved_model,
-        declared_dirty_paths=declared_dirty_paths,
-        plan_checklist=checklist,
-        classification=classification,
-        intake_item_id=intake_item_id,
-    )
     facade = _facade(ctx)
-    try:
-        admission_release_ref = facade.prove_admission_release(
-            card, admission_release_ref, approval_pin=approval_pin
-        )
-        facade.admission_check_for_card(card, admission_release_ref)
-    except PmFacadeError as error:
-        raise click.ClickException(str(error)) from error
-    _approve_planning_change(ctx, card, approver)
     try:
         facade.approve_planning_scope_card(
             card,
@@ -1438,6 +1411,10 @@ def approve_pm(
             approver=approver,
             approval_evidence_ref=approval_evidence_ref,
             approval_pin=approval_pin,
+            admission_release_ref=admission_release_ref,
+        )
+        admission_release_ref = facade.prove_admission_release(
+            card, admission_release_ref, approval_pin=approval_pin
         )
         facade.materialize_planning_mission(
             card, created_by="PM Facade", admission_release_ref=admission_release_ref
@@ -1631,6 +1608,55 @@ def resume_pm(
     _emit_query(payload, as_json)
 
 
+def _agent_handoffs(resume: ContinuityResume) -> dict[str, dict[str, Any]]:
+    """Fill the saved part of a scope submission; leave every judgement to the agent."""
+    if resume.conflicts:
+        return {}
+    context = resume.context
+    command = installed_cli_argv(context.execution_root or context.workspace_root, context.control_root or context.workspace_root)
+    handoffs = {}
+    for item in resume.planning_workflow:
+        if item.next_action != "PREPARE_SCOPE":
+            continue
+        missing_domain = not item.filing_bound and not PmIntakeService.domain_for_stack(context.subject.stack)
+        missing_kind = not (item.filing_bound or item.saved_kind)
+        required = []
+        conditional = []
+        for param in plan_pm.params:
+            if not isinstance(param, click.Option):
+                continue
+            flag = param.opts[0]
+            if flag in {"--request-id", "--original-request"}:
+                continue
+            when = ""
+            if flag == "--change-action" and missing_kind:
+                when = "--kind change"
+            elif not (
+                _PLAN_REQUIRED in (param.help or "")
+                or (flag == "--domain" and missing_domain)
+                or (flag == "--kind" and missing_kind)
+            ):
+                continue
+            choices = list(param.type.choices) if isinstance(param.type, click.Choice) else []
+            if flag == "--domain":
+                choices = list(DOMAINS)
+            elif flag == "--safety-circuit":
+                choices = sorted(SAFETY_CIRCUIT_CHOICES)
+            description = {"flag": flag, "help": param.help or "", "repeatable": param.multiple, "choices": choices}
+            if when:
+                conditional.append({**description, "when": when})
+            else:
+                required.append(description)
+        handoffs[item.request_id] = {
+            "actor": item.actor, "next_action": item.next_action,
+            "argv_prefix": [*command, *item.command_help, "--request-id", item.request_id, "--original-request", item.objective],
+            "required_inputs": required, "conditional_inputs": conditional,
+            "acceptance_criteria": list(item.acceptance_criteria),
+            "after_submission": "回到驾驶舱，由本人审阅范围卡。",
+        }
+    return handoffs
+
+
 def _emit_query(payload: ContinuityResume, as_json: bool) -> None:
     """Check the answer once more at this consumer (a replaced facade must not slip through), then print it; nothing is printed when the check fails."""
     try:
@@ -1638,7 +1664,9 @@ def _emit_query(payload: ContinuityResume, as_json: bool) -> None:
     except ValueError as error:
         raise click.ClickException(str(error)) from error
     if as_json:
-        click.echo(checked.model_dump_json(indent=2))
+        result = checked.model_dump(mode="json")
+        result["agent_handoffs"] = _agent_handoffs(checked)
+        click.echo(json.dumps(result, ensure_ascii=False, indent=2))
         return
     _echo_resume_text(checked)
 
@@ -1667,7 +1695,7 @@ def _echo_resume_text(payload: ContinuityResume) -> None:
             f"修订 {item.revision} | {item.plan_hash or '-'}"
         )
         if item.command_help:
-            click.echo(f"命令发现: auto-pm {' '.join(item.command_help)} --help")
+            click.echo("同一定位查询加 --json 可取得已填任务号的命令参数和待编制项。")
     for conflict in payload.conflicts:
         click.echo(f"冲突: {conflict}")
     for hint in payload.exit_hints:
@@ -1821,7 +1849,10 @@ def _no_ledger_line(ctx: click.Context, as_json: bool) -> None:
 
     try:
         app_ctx: AppContext = ctx.find_root().obj
-        missing = not ContinuityStore(app_ctx.control_root).db_path.is_file()
+        missing = not ContinuityStore(app_ctx.control_root).ledger_exists()
+        if missing and personal_state_root(app_ctx.control_root) is not None:
+            click.echo("此工程还没有本人的本地任务。可以保存第一份草稿。", err=as_json)
+            return
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [无账本] 未能检查账本文件：{type(error).__name__}", err=True)
         return
@@ -1845,7 +1876,8 @@ def _state_backup_line(ctx: click.Context, as_json: bool) -> None:
     except Exception as error:  # a hint must never stop the command it decorates
         click.echo(f"⚠️ [账本异地备份] 未能读取备份记录：{type(error).__name__}", err=True)
         return
-    click.echo(status.line(), err=as_json)
+    if status.state != "local_only":
+        click.echo(status.line(), err=as_json)
 
 
 def _emit_context(ctx: click.Context, project_id: str, start_path: str | None) -> None:

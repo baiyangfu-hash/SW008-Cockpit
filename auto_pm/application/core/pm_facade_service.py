@@ -10,7 +10,7 @@ import secrets
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from auto_pm.application.core import long_regression
 from auto_pm.application.core.acceptance_runner import (
@@ -49,8 +49,17 @@ from auto_pm.application.core.mission_admission import (
     admission_verdict,
     release_problem,
 )
-from auto_pm.application.core.mission_service import MissionService, MissionServiceError
-from auto_pm.application.core.pm_intake_service import PmIntakeError, PmIntakeService
+from auto_pm.application.core.mission_service import (
+    MissionService,
+    MissionServiceError,
+    planning_source_fingerprint,
+)
+from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.application.core.pm_intake_service import (
+    PlanningDomainRequiredError,
+    PmIntakeError,
+    PmIntakeService,
+)
 from auto_pm.application.core.work_registry_service import WorkRegistryError, WorkRegistryService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
@@ -83,6 +92,7 @@ from auto_pm.contracts.pm_facade import (
     PmRunOutcome,
     SubmittedPlanningScopeCard,
     canonical_plan_paths,
+    require_declared_scope,
 )
 from auto_pm.contracts.protected_files import (
     enforcement_for_run,
@@ -103,8 +113,22 @@ from auto_pm.domain.change.decision_service import (
     DecisionService,
     DecisionValidationError,
 )
+from auto_pm.domain.spec.core.vault import (
+    SpecVaultError,
+    read_agent_spec_documents,
+    read_vault_registry,
+    resolve_spec_vault,
+    spec_document_hashes,
+    validate_vault_document,
+)
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.intake_store import IntakeStore
+from auto_pm.infrastructure.personal_workspace import (
+    is_plain_personal_workspace,
+    personal_state_root,
+)
+from auto_pm.infrastructure.studio_guard import studio_action
 
 log = logging.getLogger(__name__)
 
@@ -158,8 +182,8 @@ class PmFacadeService:
         self._store = store or ContinuityStore(self._workspace_root)
         self._missions = MissionService(self._workspace_root, store=self._store)
         self._works = WorkRegistryService(self._workspace_root, store=self._store)
-        self._changes = change_service or ChangeService(str(self._workspace_root))
-        self._decisions = decision_service or DecisionService(self._workspace_root)
+        self._changes = change_service or planning_changes(self._workspace_root)
+        self._decisions = decision_service or DecisionService(self._workspace_root, planning=True)
         self._execution = execution_service or ExecutionDispatchService(
             self._workspace_root,
             execution_root=self._execution_root,
@@ -209,14 +233,30 @@ class PmFacadeService:
         the plan built from it is filed by that kind. ``kind`` CHANGE is refused because it also needs an action.
         """
 
+        if kind is not IntakeKind.CHANGE and is_plain_personal_workspace(self._workspace_root):
+            # Classification is user intent here; creating formal scope records needs
+            # the governed workflow. Persist the chosen type with the draft itself.
+            try:
+                return self._store.create_planning_draft(PlanningDraft.from_intent(intent), pending_kind=kind)
+            except ContinuityStoreError as error:
+                raise PmFacadeError(str(error)) from error
         try:
-            filing = PmIntakeService(self._store.workspace_root).classify(
+            filing = PmIntakeService(self._execution_root, control_root=self._store.workspace_root).classify(
                 intent.subject_project_id,
                 kind=kind,
                 change_action=None,
                 domain="",
                 impact_scope=(),
             )
+        except PlanningDomainRequiredError as error:
+            if kind is IntakeKind.CHANGE or personal_state_root(self._workspace_root) is None:
+                raise PmFacadeError(str(error)) from error
+            # A personal checkout may have no declared technical stack. Keep the user's
+            # choice intact; the agent must supply a domain before a scope may be filed.
+            try:
+                return self._store.create_planning_draft(PlanningDraft.from_intent(intent), pending_kind=kind)
+            except ContinuityStoreError as store_error:
+                raise PmFacadeError(str(store_error)) from store_error
         except PmIntakeError as error:
             raise PmFacadeError(str(error)) from error
         draft = self.create_planning_draft(intent)
@@ -364,6 +404,9 @@ class PmFacadeService:
 
         draft = self.create_planning_draft(intent)
         try:
+            existing = self._store.get_planning_draft_specs(draft.request_id, require_binding=False)
+            if existing:
+                return existing
             return self._store.bind_planning_draft_specs(
                 draft.request_id, self._effective_spec_sources(self._spec_domains(intent.subject_project_id))
             )
@@ -410,18 +453,21 @@ class PmFacadeService:
             if change is None:
                 raise PmFacadeError("PlanningDraft 未绑定可读取的真实 CHG")
             self._validate_planning_change(draft, overview.change_id, change, filing, item_id)
+            specs = self._store.get_planning_draft_specs(intent.request_id)
             return PlanningScopeCard.from_draft(
                 draft,
                 change_id=overview.change_id,
                 scope_paths=scope_paths,
                 risks=risks,
                 non_goals=non_goals,
-                spec_sources=self._store.get_planning_draft_specs(intent.request_id),
+                spec_sources=specs,
+                spec_content_sha256=self._desk_spec_hashes(execution_grant, specs),
                 execution_grant=execution_grant,
             )
         except (ContinuityStoreError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def create_planning_scope_card(
         self,
         intent: PmIntent,
@@ -580,6 +626,7 @@ class PmFacadeService:
                 risks=risks,
                 non_goals=non_goals,
                 spec_sources=spec_sources,
+                spec_content_sha256=self._desk_spec_hashes(execution_grant, spec_sources),
                 execution_grant=execution_grant,
             )
             return card, filing, intake_item_id
@@ -652,6 +699,12 @@ class PmFacadeService:
         without a Mission behind.
         """
 
+        # Direct SDK and persisted cards need the same exact scope check as cards
+        # constructed by the planning factory, before the first approval write.
+        try:
+            require_declared_scope(card.execution_grant.declared_dirty_paths, card.scope_paths)
+        except ValueError as error:
+            raise PmFacadeError(str(error)) from error
         try:
             InternalRoutingPolicy(declared_dirty_paths=card.execution_grant.declared_dirty_paths)
         except ValueError as error:
@@ -660,7 +713,32 @@ class PmFacadeService:
                 f"请重新 plan（plan 会自动规范化路径）：{error}"
             ) from error
 
+    def _desk_spec_hashes(
+        self, grant: PlanningExecutionGrant | None, sources: tuple[tuple[str, str, str], ...],
+    ) -> tuple[tuple[str, str], ...]:
+        if not grant or not grant.allowed_providers:
+            return ()
+        try:
+            return spec_document_hashes(read_agent_spec_documents(self._workspace_root, sources))
+        except SpecVaultError as error:
+            raise PmFacadeError(str(error)) from error
+
+    def _require_current_spec_content(self, card: PlanningScopeCard) -> None:
+        if self._desk_spec_hashes(card.execution_grant, card.spec_sources) != card.spec_content_sha256:
+            raise PmFacadeError("规范原文与范围卡绑定的 SHA256 不一致，请复核规范并重新送审。")
+
     def _require_card_checklist(self, card: PlanningScopeCard) -> None:
+        self._require_current_spec_content(card)
+        if card.execution_grant.allowed_providers:
+            from auto_pm.application.core.agent_registry import registered_roster
+            from auto_pm.application.core.agent_worktree_service import BUILTIN_ROSTER
+
+            roster = {**BUILTIN_ROSTER, **registered_roster(self._workspace_root)}
+            if set(card.execution_grant.allowed_providers) - roster.keys():
+                raise PmFacadeError("范围卡包含未登记的主办")
+            for work_id in card.execution_grant.prerequisite_work_ids:
+                if self._work(work_id).subject_project_id != card.subject_project_id:
+                    raise PmFacadeError("前置 Work 不属于同一工程")
         self._require_materializable(card)
         self._require_plan_checklist(
             card.execution_grant,
@@ -669,6 +747,16 @@ class PmFacadeService:
             acceptance_criteria=card.acceptance_criteria,
         )
 
+    def _require_desk_approval(self, card: PlanningScopeCard, pin: str) -> None:
+        if card.execution_grant.allowed_providers:
+            from auto_pm.application.core.desk_access import owner_proof
+
+            try:
+                owner_proof(self._workspace_root, pin=pin, purpose="desk-authority", subject=card.plan_hash)
+            except RuntimeError as error:
+                raise PmFacadeError(str(error)) from error
+
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def approve_planning_scope_card(
         self,
         card: PlanningScopeCard,
@@ -677,18 +765,20 @@ class PmFacadeService:
         approver: str,
         approval_evidence_ref: str,
         approval_pin: str = "",
+        admission_release_ref: str = "",
     ) -> DecisionPackageDTO:
         """Bind one exact human approval to one real, immutable Decision.
 
         With a committed approver PIN the approval needs ``approval_pin``; the approver and evidence then come from it.
         """
 
-        self._require_card_checklist(card)
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash) or not hmac.compare_digest(
             actual_hash, expected_plan_hash
         ):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
+        self._require_card_checklist(card)
+        self._require_desk_approval(card, approval_pin)
         approver, approval_evidence_ref = self.resolve_approval(
             approval_pin=approval_pin,
             approver=approver,
@@ -696,6 +786,8 @@ class PmFacadeService:
             purpose="approve-scope",
             subject=actual_hash,
         )
+        release = self.prove_admission_release(card, admission_release_ref, approval_pin=approval_pin)
+        self.admission_check_for_card(card, release)
         return self._approve_proven_planning_scope_card(
             card, actual_hash=actual_hash, approver=approver, approval_evidence_ref=approval_evidence_ref
         )
@@ -711,13 +803,24 @@ class PmFacadeService:
                 actual_hash,
                 approval_evidence_ref,
             )
+            revision, steps = self._planning_change_for_approval(card, approver)
             decision_id = self._store.reserve_planning_draft_decision(
                 card.request_id,
                 card.change_id,
                 actual_hash,
                 approver,
                 approval_evidence_ref,
+                expected_revision=revision,
             )
+            # Reservation excludes a conflicting re-plan. If interrupted, the same exact proof may resume.
+            for state in steps:
+                change = self._changes.transition_status(
+                    card.change_id, state, approver=approver,
+                    comment=f"user approved planning scope {card.plan_hash}", project_id=card.subject_project_id,
+                )
+                if change is None or change.status != state:
+                    raise PmFacadeError("已预留批准，变更单流转未完成，请用原范围和原批准凭据重试")
+
             try:
                 decision = self._decisions.create_decision(
                     card.change_id,
@@ -748,7 +851,7 @@ class PmFacadeService:
                 approval_evidence_ref=approval_evidence_ref,
             )
             return decision
-        except (ContinuityStoreError, DecisionError) as error:
+        except (ContinuityStoreError, DecisionError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
     def materialize_planning_mission(
@@ -764,6 +867,7 @@ class PmFacadeService:
         over paths an open card changes too, only with the user's word, which is then recorded.
         """
 
+        self._require_current_spec_content(card)
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
@@ -825,6 +929,7 @@ class PmFacadeService:
 
     def create_planning_work(self, card: PlanningScopeCard, *, owner: str = "PM Facade") -> WorkItem:
         """Derive Work only from the already-materialized Mission for this exact card."""
+        self._require_current_spec_content(card)
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
@@ -856,6 +961,8 @@ class PmFacadeService:
             actual_hash, expected_plan_hash
         ):
             raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
+        if card.execution_grant.allowed_providers:
+            raise PmFacadeError("手动工单须待负责人切入焦点，再由授权主办通过 agent desk claim 领取")
         if card.execution_grant.required_worktree_mode.value != "ISOLATED":
             raise PmFacadeError("批准式执行必须使用 ISOLATED worktree")
         mission = self.materialize_planning_mission(card)
@@ -931,6 +1038,7 @@ class PmFacadeService:
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def submit_planning_scope_card(
         self,
         request_id: str,
@@ -988,6 +1096,7 @@ class PmFacadeService:
             raise PmFacadeError("该范围卡已被新修订取代，请批准最新修订")
         self._require_card_checklist(submitted.card)
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def approve_pending_planning_scope_card(
         self,
         request_id: str,
@@ -1022,6 +1131,7 @@ class PmFacadeService:
                 raise PmFacadeError("该范围卡已被新修订取代，请批准最新修订")
             card = submitted.card
             self._require_card_checklist(card)
+            self._require_desk_approval(card, approval_pin)
             # A release is the user's word too: with a committed PIN it is proven for this card and this release.
             admission_release_ref = self.prove_admission_release(
                 card, admission_release_ref, approval_pin=approval_pin
@@ -1033,7 +1143,6 @@ class PmFacadeService:
                 actual_hash, expected_plan_hash
             ):
                 raise PmFacadeError("PlanningScopeCard plan_hash 已过期或内容发生漂移")
-            self._approve_planning_change(card, approver)
             decision = self._approve_proven_planning_scope_card(
                 card, actual_hash=actual_hash, approver=approver, approval_evidence_ref=approval_evidence_ref
             )
@@ -1041,6 +1150,8 @@ class PmFacadeService:
                 card, admission_release_ref=admission_release_ref
             )
             work = self.create_planning_work(card)
+            if card.execution_grant.allowed_providers and mission.state is MissionState.DRAFT:
+                self.plan(mission.mission_id)
         except (
             ContinuityStoreError,
             DecisionError,
@@ -1106,22 +1217,37 @@ class PmFacadeService:
             if item.draft.request_id == card.request_id
         )
 
-    def _approve_planning_change(self, card: PlanningScopeCard, approver: str) -> None:
-        """Advance the card's CHG to approved, resuming from whichever review step it reached."""
+    def _planning_change_for_approval(self, card: PlanningScopeCard, approver: str) -> tuple[int, tuple[str, ...]]:
+        """Read and check the exact revision, CHG identity and remaining review steps before reservation."""
 
+        overview = next(
+            (entry for entry in self._store.list_planning_drafts(card.subject_project_id)
+             if entry.draft.request_id == card.request_id),
+            None,
+        )
+        if overview is None or overview.change_id != card.change_id:
+            raise PmFacadeError("范围卡与本项目的变更绑定不一致")
+        if overview.card_revision:
+            submitted = self._store.get_submitted_planning_scope_card(card.request_id, card.plan_hash)
+            if submitted.superseded or submitted.card != card:
+                raise PmFacadeError("范围卡与已保存的最新修订不一致")
+        elif (overview.draft.acceptance_criteria != card.acceptance_criteria
+              or self._store.get_planning_draft_specs(card.request_id) != card.spec_sources):
+            # Legacy requests predate scope revisions but still bind the CHG, criteria and specs.
+            raise PmFacadeError("范围卡与原有草稿或规范绑定不一致")
         change = self._changes.get_change_request(card.change_id, project_id=card.subject_project_id)
         if change is None or change.change_number != card.change_id:
             raise PmFacadeError("PlanningScopeCard 未绑定可读取的真实 CHG")
-        for state in _PLANNING_CHANGE_APPROVAL_STEPS.get(change.status, ()):
-            change = self._changes.transition_status(
-                card.change_id,
-                state,
-                approver=approver,
-                comment=f"user approved planning scope {card.plan_hash}",
-                project_id=card.subject_project_id,
+        filing, item_id = self._planning_classification(card.request_id, card.subject_project_id, None, "")
+        self._validate_planning_change(overview.draft, card.change_id, change, filing, item_id)
+        steps = _PLANNING_CHANGE_APPROVAL_STEPS.get(change.status, ())
+        if steps:
+            self._changes.check_planning_approval_steps(
+                change, steps, approver=approver, comment=f"user approved planning scope {card.plan_hash}"
             )
-        if change is None or change.status not in _PLANNING_CHANGE_APPROVED_STATES:
-            raise PmFacadeError(f"PlanningScopeCard 绑定的 CHG 不可批准: {change.status if change else '状态流转后读不到 CHG'}")
+        elif change.status not in _PLANNING_CHANGE_APPROVED_STATES:
+            raise PmFacadeError(f"PlanningScopeCard 绑定的 CHG 不可批准: {change.status}")
+        return overview.card_revision, steps
 
     def recover_planning_scope_card(self, mission_id: str) -> PlanningScopeCard:
         """Rebuild the exact approved card from persisted, independently bound facts."""
@@ -1157,6 +1283,7 @@ class PmFacadeService:
                 risks=risks,
                 non_goals=non_goals,
                 spec_sources=specs,
+                spec_content_sha256=self._desk_spec_hashes(grant, specs),
                 execution_grant=grant,
             )
             if (
@@ -1164,6 +1291,8 @@ class PmFacadeService:
                 or mission.authority.change_id != card.change_id
                 or not hmac.compare_digest(card.plan_hash, plan_hash)
             ):
+                if grant.allowed_providers and card.plan_hash != plan_hash:
+                    raise PmFacadeError("规范原文或工单内容与已批准的范围卡 SHA256 不一致，请复核。")
                 raise PmFacadeError("Mission、Decision 与 PlanningScopeCard 身份不一致")
             return card
         except (ContinuityStoreError, DecisionError, MissionServiceError, ValueError) as error:
@@ -1193,6 +1322,8 @@ class PmFacadeService:
     ) -> PmRunOutcome:
         """Run one approved card in isolation, then verify it up to the acceptance gate."""
 
+        if card.execution_grant.allowed_providers:
+            raise PmFacadeError("已指定主办的工单只能从 agent desk 领取")
         actual_hash = self._planning_scope_card_hash(card)
         if not hmac.compare_digest(actual_hash, card.plan_hash) or not hmac.compare_digest(
             actual_hash, expected_plan_hash
@@ -1247,6 +1378,8 @@ class PmFacadeService:
         mission = self._mission(mission_id)
         if mission.state not in {MissionState.ACTIVE, MissionState.ACCEPTANCE_PENDING}:
             raise PmFacadeError("当前 Mission 不在可验证状态")
+        if mission.authority.routing.allowed_providers:
+            self.recover_planning_scope_card(mission_id)
         if not mission.root_work_id:
             raise PmFacadeError("Mission 缺少根 Work，不能验证")
         work = self._work(mission.root_work_id)
@@ -1259,9 +1392,14 @@ class PmFacadeService:
         run = runs[0]
         try:
             owner_id = self._store.get_lease(run.run_id).owner_id
+            lease_epoch = self._store.get_grant_epoch(run.run_id)
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
         checkpoint_id = f"CP-{run.run_id}-VERIFY"
+        # A fresh lease after a park must produce evidence newer than the park checkpoint.
+        # Renewals keep their epoch, so retrying the same verification remains idempotent.
+        if lease_epoch > 1:
+            checkpoint_id += f"-E{lease_epoch}"
         try:
             collector = EvidenceCollectionService(self._workspace_root)
             # Same comparison as the acceptance gate, before anything is written.
@@ -1326,15 +1464,33 @@ class PmFacadeService:
     def _approved_acceptance_checks(self, mission: Mission) -> tuple[AcceptanceCheck, ...] | None:
         """The acceptance commands the user approved with the plan; None for a mission approved without any."""
 
-        decision_id = getattr(getattr(mission, "authority", None), "decision_id", "")
-        if not decision_id:
-            return None
+        decision_id = mission.authority.decision_id
         try:
-            approval = self._decisions.get_decision(decision_id).metadata.get("planning_approval")
-        except DecisionError:
+            plan_hash = self._store.approved_plan_hash_for_decision(decision_id)
+            decisions = self._decisions if plan_hash else DecisionService(self._workspace_root)
+            decision = decisions.get_decision(decision_id)
+        except (OSError, DecisionError, ContinuityStoreError) as error:
+            raise PmFacadeError(f"批准凭据无法核验，请恢复原审批记录：{error}") from error
+        if decision.project_id != mission.subject_project_id or decision.change_id != mission.authority.change_id:
+            raise PmFacadeError("批准凭据与当前任务的工程或变更单不符")
+        if decision.decision_conclusion not in {"approved", "conditionally_approved"}:
+            raise PmFacadeError("批准凭据没有有效的批准结论")
+        approval = decision.metadata.get("planning_approval")
+        if plan_hash is not None:
+            if planning_source_fingerprint(decision, plan_hash) != mission.authority.audit.source_fingerprint:
+                raise PmFacadeError("批准凭据与创建任务时的原始记录不符，请恢复后重验")
+        if approval is None and plan_hash is None:
+            return None  # a readable, non-planning legacy Decision
+        if not isinstance(approval, dict):
+            raise PmFacadeError("批准凭据缺少原始范围记录")
+        if approval.get("schema_version") == "planning-approval.v1" and "execution_grant" not in approval:
             return None
-        grant = approval.get("execution_grant") if isinstance(approval, dict) else None
-        raw = grant.get("plan_checklist") if isinstance(grant, dict) else None
+        grant = approval.get("execution_grant")
+        if plan_hash is None or approval.get("plan_hash") != plan_hash:
+            raise PmFacadeError("批准凭据缺少原账本的范围绑定")
+        if approval.get("schema_version") != "planning-approval.v2" or not isinstance(grant, dict):
+            raise PmFacadeError("批准凭据的执行授权无效，请恢复原记录")
+        raw = grant.get("plan_checklist")
         if raw is None:
             return None
         try:
@@ -1383,7 +1539,10 @@ class PmFacadeService:
         control root), ``AUTO_PM_RUN_WORKTREE`` and the ``{worktree}`` placeholder serve pytest and scripts.
         """
 
-        checks = self._approved_acceptance_checks(mission)
+        try:
+            checks = self._approved_acceptance_checks(mission)
+        except PmFacadeError as error:
+            return str(error), True
         if checks is None:
             return "批准时没有登记验收命令（旧批准），验收命令未执行", False
         if not checks:
@@ -1426,8 +1585,9 @@ class PmFacadeService:
                     capture_output=True,
                     check=False,
                     timeout=60,
+                    env=clean_git_environment(),
                 )
-                if done.returncode != 0:
+                if done.returncode != 0 or done.stderr.strip():
                     return None
                 # Strict on purpose: a path that does not decode would otherwise become a different string and could slip past the
                 # protected-path comparison; "Git cannot say" (None) is the fail-closed answer.
@@ -1472,22 +1632,7 @@ class PmFacadeService:
 
     @staticmethod
     def _planning_scope_card_hash(card: PlanningScopeCard) -> str:
-        payload = {
-            "request_id": card.request_id,
-            "subject_project_id": card.subject_project_id,
-            "change_id": card.change_id,
-            "scope_paths": card.scope_paths,
-            "acceptance_criteria": card.acceptance_criteria,
-            "risks": card.risks,
-            "non_goals": card.non_goals,
-            "spec_sources": card.spec_sources,
-            "execution_grant": card.execution_grant.model_dump(mode="json"),
-        }
-        return hashlib.sha256(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode(
-                "utf-8"
-            )
-        ).hexdigest()
+        return card.recompute_plan_hash()
 
     @staticmethod
     def _validate_planning_decision(
@@ -1515,6 +1660,10 @@ class PmFacadeService:
         ):
             raise PmFacadeError("既有 Decision 与 PlanningScopeCard 批准事实不一致")
 
+    def project_spec_sources(self, project_id: str) -> tuple[tuple[str, str, str], ...]:
+        """Read the same effective specification revisions a scope card would bind, without creating it."""
+        return self._effective_spec_sources(self._spec_domains(project_id))
+
     def _spec_domains(self, project_id: str) -> frozenset[str]:
         """范围卡要挂哪几个领域的规范（TD-SW008-568）：Python 项目只挂 python，PLC 项目只挂 plc。
 
@@ -1531,43 +1680,32 @@ class PmFacadeService:
     def _effective_spec_sources(
         self, domains: frozenset[str] = frozenset({"python", "plc"})
     ) -> tuple[tuple[str, str, str], ...]:
-        registry_path = self._workspace_root / "00_Obsidian_Base全局规范文件仓库" / "spec_registry.json"
-        try:
-            payload = json.loads(registry_path.read_text(encoding="utf-8"))
-        except FileNotFoundError as error:
-            raise PmFacadeError(f"规范注册表不存在: {registry_path}") from error
-        except UnicodeDecodeError as error:
-            raise PmFacadeError(f"规范注册表不是合法 UTF-8，拒绝当作有效规范来源: {registry_path}") from error
-        except json.JSONDecodeError as error:
-            raise PmFacadeError(f"规范注册表 JSON 无效: {error.msg}") from error
-        specs = payload.get("specs") if isinstance(payload, dict) else None
-        if not isinstance(specs, dict):
-            raise PmFacadeError("规范注册表缺少 specs 对象")
         sources: list[tuple[str, str, str]] = []
         covered_domains: set[str] = set()
-        for spec_id, raw in specs.items():
-            if not isinstance(spec_id, str) or not isinstance(raw, dict):
-                raise PmFacadeError("规范注册表含无效条目")
-            entry = cast(dict[str, Any], raw)
-            domain = entry.get("domain")
-            lifecycle = entry.get("lifecycle")
-            if domain not in domains or lifecycle not in {"stable", "active"}:
-                continue
-            canonical_path = entry.get("canonical_path")
-            version = entry.get("version")
-            if not isinstance(canonical_path, str) or not canonical_path.strip():
-                raise PmFacadeError(f"规范 {spec_id} 缺少 canonical_path")
-            if not isinstance(version, str) or not version.strip():
-                raise PmFacadeError(f"规范 {spec_id} 缺少 version")
-            resolved = (self._workspace_root / canonical_path).resolve()
-            try:
-                resolved.relative_to(self._workspace_root.resolve())
-            except ValueError as error:
-                raise PmFacadeError(f"规范 {spec_id} 路径越出工作区: {canonical_path}") from error
-            if not resolved.is_file():
-                raise PmFacadeError(f"规范文件不存在: {spec_id} -> {canonical_path}")
-            covered_domains.add(domain)
-            sources.append((spec_id, canonical_path, version))
+        try:
+            vault = resolve_spec_vault(self._workspace_root)
+            for spec_id, entry in read_vault_registry(vault)["specs"].items():
+                domain = entry.get("domain")
+                if not isinstance(domain, str) or domain not in domains or entry.get("lifecycle") not in ("stable", "active"):
+                    continue
+                if vault.bound:
+                    path = str(validate_vault_document(vault, spec_id, entry))
+                else:
+                    # Older draft hashes include the registry's original workspace-relative spelling.
+                    path = entry.get("canonical_path")
+                    if not isinstance(path, str) or not path.strip():
+                        raise PmFacadeError(f"规范 {spec_id} 缺少 canonical_path")
+                    if not isinstance(entry.get("version"), str) or not entry["version"].strip():
+                        raise PmFacadeError(f"规范 {spec_id} 缺少 version")
+                    resolved = vault.resolve_document(path)
+                    if not resolved.is_relative_to(self._workspace_root):
+                        raise PmFacadeError(f"规范 {spec_id} 路径越出工作区: {path}")
+                    if not resolved.is_file():
+                        raise PmFacadeError(f"规范文件不存在: {spec_id} -> {path}")
+                sources.append((spec_id, path, entry["version"]))
+                covered_domains.add(domain)
+        except SpecVaultError as error:
+            raise PmFacadeError(str(error)) from error
         missing = set(domains) - covered_domains
         if missing:
             raise PmFacadeError(f"规范注册表缺少有效领域: {', '.join(sorted(missing))}")
@@ -1735,6 +1873,7 @@ class PmFacadeService:
         except (ContinuityQueryError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmFacadeError)
     def accept(self, mission_id: str, *, approval_pin: str = "", approval_evidence_ref: str = "") -> PmConfirmationCard:
         """Record only the final user acceptance after verification has reached its gate.
 
@@ -1792,8 +1931,11 @@ class PmFacadeService:
         work was actually verified.
         """
 
+        if mission.authority.routing.allowed_providers:
+            self.recover_planning_scope_card(mission.mission_id)
         if not mission.root_work_id:
             raise PmFacadeError("Mission 缺少根 Work，不能执行验收")
+        self._approved_acceptance_checks(mission)  # refuse a changed or missing approval after verification
         work = self._work(mission.root_work_id)
         runs = self._store.list_runs(work.work_id, include_terminal=True)
         if not runs:

@@ -1,6 +1,7 @@
 // Safe default entry. The legacy professional workbench is available only through --advanced.
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs as NativeDialogs
 import QtQuick.Layouts
 import "views" as Views
 import "components" as Components
@@ -17,11 +18,99 @@ ApplicationWindow {
     title: "我的驾驶舱"
     color: Theme.background
 
+    property var studio: ({ mode: "" })
+
+    function refreshStudio() {
+        studio = pmCockpitBridge.studioInfo()
+    }
+
+    readonly property bool canRegisterLocal: typeof localWorkspaceRegistration !== "undefined" && localWorkspaceRegistration.available
+
+    function selectRegisteredProject(projectId) {
+        cockpitView.selectRegisteredProject(projectId)
+    }
+
+    function registerLocalFolder(folder) {
+        var response = localWorkspaceRegistration.registerFolder(folder)
+        if (response.success) {
+            root.clearActionAlert("registration")
+            root.statusMessage = response.message
+            root.refreshSnapshot()
+        } else {
+            root.raiseActionAlert("registration", response.message)
+        }
+    }
+
+    NativeDialogs.FolderDialog {
+        id: localFolderDialog
+        title: "选择要登记的工作空间或子工程目录"
+        onAccepted: root.registerLocalFolder(selectedFolder)
+    }
+
+    header: ToolBar {
+        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode || root.canRegisterLocal
+        height: visible ? implicitHeight : 0
+        RowLayout {
+            anchors.fill: parent
+            ToolButton {
+                visible: root.canRegisterLocal
+                text: "本地登记…"
+                Accessible.name: text
+                ToolTip.visible: hovered
+                ToolTip.text: "选择工作空间本身或其中的工程目录，仅登记在本机。"
+                onClicked: {
+                    localFolderDialog.currentFolder = localWorkspaceRegistration.workspaceUrl
+                    localFolderDialog.open()
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                Layout.leftMargin: 12
+                text: typeof personalWorkspacePath !== "undefined" ? personalWorkspacePath : ""
+                elide: Text.ElideMiddle
+            }
+            Label {
+                visible: !!root.studio.mode
+                text: root.studio.recoveryHint ? "已暂停 · 原维修待复核" : root.studio.workspaceHint ? "本地草稿 · 主办领单需受管 Git 工作空间" : ({ ACTIVE: "工作室营业中", PAUSED: "已暂停 · 可保存私人草稿",
+                         MAINTENANCE: "本人维修中", ERROR: "状态无法核验" })[root.studio.mode] || ""
+                Accessible.description: root.studio.recoveryHint || root.studio.workspaceHint || root.studio.message || ""
+                ToolTip.visible: modeHover.hovered && !!(root.studio.recoveryHint || root.studio.workspaceHint || root.studio.message)
+                ToolTip.text: root.studio.recoveryHint || root.studio.workspaceHint || root.studio.message || ""
+                HoverHandler { id: modeHover }
+            }
+            Button {
+                objectName: "studioModeButton"
+                visible: !root.studio.recoveryHint && !root.studio.workspaceHint && (root.studio.mode === "ACTIVE" || root.studio.mode === "PAUSED")
+                enabled: !!cockpitView.selectedProjectId
+                text: root.studio.mode === "ACTIVE" ? "暂停营业" : "恢复营业"
+                Accessible.name: text
+                onClicked: {
+                    var action = root.studio.mode === "ACTIVE" ? "pause" : "resume"
+                    if (action === "resume") {
+                        var problem = pmCockpitBridge.studioResumeProblem()
+                        if (problem) {
+                            root.raiseActionAlert("studio", problem)
+                            return
+                        }
+                    }
+                    proofDialog.request(action, cockpitView.selectedProjectId, "")
+                }
+            }
+            Button {
+                visible: typeof personalWorkspacePicker !== "undefined"
+                text: "切换工程"
+                Accessible.name: text
+                onClicked: personalWorkspacePicker.chooseWorkspace()
+            }
+        }
+    }
+
     property var snapshot: ({ projects: [], activities: [], notices: [] })
     property var planningDraft: null
     property string statusMessage: ""
-    // Failures stay up until dismissed or until the same action later succeeds; the 5 s snapshot refresh clears
-    // statusMessage, so a failure shown only there disappears before the user has read it.
+    property string lastDraftMessage: ""
+    property string snapshotProblem: ""
+    // Failed actions remain visible even when the user starts another action.
     property string actionAlert: ""
     property string actionAlertKey: ""
     // The standalone window owns its bridge: closing or destroying it seals the bridge for good. An embedding host sets this to false so that
@@ -30,12 +119,12 @@ ApplicationWindow {
 
     function refreshSnapshot() {
         if (typeof pmCockpitBridge === "undefined") {
-            statusMessage = "驾驶舱桥接尚未连接。"
+            snapshotProblem = "驾驶舱桥接尚未连接。"
             return
         }
         var response = pmCockpitBridge.requestSnapshot()
         if (!response.accepted && !response.busy) {
-            statusMessage = response.message || "无法读取驾驶舱状态。"
+            snapshotProblem = response.message || "无法读取驾驶舱状态。"
         }
     }
 
@@ -68,7 +157,7 @@ ApplicationWindow {
         if (cockpitView.isApproveBusy(requestId))
             return
         cockpitView.setApproveBusy(requestId, true)
-        var response = pmCockpitBridge.approveScopeAndStart(requestId, planHash, pin)
+        var response = pmCockpitBridge.approveScope(requestId, planHash, pin)
         root.statusMessage = response.message || "范围未能提交批准。"
         if (!response.accepted) {
             cockpitView.setApproveBusy(requestId, false)
@@ -97,17 +186,30 @@ ApplicationWindow {
         modal: true
         closePolicy: Popup.CloseOnEscape
         anchors.centerIn: parent
-        title: action === "scope" ? "批准范围并开始" : "确认最终验收"
+        title: ({ scope: "批准范围", accept: "确认最终验收", focus: "选择当前任务",
+                  pause: "暂停工作室", resume: "恢复工作室营业", triage: "本人确认分诊去向",
+                  rejectTriage: "本人退回分诊建议" })[action] || ""
         property string action
         property string targetId
+        property string projectId
         property string targetHash
+        property var focusChoice: null
 
-        function request(kind, id, hash) {
+        function requestFocus(choice) {
+            if (opened)
+                return
+            focusChoice = choice
+            focusSummary.clear()
+            request("focus", choice.target, "")
+        }
+
+        function request(kind, id, hash, project) {
             if (opened)
                 return
             action = kind
             targetId = id
             targetHash = hash
+            projectId = project || ""
             proofInput.clear()
             open()
         }
@@ -118,10 +220,13 @@ ApplicationWindow {
             action = ""
             targetId = ""
             targetHash = ""
+            projectId = ""
+            focusChoice = null
+            focusSummary.clear()
         }
 
         function submit() {
-            if (proofInput.length === 0)
+            if (!submitProof.enabled)
                 return
             // Keep input local to this action. It never goes in the snapshot or the Agent's environment.
             var pin = proofInput.text
@@ -129,16 +234,56 @@ ApplicationWindow {
             var kind = action
             var id = targetId
             var hash = targetHash
+            var project = projectId
+            var choice = focusChoice
+            var summary = focusSummary.text.trim()
             close()
             if (kind === "scope")
                 root.submitScope(id, hash, pin)
+            else if (kind === "triage" || kind === "rejectTriage")
+                cockpitView.reviewDaily(project, id, hash, pin, kind === "rejectTriage")
             else if (kind === "accept")
                 root.submitAcceptance(id, pin)
+            else if (kind === "focus" && choice) {
+                var changed = pmCockpitBridge.focusManualTicket(choice.project, choice.target, choice.targetVersion,
+                                                               choice.prior, choice.priorVersion, summary, pin)
+                if (changed.success) {
+                    root.clearActionAlert("focus")
+                    root.statusMessage = changed.message
+                } else {
+                    root.raiseActionAlert("focus", changed.message || "任务未能切换，请刷新。")
+                }
+                root.refreshSnapshot()
+            } else if (kind === "pause" || kind === "resume") {
+                var outcome = pmCockpitBridge.setStudioMode(id, kind, pin)
+                if (outcome.success)
+                    root.clearActionAlert("studio")
+                else
+                    root.raiseActionAlert("studio", outcome.message || "工作室状态切换失败。")
+                root.refreshStudio()
+            }
             pin = ""
         }
 
         contentItem: ColumnLayout {
             spacing: Theme.spacingSm
+            Label {
+                visible: proofDialog.action === "focus" && !!proofDialog.focusChoice
+                text: !visible ? "" : (proofDialog.focusChoice.priorTitle
+                    ? "放下「" + proofDialog.focusChoice.priorTitle + "」，转办「" + proofDialog.focusChoice.targetTitle + "」。"
+                    : "选定「" + proofDialog.focusChoice.targetTitle + "」，等待授权的主办领取。")
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            TextField {
+                id: focusSummary
+                objectName: "focusCheckpointSummary"
+                visible: proofDialog.action === "focus" && !!proofDialog.focusChoice && !!proofDialog.focusChoice.prior
+                placeholderText: "当前任务做到哪一步？"
+                Accessible.name: "当前任务断点"
+                Layout.fillWidth: true
+            }
             Label {
                 text: "请输入本人的批准口令。"
                 Layout.fillWidth: true
@@ -160,9 +305,10 @@ ApplicationWindow {
                 onClicked: proofDialog.reject()
             }
             Button {
+                id: submitProof
                 objectName: "humanProofSubmit"
                 text: "确认"
-                enabled: proofInput.length > 0
+                enabled: proofInput.length > 0 && (!focusSummary.visible || focusSummary.text.trim().length > 0)
                 onClicked: proofDialog.submit()
             }
         }
@@ -178,18 +324,37 @@ ApplicationWindow {
         planningWorkflow: root.snapshot.planning_workflow || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
-        statusMessage: root.statusMessage
+        statusMessage: [root.statusMessage, root.snapshotProblem].filter(function(s) { return s !== "" }).join("\n")
         actionAlert: root.actionAlert
+        onScopeError: function(message) {
+            if (message) root.raiseActionAlert("daily-scope", message)
+            else root.clearActionAlert("daily-scope")
+        }
+        onDailyDecisionRequested: function(projectId, itemId, hash, reject) {
+            proofDialog.request(reject ? "rejectTriage" : "triage", itemId, hash, projectId)
+        }
         onActionAlertDismissed: root.clearActionAlert(root.actionAlertKey)
-        onDraftInputChanged: root.planningDraft = null
+        onRecheckRequested: root.refreshSnapshot()
+        onCopyHandoffRequested: function(projectId, requestId) {
+            root.statusMessage = pmCockpitBridge.copyPlanningHandoff(projectId, requestId)
+        }
+        onDraftInputChanged: {
+            root.planningDraft = null
+            if (root.statusMessage === root.lastDraftMessage)
+                root.statusMessage = ""
+            root.lastDraftMessage = ""
+        }
         onPlanningDraftRequested: function(projectId, objective, acceptanceText, kind) {
             var response = pmCockpitBridge.createPlanningDraft(
                 projectId, objective, acceptanceText, kind
             )
-            root.statusMessage = response.message || "草稿未保存。"
+            root.lastDraftMessage = response.message || "草稿未保存。"
+            root.statusMessage = root.lastDraftMessage
             root.planningDraft = response.success ? response.draft : null
+            if (response.success) root.refreshSnapshot()
         }
         onEvidenceRequested: root.showEvidence(projectId)
+        onFocusRequested: function(choice) { proofDialog.requestFocus(choice) }
         onScopeApprovalConfirmed: function(requestId, planHash, pinRequired) {
             if (pinRequired)
                 proofDialog.request("scope", requestId, planHash)
@@ -224,12 +389,24 @@ ApplicationWindow {
 
     Connections {
         target: pmCockpitBridge
+        function onDailyQueueChanged(projectId, result) {
+            if (projectId !== cockpitView.selectedProjectId)
+                return
+            if (result.success) {
+                if (JSON.stringify(result.queue) !== JSON.stringify(cockpitView.dailyQueue))
+                    cockpitView.dailyQueue = result.queue
+            } else {
+                cockpitView.dailyReceipt = "分诊收件箱暂不可读：" + result.message
+            }
+        }
+        function onStudioChanged() { root.refreshStudio() }
         function onSnapshotFinished(response) {
+            root.refreshStudio()
             if (response.success) {
                 root.snapshot = response.snapshot
-                root.statusMessage = ""
+                root.snapshotProblem = ""
             } else {
-                root.statusMessage = response.message || "状态刷新失败；已保留上次可信结果。"
+                root.snapshotProblem = response.message || "状态刷新失败；已保留上次可信结果。"
             }
         }
         function onEvidenceFinished(response) {
@@ -255,7 +432,7 @@ ApplicationWindow {
         function onScopeApprovalFinished(requestId, success, message) {
             if (!success)
                 cockpitView.setApproveBusy(requestId, false)
-            root.statusMessage = message || (success ? "范围已批准并启动。" : "范围未能批准并启动。")
+            root.statusMessage = message || (success ? "范围已批准，等待领取。" : "范围未能批准。")
             if (success)
                 root.clearActionAlert("approve:" + requestId)
             else

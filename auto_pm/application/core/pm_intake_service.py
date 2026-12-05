@@ -6,6 +6,9 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
+from auto_pm.application.core.project_scanner import ProjectScanner
+from auto_pm.application.core.studio_state_service import StudioStateError, require_owner_session
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -14,6 +17,7 @@ from auto_pm.contracts.intake import (
     DEFAULT_IMPACT_SCOPE,
     OPEN_INTAKE_STATUSES,
     ChangeAction,
+    DailyRoute,
     IntakeClassification,
     IntakeItem,
     IntakeKind,
@@ -24,6 +28,7 @@ from auto_pm.contracts.intake import (
     UrgentCriterion,
     parse_evidence,
 )
+from auto_pm.contracts.workspace_context import ContextProject
 from auto_pm.domain.change.change_service import ChangeService
 from auto_pm.domain.change.constants import (
     SpecViolationError,
@@ -31,17 +36,30 @@ from auto_pm.domain.change.constants import (
     validate_impact_scope,
 )
 from auto_pm.domain.change.decision_service import DecisionError, DecisionService
+from auto_pm.domain.change.file_locator import ChangeFileLocator
+from auto_pm.domain.change.parser import ChgParser
 from auto_pm.domain.change.path_resolver import monitoring_dir_name
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    clean_git_environment,
+    require_governed_worktree,
+    require_safe_workspace_path,
+)
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.intake_store import IntakeStore
+from auto_pm.infrastructure.personal_planning import personal_project_cabinet
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 _STACK_DOMAINS = {"plc": "PLC", "python": "SCPT"}
-_LEDGER_OWNER = re.compile(r"TD-(?P<letters>[A-Z]+)(?P<digits>\d+)-\d+")
 
 
 class PmIntakeError(RuntimeError):
     """Raised when an inbox action is not legally available."""
+
+
+class PlanningDomainRequiredError(PmIntakeError):
+    """The project has no declared stack from which to select a filing domain."""
 
 
 class PmIntakeService:
@@ -51,32 +69,86 @@ class PmIntakeService:
         self,
         workspace_root: str | Path,
         *,
+        control_root: str | Path | None = None,
         store: IntakeStore | None = None,
         change_service: ChangeService | None = None,
     ) -> None:
-        self._root = Path(workspace_root).resolve()
-        self._store = store or IntakeStore(self._root)
-        self._changes = change_service or ChangeService(str(self._root))
+        self._workspace_root = Path(workspace_root).resolve()
+        self._control_root = Path(control_root or workspace_root).resolve()
+        if store is not None and store.workspace_root != self._control_root:
+            raise PmIntakeError("收件箱账本与指定控制根不一致")
+        self._store = store or IntakeStore(self._control_root)
+        self._changes = change_service
+
+    def _project(self, project_id: str) -> tuple[ContextProject, Path]:
+        """Anchor evidence to the registered subject, including when called from a candidate worktree."""
+        try:
+            subject = WorkspaceContextService(str(self._control_root)).resolve(
+                project_id=project_id, start_path=self._control_root
+            ).subject
+            primary = self._control_root / subject.path
+            if self._workspace_root in (self._control_root, primary):
+                return subject, primary
+            station = require_governed_worktree(
+                self._control_root, self._workspace_root, allow_external_linked=True
+            )
+            project = require_safe_workspace_path(station, station / subject.path, label="登记工程")
+            if not project.is_dir():
+                raise PmIntakeError(f"工位缺少登记工程: {project_id}")
+            if subject.source != "personal-workspace":
+                anchor = ProjectScanner(str(station)).try_identify_project(str(project))
+                if not anchor or anchor.project_id != project_id:
+                    raise PmIntakeError(f"工位工程与登记编号不一致: {project_id}")
+            return subject, project
+        except (WorkspaceContextError, ControlRootGuardError, OSError) as error:
+            raise PmIntakeError(f"无法核实分诊所属工程 {project_id}: {error}") from error
+
+    def registered_relative_path(self, project_id: str) -> Path:
+        """Return the subject prefix shared by the control checkout and its verified execution checkout."""
+        subject, _ = self._project(project_id)
+        return Path(subject.path)
+
+    def require_scope_paths(self, project_id: str, paths: Sequence[str]) -> None:
+        """Validate proposed workspace-relative names in the selected checkout and the control checkout."""
+        subject, selected = self._project(project_id)
+        prefix = Path(subject.path)
+        try:
+            primary = require_safe_workspace_path(self._control_root, self._control_root / prefix, label="登记工程")
+            projects = dict.fromkeys((selected, primary))
+            for name in dict.fromkeys(paths):
+                parse_evidence(f"file:{name}")
+                path = Path(name)
+                if not path.is_relative_to(prefix):
+                    raise PmIntakeError("申报的范围不在原分诊工程内")
+                relative = path.relative_to(prefix)
+                for project in projects:
+                    require_safe_workspace_path(project, project / relative, label="范围文件")
+        except ControlRootGuardError as error:
+            raise PmIntakeError(str(error)) from error
+
+    def require_selected_project(self, project_id: str) -> None:
+        """A separate execution checkout must belong to this ledger, even for read-only queries."""
+        if self._workspace_root != self._control_root:
+            self._project(project_id)
+
+    @staticmethod
+    def domain_for_stack(stack: str) -> str | None:
+        return _STACK_DOMAINS.get(stack.lower())
 
     def resolve_domain(self, project_id: str, explicit: str = "") -> str:
         """Return the technical domain: the explicit one, else the one the project stack implies."""
 
+        subject, _ = self._project(project_id)
         if explicit:
             try:
                 validate_domain(explicit)
             except SpecViolationError as error:
                 raise PmIntakeError(str(error)) from error
             return explicit
-        try:
-            context = WorkspaceContextService(str(self._root)).resolve(
-                project_id=project_id, start_path=self._root
-            )
-            stack = context.subject.stack
-        except WorkspaceContextError:
-            stack = "unknown"
-        domain = _STACK_DOMAINS.get(stack.lower())
+        stack = subject.stack
+        domain = self.domain_for_stack(stack)
         if domain is None:
-            raise PmIntakeError(
+            raise PlanningDomainRequiredError(
                 f"无法从项目技术栈推断技术领域（栈: {stack}），请显式给出 --domain"
             )
         return domain
@@ -123,12 +195,12 @@ class PmIntakeService:
         saw in its environment, never what the caller states.
         """
 
+        _, project = self._project(project_id)
         try:
-            self._changes.next_change_number(project_id, classification.domain)
-        except ValueError as error:
+            validate_domain(classification.domain)
+            self._check_evidence(ticket, project_id, project)
+        except (ControlRootGuardError, SpecViolationError, OSError) as error:
             raise PmIntakeError(str(error)) from error
-        self._check_evidence_files(ticket)
-        self._check_evidence_refs(ticket, project_id)
         if (
             ticket.urgent_criterion is UrgentCriterion.SAFETY
             and "SAFE" not in classification.impact_scope
@@ -160,6 +232,7 @@ class PmIntakeService:
     ) -> tuple[IntakeNote, bool]:
         """Record one raw note (one sentence and the original words); False means this was a replay."""
 
+        self._project(project_id)
         try:
             return self._store.add_note(
                 request_id=request_id,
@@ -177,6 +250,7 @@ class PmIntakeService:
     ) -> tuple[IntakeNote, ...]:
         """List the notes of one project in the order they were recorded; read-only."""
 
+        self.require_selected_project(project_id)
         try:
             return self._store.list_notes(project_id, statuses)
         except ContinuityStoreError as error:
@@ -187,14 +261,15 @@ class PmIntakeService:
         item_id: str,
         *,
         ticket_hash: str,
-        approver: str,
-        approval_evidence_ref: str,
+        approver: str = "",
+        approval_evidence_ref: str = "",
+        pin: str = "",
         note: str = "",
     ) -> IntakeItem:
         """Record the human confirmation of the exact ticket content."""
 
         return self._decide(
-            item_id, IntakeStatus.CONFIRMED, ticket_hash, approver, approval_evidence_ref, note
+            item_id, IntakeStatus.CONFIRMED, ticket_hash, approver, approval_evidence_ref, note, pin
         )
 
     def reject(
@@ -202,21 +277,24 @@ class PmIntakeService:
         item_id: str,
         *,
         ticket_hash: str,
-        approver: str,
-        approval_evidence_ref: str,
+        approver: str = "",
+        approval_evidence_ref: str = "",
+        pin: str = "",
         note: str = "",
     ) -> IntakeItem:
         """Record the human rejection of the exact ticket content."""
 
         return self._decide(
-            item_id, IntakeStatus.REJECTED, ticket_hash, approver, approval_evidence_ref, note
+            item_id, IntakeStatus.REJECTED, ticket_hash, approver, approval_evidence_ref, note, pin
         )
 
     def get(self, item_id: str) -> IntakeItem:
         """Read one item."""
 
         try:
-            return self._store.get_item(item_id)
+            item = self._store.get_item(item_id)
+            self.require_selected_project(item.project_id)
+            return item
         except ContinuityStoreError as error:
             raise PmIntakeError(str(error)) from error
 
@@ -227,6 +305,7 @@ class PmIntakeService:
     ) -> tuple[IntakeItem, ...]:
         """List the items of one project in the order they were proposed."""
 
+        self.require_selected_project(project_id)
         try:
             return self._store.list_items(project_id, statuses)
         except ContinuityStoreError as error:
@@ -248,6 +327,7 @@ class PmIntakeService:
         Returns ``(None, "")`` only when nothing classifies the request, which the caller must refuse.
         """
 
+        self.require_selected_project(project_id)
         try:
             filed, resolved_item_id = self._store.resolve_planning_classification(
                 request_id, project_id, None, inbox_id
@@ -267,6 +347,14 @@ class PmIntakeService:
                     else "PlanningDraft 已绑定的分类与命令行分类不一致"
                 )
             return filed, resolved_item_id
+        try:
+            hint = self._store.planning_kind_hint(request_id)
+        except ContinuityStoreError as error:
+            raise PmIntakeError(str(error)) from error
+        if hint is not None:
+            if kind is not None and kind is not hint:
+                raise PmIntakeError("计划类型与用户保存的草稿类型不同")
+            kind = hint
         if kind is None:
             return None, ""
         return (
@@ -288,8 +376,24 @@ class PmIntakeService:
         approver: str,
         approval_evidence_ref: str,
         note: str,
+        pin: str,
     ) -> IntakeItem:
+        item = self.get(item_id)
         try:
+            proofs = ApprovalProofService(self._control_root)
+            if item.ticket.daily is not None or proofs.enforced():
+                require_owner_session()
+                if item.ticket_hash != ticket_hash:
+                    raise PmIntakeError("ticket_hash 与所选分诊单不一致，请刷新后再决定")
+                owner = proofs.committed_studio_owner() if item.ticket.daily else None
+                proof = proofs.attest(pin, purpose=f"inbox-{status.value.lower()}", subject=f"{item_id}:{ticket_hash}")
+                if owner and (proof.key_id != owner.key_id or proofs.committed_studio_owner() != owner):
+                    raise PmIntakeError("本分诊决定须由已登记的工作室负责人作出")
+                if approver and approver != proof.approver:
+                    raise PmIntakeError("填写的批准人和口令登记不一致")
+                approver, approval_evidence_ref = proof.approver, proof.evidence_ref
+            if status is IntakeStatus.CONFIRMED and item.ticket.daily and item.ticket.daily.route is not DailyRoute.FORMAL:
+                status = IntakeStatus.FILED
             DecisionService.validate_planning_approval(
                 approver, ticket_hash, approval_evidence_ref
             )
@@ -301,99 +405,97 @@ class PmIntakeService:
                 decision_ref=approval_evidence_ref,
                 note=note,
             )
-        except (DecisionError, ContinuityStoreError) as error:
+        except (ApprovalProofError, StudioStateError, DecisionError, ContinuityStoreError) as error:
             raise PmIntakeError(str(error)) from error
 
-    def _check_evidence_files(self, ticket: TriageTicket) -> None:
+    def _check_evidence(self, ticket: TriageTicket, project_id: str, project: Path) -> None:
         for entry in ticket.evidence:
             kind, value = parse_evidence(entry)
-            if kind != "file":
-                continue
-            try:
-                target = (self._root / value).resolve(strict=True)
-                target.relative_to(self._root)
-                regular_file = target.is_file()
-            except ValueError as error:
-                raise PmIntakeError(f"取证文件位于工作空间之外: {value}") from error
-            except (OSError, RuntimeError) as error:
-                raise PmIntakeError(f"取证文件不存在或无法证明为普通文件: {value}") from error
-            if not regular_file:
-                raise PmIntakeError(f"取证目标不是普通文件: {value}")
-
-    def _check_evidence_refs(self, ticket: TriageTicket, project_id: str) -> None:
-        """Read-only proof that the cited change request, ledger row and commit exist (TD-SW008-072); ``cmd`` stays a claim."""
-
-        for entry in ticket.evidence:
-            kind, value = parse_evidence(entry)
-            if kind == "chg":
-                self._require_change(value, project_id)
-            elif kind == "commit":
-                self._require_commit(value)
-            elif kind == "ledger":
-                self._require_ledger_row(value, project_id)
-
-    def _require_change(self, number: str, project_id: str) -> None:
-        try:
-            found = self._changes.get_change_request(number, project_id) or self._changes.get_change_request(number)
-        except (OSError, ValueError) as error:
-            raise PmIntakeError(f"取证变更单无法核验: {number}") from error
-        if found is None:
-            raise PmIntakeError(f"取证变更单不存在: {number}")
-
-    def _require_commit(self, name: str) -> None:
-        result = run_git_bounded_text(
-            ["git", "-C", str(self._root), "cat-file", "-e", f"{name}^{{commit}}"],
-            default_timeout=30.0,
-            error_cls=PmIntakeError,
-            where=self._root,
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            raise PmIntakeError(f"取证提交不存在于本仓库: {name}")
-
-    def _require_ledger_row(self, ledger_id: str, project_id: str) -> None:
-        row = re.compile(rf"^\|\s*{re.escape(ledger_id)}\s*\|", re.MULTILINE)
-        for directory in self._ledger_directories(project_id, ledger_id):
-            for path in sorted(directory.rglob("*.md")):
+            if kind == "file":
+                # Accept old workspace-relative citations only when they name this project.
+                relative = Path(value)
+                if project.is_relative_to(self._workspace_root):
+                    prefix = project.relative_to(self._workspace_root)
+                    if relative.is_relative_to(prefix):
+                        relative = relative.relative_to(prefix)
+                target = require_safe_workspace_path(project, project / relative, label="取证文件")
+                if not target.is_file():
+                    raise PmIntakeError(f"登记工程内没有此普通文件: {value}")
+            elif kind == "note":
                 try:
-                    text = path.read_text(encoding="utf-8")
-                except (OSError, UnicodeDecodeError) as error:
-                    raise PmIntakeError(f"取证台账无法读取: {path.name}") from error
-                if row.search(text):
-                    return
-        raise PmIntakeError(f"取证台账行不存在: {ledger_id}")
+                    source = self._store.get_note(value)
+                except ContinuityStoreError as error:
+                    raise PmIntakeError(str(error)) from error
+                if source.project_id != project_id:
+                    raise PmIntakeError("原话取证记录不属于登记工程")
+            elif kind == "chg":
+                self._require_change(value, project_id, project)
+            elif kind == "commit":
+                self._require_commit(value, project)
+            elif kind == "ledger":
+                self._require_ledger_row(value, project)
+            # cmd: is a statement of what was run, not independent verification.
 
-    def _ledger_directories(self, project_id: str, ledger_id: str) -> list[Path]:
-        """The ``04_监控/02_整改项`` folders that can hold the row: the subject project's, the control project's and the owner's.
+    def _require_change(self, number: str, project_id: str, project: Path) -> None:
+        if self._changes is not None:
+            change = self._changes.get_change_request(number, project_id)
+        else:
+            cabinets = [project]
+            private = personal_state_root(self._control_root)
+            if private:
+                private_cabinet = personal_project_cabinet(private, project_id)
+                if private_cabinet.is_dir():
+                    cabinets.append(private_cabinet)
+            family = "-".join(number.split("-")[:2])
+            matches = []
+            for cabinet in cabinets:
+                for layout in ChangeFileLocator.CHANGE_FILE_SEARCH_PATHS:
+                    path = require_safe_workspace_path(
+                        cabinet, cabinet / layout / family / f"{number}.md", label="取证变更单"
+                    )
+                    if path.is_file():
+                        matches.append(path)
+            if len(matches) > 1:
+                raise PmIntakeError(f"工程内变更单 {number} 有多份，请用 file: 指定共享文件")
+            change = ChgParser().parse(str(matches[0])) if matches else None
+        if change is None or change.project_id != project_id or change.change_number != number:
+            raise PmIntakeError(f"登记工程内没有相符的变更单: {number}")
 
-        The owner is the registered project a ``TD-SW008-066`` style id names (``SW008`` = ``SW-<year>-008``).
-        """
+    def _require_commit(self, name: str, project: Path) -> None:
+        def git(*args: str):
+            return run_git_bounded_text(
+                ["git", "-C", str(project), *args], default_timeout=30.0, error_cls=PmIntakeError,
+                where=project, env=clean_git_environment(), capture_output=True, check=False,
+            )
 
-        service = WorkspaceContextService(str(self._root))
-        directories: list[Path] = []
-        try:
-            context = service.resolve(project_id=project_id, start_path=self._root)
-            candidates = [project_id, context.control_project_id, *self._ledger_owner_projects(service, ledger_id)]
-            for item in dict.fromkeys(identifier for identifier in candidates if identifier):
-                subject = service.resolve(project_id=item, start_path=self._root).subject
-                project_root = self._root / subject.path
-                directory = (project_root / monitoring_dir_name(str(project_root)) / "02_整改项").resolve()
-                if directory.is_dir() and directory not in directories:
-                    directories.append(directory)
-        except WorkspaceContextError as error:
-            raise PmIntakeError(f"取证台账所在项目无法确定: {error}") from error
-        return directories
+        location = git("rev-parse", "--show-toplevel")
+        if location.returncode or not location.stdout.strip():
+            raise PmIntakeError("无法核实登记工程的 Git 仓库")
+        repository = Path(location.stdout.strip()).resolve()
+        if not any(repository.is_relative_to(root) for root in (self._control_root, self._workspace_root)):
+            raise PmIntakeError("取证仓库位于登记工作空间之外")
+        if git("cat-file", "-e", f"{name}^{{commit}}").returncode:
+            raise PmIntakeError(f"取证提交不存在于登记仓库: {name}")
+        if project != repository:
+            # One monorepo can contain several projects. A commit affecting only a sibling proves nothing here.
+            changed = git("diff-tree", "--root", "-m", "-r", "--no-commit-id", "--name-only", name, "--", ".")
+            if changed.returncode or not changed.stdout.strip():
+                raise PmIntakeError(f"取证提交没有涉及登记工程: {name}")
 
     @staticmethod
-    def _ledger_owner_projects(service: WorkspaceContextService, ledger_id: str) -> list[str]:
-        named = _LEDGER_OWNER.fullmatch(ledger_id)
-        if named is None:
-            return []
-        wanted = (named.group("letters"), named.group("digits"))
-        owners: list[str] = []
-        for identifier in service.registered_project_ids():
-            parts = identifier.split("-")
-            if len(parts) == 3 and (parts[0], parts[2]) == wanted:
-                owners.append(identifier)
-        return owners
+    def _require_ledger_row(ledger_id: str, project: Path) -> None:
+        row = re.compile(rf"^\|\s*{re.escape(ledger_id)}\s*\|", re.MULTILINE)
+        directory = require_safe_workspace_path(
+            project, project / monitoring_dir_name(str(project)) / "02_整改项", label="取证台账"
+        )
+        for path in sorted(directory.rglob("*.md")):
+            checked = require_safe_workspace_path(project, path, label="取证台账")
+            if not checked.is_file():
+                continue
+            try:
+                text = checked.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as error:
+                raise PmIntakeError(f"取证台账无法读取: {path.name}") from error
+            if row.search(text):
+                return
+        raise PmIntakeError(f"登记工程内没有此台账行: {ledger_id}")

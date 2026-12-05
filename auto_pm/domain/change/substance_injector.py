@@ -15,6 +15,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    require_safe_workspace_path,
+)
 from auto_pm.utils.file_utils import read_file, write_file
 
 log = logging.getLogger(__name__)
@@ -400,7 +404,10 @@ class SubstanceInjector:
             for path in base.glob(f"**/{change_number}.md"):
                 rel = path.relative_to(base).parts
                 if path.is_file() and "archive" not in rel:
-                    found.append(path.resolve())
+                    try:
+                        found.append(require_safe_workspace_path(root, path, label="项目变更单"))
+                    except ControlRootGuardError as error:
+                        raise SubstanceInjectionError(str(error)) from error
         return sorted(set(found))
 
     @classmethod

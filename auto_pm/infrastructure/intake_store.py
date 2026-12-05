@@ -13,6 +13,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from auto_pm import __version__
 from auto_pm.contracts.intake import (
     DISPOSITION_RANK,
     OPEN_INTAKE_STATUSES,
@@ -48,10 +49,14 @@ class IntakeStore(ContinuityStore):
     """Append-and-decide persistence for inbox items, with an event trail for every change."""
 
     @contextmanager
-    def _intake_transaction(self) -> Iterator[sqlite3.Connection]:
-        if not self.db_path.is_file():
-            raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
-        with self._transaction() as conn:
+    def _intake_transaction(self, *, private_draft: bool = False) -> Iterator[sqlite3.Connection]:
+        if private_draft and self._personal_root is not None:
+            transaction = self._pre_auth_draft_transaction(self._utc_now().isoformat())
+        else:
+            if not self.ledger_exists():
+                raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
+            transaction = self._transaction()
+        with transaction as conn:
             if not self._schema_versions(conn):
                 raise ContinuityStoreError("Continuity Store 尚未初始化，拒绝创建收件箱表")
             conn.execute(INTAKE_ITEMS_DDL)
@@ -136,7 +141,9 @@ class IntakeStore(ContinuityStore):
         """Record one raw note; a replay of the same request with the same content returns it with ``False``."""
 
         now = self._utc_now().isoformat()
-        with self._intake_transaction() as conn:
+        if self._personal_root is None and not self.ledger_exists():
+            self.initialize(now, __version__)
+        with self._intake_transaction(private_draft=True) as conn:
             seq = int(
                 conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) + 1 FROM intake_notes WHERE project_id=?",
@@ -206,7 +213,7 @@ class IntakeStore(ContinuityStore):
     ) -> tuple[IntakeNote, ...]:
         """List the notes of one project in the order they were recorded.  Read-only: creates neither ledger nor table."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_notes"):
@@ -382,10 +389,19 @@ class IntakeStore(ContinuityStore):
                 )
             return item, True
 
+    def get_note(self, note_id: str) -> IntakeNote:
+        if self.ledger_exists():
+            with self._read_connection() as conn:
+                if self._table_exists(conn, "intake_notes"):
+                    row = conn.execute("SELECT note_json FROM intake_notes WHERE note_id=?", (note_id,)).fetchone()
+                    if row is not None:
+                        return self._note_from_json(row["note_json"])
+        raise ContinuityStoreError(f"待整理记录不存在: {note_id}")
+
     def get_item(self, item_id: str) -> IntakeItem:
         """Read one item by its identifier."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_items"):
@@ -402,7 +418,7 @@ class IntakeStore(ContinuityStore):
     ) -> tuple[IntakeItem, ...]:
         """List the items of one project in the order they were proposed."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             return ()
         with self._read_connection() as conn:
             if not self._table_exists(conn, "intake_items"):
@@ -428,8 +444,8 @@ class IntakeStore(ContinuityStore):
     ) -> IntakeItem:
         """Confirm or reject a proposed item; the caller must name the exact content hash."""
 
-        if status not in (IntakeStatus.CONFIRMED, IntakeStatus.REJECTED):
-            raise ContinuityStoreError("只能把条目决定为 CONFIRMED 或 REJECTED")
+        if status not in (IntakeStatus.CONFIRMED, IntakeStatus.REJECTED, IntakeStatus.FILED):
+            raise ContinuityStoreError("分诊决定必须是 CONFIRMED、FILED 或 REJECTED")
         now = self._utc_now().isoformat()
         with self._intake_transaction() as conn:
             row = conn.execute(
@@ -448,7 +464,7 @@ class IntakeStore(ContinuityStore):
                 return item
             if item.status is not IntakeStatus.PROPOSED:
                 raise ContinuityStoreError(f"只有 PROPOSED 条目可以决定，当前为 {item.status.value}")
-            if status is IntakeStatus.CONFIRMED and item.ticket.disposition is Disposition.REJECT:
+            if status is not IntakeStatus.REJECTED and item.ticket.disposition is Disposition.REJECT:
                 raise ContinuityStoreError("PM 建议驳回此条目：同意请使用 reject，不同意请重新分诊")
             try:
                 decided = IntakeItem.model_validate(
@@ -480,6 +496,14 @@ class IntakeStore(ContinuityStore):
             )
             return decided
 
+    def planning_kind_hint(self, request_id: str) -> IntakeKind | None:
+        if not self.ledger_exists():
+            return None
+        with self._read_connection() as conn:
+            if not self._table_exists(conn, "events"):
+                return None
+            return self._draft_kind_hint(conn, request_id)
+
     def resolve_planning_classification(
         self,
         request_id: str,
@@ -488,7 +512,7 @@ class IntakeStore(ContinuityStore):
         item_id: str = "",
     ) -> tuple[IntakeClassification | None, str]:
         """Read and validate a filing without creating a binding or consuming an item."""
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             if item_id:
                 raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
             return classification, ""
@@ -533,6 +557,16 @@ class IntakeStore(ContinuityStore):
                 ):
                     raise ContinuityStoreError("PlanningDraft 已绑定不同的分类或收件箱条目")
                 classification, item_id = stored, bound_item_id
+        if self._table_exists(conn, "intake_items"):
+            same_request = conn.execute(
+                "SELECT item_json FROM intake_items WHERE request_id=?", (request_id,)
+            ).fetchone()
+            if same_request:
+                source = self._item_from_json(same_request["item_json"])
+                if source.ticket.daily is not None:
+                    if item_id and item_id != source.item_id:
+                        raise ContinuityStoreError("日常需求须沿原分诊单转计划")
+                    item_id = source.item_id
         if item_id:
             row = (
                 conn.execute(
@@ -544,6 +578,8 @@ class IntakeStore(ContinuityStore):
             if row is None:
                 raise ContinuityStoreError(f"收件箱条目不存在: {item_id}")
             item = self._item_from_json(row["item_json"])
+            if item.ticket.daily and item.request_id != request_id:
+                raise ContinuityStoreError("日常分诊须沿用原 request_id 转计划")
             if item.project_id != project_id:
                 raise ContinuityStoreError("收件箱条目与计划不属于同一项目")
             if classification is not None and item.classification != classification:
@@ -554,6 +590,10 @@ class IntakeStore(ContinuityStore):
                     f"只有已确认的条目可以转为计划，当前为 {item.status.value}"
                 )
             classification = item.classification
+        if classification is not None and self._table_exists(conn, "events"):
+            original_kind = self._draft_kind_hint(conn, request_id)
+            if original_kind is not None and original_kind is not classification.kind:
+                raise ContinuityStoreError("计划类型与用户保存的草稿类型不同")
         return classification, item_id
 
     def submit_classified_planning_scope_card(
@@ -581,7 +621,7 @@ class IntakeStore(ContinuityStore):
         self, request_id: str, classification: IntakeClassification, item_id: str = ""
     ) -> IntakeClassification:
         """Retain the legacy store API; facade planning uses the atomic card submission."""
-        with self._intake_transaction() as conn:
+        with self._intake_transaction(private_draft=not item_id) as conn:
             return self._bind_planning_classification(
                 conn, request_id, classification, item_id, self._utc_now().isoformat()
             )
@@ -667,16 +707,10 @@ class IntakeStore(ContinuityStore):
         return classification
 
     def get_planning_classification(self, request_id: str) -> tuple[IntakeClassification, str] | None:
-        """Return the bound classification and inbox item id of a plan request, if any.
-
-        The lookup sits on the plan path, so it runs in a short write transaction like every other step
-        of that path instead of the strict read snapshot, which refuses while another connection holds
-        the database file open. It creates nothing.
-        """
-
-        if not self.db_path.is_file():
+        """Read the draft classification without opening a writable transaction."""
+        if not self.ledger_exists():
             return None
-        with self._transaction() as conn:
+        with self._read_connection() as conn:
             if not self._table_exists(conn, "planning_draft_intake_bindings"):
                 return None
             row = conn.execute(

@@ -8,7 +8,7 @@
 --- 原始注释 ---
 Facade Registry 装配器"""
 
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 from auto_pm.application.change_facade import ChangeFacade
 from auto_pm.application.core.protocols import (
@@ -44,6 +44,7 @@ class ServiceContainer(TypedDict):
     project_service: ProjectServiceProtocol
     asset_summary_service: AssetSummaryServiceProtocol | None
     pm_session_service: PmSessionServiceProtocol | None
+    workspace_root: NotRequired[str]
     change_service: ChangeServiceProtocol | None
     spec_check_service: SpecCheckServiceProtocol | None
     spec_center_service: SpecCenterServiceProtocol | None
@@ -97,6 +98,7 @@ class FacadeRegistry:
         )
 
         self.change_facade = ChangeFacade(
+            workspace_root=services.get("workspace_root"),
             change_service=change_service,
             project_service=project_service,  # M5 CHG-118: 台账对账需要解析 project_id → project_path
             ledger_reconciler=LedgerReconciler(),  # M5 CHG-118: 复用 CHG-108 后端对账器

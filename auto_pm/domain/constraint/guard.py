@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.logging.audit import audit_log
 
 BOM = b"\xef\xbb\xbf"
@@ -53,11 +54,9 @@ class FileGuard:
             workspace_root: 工作空间根目录
         """
         self._workspace_root = Path(workspace_root)
-        # 数据目录跟随工作空间（非用户 home），测试传 tmp_path 自动隔离，
-        # 生产避免污染用户目录并符合本地化约束
-        self._data_dir = self._workspace_root / ".auto-pm" / "constraint"
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._snapshot_file = self._data_dir / "guard_snapshots.json"
+        self._snapshot_file = planning_record_path(
+            self._workspace_root, ".auto-pm", "constraint", "guard_snapshots.json"
+        )
 
     # ── 快照管理 ──
 
@@ -284,6 +283,7 @@ class FileGuard:
         snapshots = [s for s in snapshots if s.get("file_path") != file_path]
         snapshots.append(snap)
 
+        self._snapshot_file.parent.mkdir(parents=True, exist_ok=True)
         self._snapshot_file.write_text(
             json.dumps(snapshots, ensure_ascii=False, indent=2, default=str),
             encoding="utf-8",

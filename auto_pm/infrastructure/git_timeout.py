@@ -14,6 +14,24 @@ GIT_TIMEOUT_MIN = 5.0
 GIT_TIMEOUT_MAX = 600.0
 
 
+def enable_windows_git_longpaths(environment: dict[str, str]) -> None:
+    """Configure only this child process and its Git children, leaving repository config untouched."""
+    if os.name != "nt":
+        return
+    try:
+        count = int(environment.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        return  # Leave malformed existing configuration for Git to reject.
+    if count < 0:
+        return
+    if (environment.get(f"GIT_CONFIG_KEY_{count - 1}") == "core.longpaths"
+            and environment.get(f"GIT_CONFIG_VALUE_{count - 1}") == "true"):
+        return
+    environment[f"GIT_CONFIG_KEY_{count}"] = "core.longpaths"
+    environment[f"GIT_CONFIG_VALUE_{count}"] = "true"
+    environment["GIT_CONFIG_COUNT"] = str(count + 1)
+
+
 def resolve_git_timeout(
     default: float, *, environ: Mapping[str, str] | None = None
 ) -> float:
@@ -73,6 +91,12 @@ def _run_bounded(
         raise error_cls(str(error)) from error
     started = time.monotonic()
     try:
+        if os.name == "nt":
+            # Other callers may have supplied a scrubbed environment or a private index.
+            source = kwargs.get("env")
+            environment = dict(os.environ if source is None else source)
+            enable_windows_git_longpaths(environment)
+            kwargs["env"] = environment
         return subprocess.run(list(command), timeout=limit, **_hidden_window(kwargs))
     except subprocess.TimeoutExpired as error:
         verb = next((part for part in command[1:] if not part.startswith("-") and part != str(where)), "")

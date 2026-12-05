@@ -60,6 +60,7 @@ from auto_pm.infrastructure.control_root_guard import (
     authority_paths_covered,
     governed_worktree_snapshot,
 )
+from auto_pm.infrastructure.personal_planning import planning_record_path
 
 
 class ContinuityExecutionError(RuntimeError):
@@ -589,7 +590,7 @@ class ContinuityExecutionService:
             domain = {"plc": "PLC", "docs": "文档"}.get(profile, "Python")
             if receipt.status != "PASS":
                 report = write_quality_failure_report(
-                    receipt, self._root / ".auto-pm" / "reports" / "quality-failures"
+                    receipt, planning_record_path(self._root, ".auto-pm", "reports", "quality-failures")
                 )
                 where = f"\n完整收据：{report}" if report is not None else "\n（收据未能落盘）"
                 raise ContinuityExecutionError(

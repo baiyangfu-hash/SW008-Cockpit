@@ -6,11 +6,12 @@
 
 from __future__ import annotations
 
-import os
+import re
 import shutil
 import zipfile
 from datetime import datetime
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from auto_pm.application.delivery.archive_manager import ArchiveManager
@@ -22,6 +23,14 @@ from auto_pm.application.delivery.constants import (
     DIR_RELEASE_NOTES,
     MB,
     PACKAGE_NAME_TEMPLATE,
+)
+from auto_pm.application.delivery.payload import (
+    BUILD_OUTPUTS,
+    ROOT_DOCUMENTS,
+    check_component,
+    check_local,
+    package_files,
+    staged_tree,
 )
 from auto_pm.application.delivery.verifier import DeliveryVerifier
 
@@ -81,79 +90,63 @@ class DeliveryService:
             result["success"] = False
             return result
 
-        # 检查源文件
-        if dist_dir is None:
-            dist_dir = self._project_root / "dist" / product_name
-        dist_path = Path(dist_dir)
-        if not dist_path.exists():
-            result["message"] = f"编译输出目录不存在: {dist_path}"
-            result["success"] = False
+        try:
+            check_component(product_name)
+            check_component(version)
+            dist_path = Path(dist_dir) if dist_dir is not None else self._project_root / "dist" / product_name
+            if not check_local(dist_path).is_dir():
+                raise ValueError(f"编译输出目录不存在: {dist_path}")
+            if self._delivery_dir.resolve().is_relative_to(dist_path.resolve()):
+                raise ValueError("编译输入不能包含交付输出目录")
+            with self._archive.mutation_lock(), TemporaryDirectory(dir=self._delivery_dir) as temp:
+                staging = Path(temp)
+                executable = staging / DIR_EXECUTABLE
+                for source in staged_tree(dist_path):
+                    target = executable / source.relative_to(dist_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                if not any(executable.rglob("*.exe")):
+                    raise ValueError(f"未找到 exe 文件: {dist_path}")
+                check_local(self._project_root / DIR_RELEASE_NOTES)
+                (staging / DIR_RELEASE_NOTES).mkdir()
+                for relative in [*(Path(name) for name in ROOT_DOCUMENTS),
+                                 Path(DIR_RELEASE_NOTES) / f"{version}_更新说明.md",
+                                 Path(DIR_RELEASE_NOTES) / f"01_交付清单_DEL-{version}.md"]:
+                    source = check_local(self._project_root / relative)
+                    if source.is_file():
+                        shutil.copy2(source, staging / relative)
+                report = self._verifier.verify_delivery_dir(staging)
+                if not report.is_approved:
+                    raise ValueError(f"交付物校验失败:\n{report.summary()}")
+
+                # Archive only after validating the new payload. Unknown user files keep their place.
+                previous = self._archive.archive_delivery(
+                    self._archive.get_current_version() or "unknown", version, summary,
+                )
+                installed = []
+                try:
+                    for name in BUILD_OUTPUTS:
+                        if (staging / name).exists():
+                            (staging / name).replace(self._delivery_dir / name)
+                            installed.append(name)
+                except OSError:
+                    for name in installed:
+                        (self._delivery_dir / name).replace(staging / name)
+                    if previous:
+                        for name in BUILD_OUTPUTS:
+                            if (previous / name).exists():
+                                (previous / name).replace(self._delivery_dir / name)
+                    raise
+                result["archive_path"] = str(previous) if previous else None
+                if auto_package:
+                    pkg = self._package_locked(version, product_name, summary, ())
+                    result["package_result"] = pkg
+                    if not pkg["success"]:
+                        result["message"] = pkg["message"]
+                        return result
+        except (OSError, ValueError) as error:
+            result["message"] = str(error)
             return result
-
-        exe_src = dist_path / f"{product_name}.exe"
-        if not exe_src.exists():
-            # 尝试查找其他 exe
-            exe_candidates = list(dist_path.rglob("*.exe"))
-            if exe_candidates:
-                exe_src = exe_candidates[0]
-            else:
-                result["message"] = f"未找到 exe 文件: {dist_path}"
-                result["success"] = False
-                return result
-
-        # Step 2: 归档旧版交付物
-        old_version = self._archive.get_current_version()
-        if old_version and self._delivery_dir.exists():
-            archive_path = self._archive.archive_delivery(
-                old_version=old_version,
-                new_version=version,
-                summary=summary,
-            )
-            result["archive_path"] = str(archive_path) if archive_path else None
-
-        # Step 3: 复制新交付物
-        self._delivery_dir.mkdir(parents=True, exist_ok=True)
-        exe_dst_dir = self._delivery_dir / DIR_EXECUTABLE
-
-        # 清理旧的可执行文件目录
-        if exe_dst_dir.exists():
-            shutil.rmtree(str(exe_dst_dir))
-        exe_dst_dir.mkdir(parents=True, exist_ok=True)
-
-        # 复制整个 dist 输出
-        shutil.copytree(str(dist_path), str(exe_dst_dir), dirs_exist_ok=True)
-
-        # Step 4: 复制发布文档
-        docs_dst = self._delivery_dir / DIR_RELEASE_NOTES
-        docs_dst.mkdir(parents=True, exist_ok=True)
-
-        for doc in ["CHANGELOG.md", "README.md"]:
-            src_f = self._project_root / doc
-            dst_f = self._delivery_dir / doc
-            if src_f.exists():
-                shutil.copy2(str(src_f), str(dst_f))
-
-        # 复制发布说明文档
-        release_dir = self._project_root / DIR_RELEASE_NOTES
-        if release_dir.exists():
-            for doc_name in [f"{version}_更新说明.md", f"01_交付清单_DEL-{version}.md"]:
-                src_f = release_dir / doc_name
-                dst_f = docs_dst / doc_name
-                if src_f.exists():
-                    shutil.copy2(str(src_f), str(dst_f))
-
-        # Step 5: D-checks 校验
-        d_report = self._verifier.verify_delivery_dir(self._delivery_dir)
-        if not d_report.is_approved:
-            result["message"] = f"交付物校验失败:\n{d_report.summary()}"
-            result["success"] = False
-            return result
-
-        # Step 6: 自动打包
-        if auto_package:
-            pkg_result = self.package(version=version, product_name=product_name, summary=summary)
-            result["package_result"] = pkg_result
-
         result["success"] = True
         result["message"] = f"交付物构建完成: {version}"
         return result
@@ -161,97 +154,57 @@ class DeliveryService:
     # ── 打包 ZIP ────────────────────────────────────────
 
     def package(
-        self,
-        version: str,
-        product_name: str = DEFAULT_PRODUCT_NAME,
-        verify_only: bool = False,
-        summary: str = "",
+        self, version: str, product_name: str = DEFAULT_PRODUCT_NAME,
+        verify_only: bool = False, summary: str = "", include_files: tuple[str, ...] = (),
     ) -> dict[str, Any]:
-        """打包交付物为 ZIP。
-
-        流程:
-          1. 归档旧 ZIP → 06_交付物/archive/
-          2. 从 06_交付物/ 创建新 ZIP
-          3. 执行 CHK-checks 验证
-
-        Args:
-            version: 版本号
-            product_name: 产品名称
-            verify_only: 仅验证已有 ZIP
-            summary: 变更摘要
-
-        Returns:
-            dict: {"success": bool, "zip_path": str|None, "file_count": int, "size_mb": float, "report": str}
-        """
-        result: dict[str, Any] = {
-            "success": False,
-            "zip_path": None,
-            "file_count": 0,
-            "size_mb": 0.0,
-            "report": "",
-        }
-
-        self._package_dir.mkdir(parents=True, exist_ok=True)
-        date_str = datetime.now().strftime("%Y%m%d")
-        zip_name = PACKAGE_NAME_TEMPLATE.format(
-            product_name=product_name, version=version, date=date_str
-        )
-        zip_path = self._package_dir / zip_name
-
-        # verify-only 模式
-        if verify_only:
-            if not zip_path.exists():
-                result["message"] = f"ZIP 不存在: {zip_path}"
-                return result
-            chk_report = self._verifier.verify_zip(zip_path)
-            result["report"] = chk_report.summary()
-            result["success"] = chk_report.is_approved
-            result["zip_path"] = str(zip_path)
-            result["size_mb"] = round(zip_path.stat().st_size / MB, 2)
-            return result
-
-        # 归档旧 ZIP
-        old_version = self._archive.get_current_version()
-        if old_version:
-            self._archive.archive_package(
-                old_version=old_version,
-                new_version=version,
-                summary=summary,
-            )
-
-        # 创建新 ZIP
-        if not self._delivery_dir.exists():
-            result["message"] = "06_交付物/ 目录不存在，请先执行 delivery build"
-            return result
-
-        if zip_path.exists():
-            zip_path.unlink()
-
-        file_count = 0
+        """Verify or package the selected staged payload. Input and output share a parent only."""
+        result = {"success": False, "zip_path": None, "file_count": 0, "size_mb": 0.0, "report": ""}
         try:
-            with zipfile.ZipFile(str(zip_path), "w", zipfile.ZIP_DEFLATED) as zf:
-                for root, _dirs, files in os.walk(str(self._delivery_dir)):
-                    for fn in files:
-                        fp = os.path.join(root, fn)
-                        arcname = os.path.relpath(fp, str(self._delivery_dir))
-                        zf.write(fp, arcname)
-                        file_count += 1
-        except Exception as e:
-            result["message"] = f"打包失败: {e}"
+            check_component(version)
+            check_component(product_name)
+            if not check_local(self._delivery_dir).is_dir():
+                raise ValueError("06_交付物/ 目录不存在，请先执行 delivery build")
+            if verify_only:
+                name = re.compile(
+                    rf"{re.escape(product_name)}_V{re.escape(version)}_[0-9]{{8}}\.zip", re.IGNORECASE,
+                )
+                matching = [p for p in self._archive.package_paths() if name.fullmatch(p.name)]
+                if not matching:
+                    raise ValueError(f"ZIP 不存在: {product_name} V{version}")
+                path = matching[-1]  # YYYYMMDD in the filename
+                report = self._verifier.verify_zip(path)
+                result.update(success=report.is_approved, zip_path=str(path), report=report.summary(),
+                              size_mb=round(path.stat().st_size / MB, 2))
+                return result
+            with self._archive.mutation_lock():
+                return self._package_locked(version, product_name, summary, include_files)
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            result["message"] = f"打包失败: {error}"
             return result
 
-        zip_size = zip_path.stat().st_size / MB
+    def _package_locked(
+        self, version: str, product_name: str, summary: str, include_files: tuple[str, ...],
+    ) -> dict[str, Any]:
+        name = PACKAGE_NAME_TEMPLATE.format(
+            product_name=product_name, version=version, date=datetime.now().strftime("%Y%m%d"),
+        )
+        destination = check_local(self._package_dir / name)
+        files = package_files(self._delivery_dir, version, include_files)
+        with TemporaryDirectory(dir=self._package_dir) as temp:
+            prepared = Path(temp) / name
+            with zipfile.ZipFile(prepared, "w", zipfile.ZIP_DEFLATED) as output:
+                for path in files:
+                    output.write(path, path.relative_to(self._delivery_dir).as_posix())
+            report = self._verifier.verify_zip(prepared)
+            result = dict(success=report.is_approved, zip_path=None, file_count=len(files),
+                          size_mb=round(prepared.stat().st_size / MB, 2), report=report.summary())
+            if not report.is_approved:
+                result["message"] = "交付包验证未通过，未发布 ZIP"
+                return result
 
-        # CHK-checks 验证
-        chk_report = self._verifier.verify_zip(zip_path)
+            self._archive.publish_package(prepared, destination, product_name, version, summary)
 
-        result["success"] = chk_report.is_approved
-        result["zip_path"] = str(zip_path)
-        result["file_count"] = file_count
-        result["size_mb"] = round(zip_size, 2)
-        result["report"] = chk_report.summary()
-        result["message"] = "打包完成" if chk_report.is_approved else "打包完成但验证未通过"
-
+        result.update(zip_path=str(destination), message="打包完成")
         return result
 
     # ── 状态查询 ────────────────────────────────────────

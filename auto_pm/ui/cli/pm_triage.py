@@ -6,9 +6,13 @@ One command answers "what is open, what waits for the user, and what should be t
 
 from __future__ import annotations
 
+import json
+
 import click
 
 from auto_pm.app_context import AppContext
+from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.pm_intake_service import PmIntakeError
 from auto_pm.application.core.pm_triage_service import PmTriageError, PmTriageService
 from auto_pm.contracts.triage import (
     CONFIRMED_STALE_DAYS,
@@ -67,13 +71,18 @@ def render_text(report: TriageReport) -> str:
 @click.command(name="triage")
 @click.argument("project_id")
 @click.option("--json", "as_json", is_flag=True, help="以 JSON 输出 pm-triage.v1")
+@click.option("--prefill", default="", metavar="ITEM_ID", help="读取确认条目的七栏预填与未补字段，输出 JSON")
 @click.pass_context
-def triage_pm(ctx: click.Context, project_id: str, as_json: bool) -> None:
+def triage_pm(ctx: click.Context, project_id: str, as_json: bool, prefill: str) -> None:
     """只读：开着的卡 + 收件箱按建议顺序排好，每条写明下一步；不确认、不转计划、不切焦点。"""
 
     app_ctx: AppContext = ctx.find_root().obj
     try:
-        report = PmTriageService(app_ctx.control_root).report(project_id)
-    except PmTriageError as error:
+        if prefill:
+            result = DailyTriageService(app_ctx.control_root, workspace_root=app_ctx.workspace_root).prefill(project_id, prefill)
+            click.echo(json.dumps(result, ensure_ascii=False, indent=2))
+            return
+        report = PmTriageService(app_ctx.control_root, workspace_root=app_ctx.workspace_root).report(project_id)
+    except (PmTriageError, PmIntakeError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(report.model_dump_json(indent=2) if as_json else render_text(report))

@@ -311,15 +311,15 @@ class PmSessionServiceProtocol(Protocol):
     M5 CHG-117 新增 archive() 供 SystemFacade 调用。
     """
 
-    def generate_view(self) -> dict[str, Any]:
+    def generate_view(self, project_id: str = "") -> dict[str, Any]:
         """生成 PM_SESSION 视图数据"""
         ...
 
-    def check(self) -> dict[str, Any]:
+    def check(self, project_id: str = "") -> dict[str, Any]:
         """执行 PM_SESSION 健康检查"""
         ...
 
-    def archive(self, section: str, keep_recent: int, dry_run: bool) -> dict[str, Any]:
+    def archive(self, section: str, keep_recent: int, dry_run: bool, project_id: str = "") -> dict[str, Any]:
         """归档指定章节的早期内容
 
         Args:

@@ -479,6 +479,11 @@ class WorkRegistryService:
         return transitioned
 
     def _load_decision(self, decision_id: str) -> DecisionPackageDTO:
+        try:
+            if self._store.is_personal_planning_decision(decision_id):
+                return DecisionService(self._root, planning=True).get_decision(decision_id)
+        except (ContinuityStoreError, DecisionError) as error:
+            raise WorkRegistryError(str(error)) from error
         path = self._root / ".auto-pm" / "decisions" / f"{decision_id}.json"
         if not path.is_file():
             raise WorkRegistryError(f"Decision 不存在: {decision_id}")

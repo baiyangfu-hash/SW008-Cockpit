@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Generic, TypeVar
 
+from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
 from auto_pm.application.core.protocols import (
     AssetSummaryServiceProtocol,
     DashboardServiceProtocol,
@@ -88,6 +89,9 @@ class WorkbenchUseCases:
                     tech_debt_total=summary.tech_debt_total,
                     test_pass_rate=summary.test_pass_rate,
                     test_total=summary.test_total,
+                    test_passed=summary.test_passed,
+                    test_failed=summary.test_failed,
+                    test_skipped=summary.test_skipped,
                 ),
             )
         except Exception as exc:
@@ -296,43 +300,47 @@ class WorkbenchUseCases:
             from auto_pm.application.core.constants import get_template_name
             from auto_pm.application.core.paths import (
                 ProjectDestinationError,
+                project_folder_name,
                 resolve_project_destination,
             )
 
             try:
                 dest_root = resolve_project_destination(self.project_service.workspace_root, stack, dest_dir or None)
+                project_dir = project_folder_name(project_id, project_name)
             except ProjectDestinationError as error:
                 return CommandOutcome(False, str(error))
-            project_dir = f"{project_id}_{project_name}"
             dest_path = os.path.abspath(os.path.join(dest_root, project_dir))
             if os.path.exists(dest_path):
                 return CommandOutcome(False, f"目标路径已存在: {dest_path}")
 
-            template_name = get_template_name(stack, mode if stack == "plc" else "")
+            template_name = get_template_name(stack, mode, available=self.template_service.list_templates())
             try:
                 business_line, _ = resolve_business_line(project_id, business_line or None)
             except InvalidBusinessLineError as error:
                 return CommandOutcome(False, str(error))
-            os.makedirs(dest_root, exist_ok=True)
-            self.template_service.copy_template(
-                template_name,
-                dest_path,
-                {
-                    "project_id": project_id,
-                    "project_name": project_name,
-                    "description": project_name,
-                    "version": "V1.0.0",
-                    "stack": stack,
-                    "mode": mode if stack == "plc" else "",
-                    "business_line": business_line,
-                },
-            )
-            if hasattr(self.project_service, "retrofit_project_by_path"):
-                try:
-                    self.project_service.retrofit_project_by_path(dest_path)
-                except Exception:
-                    pass
-            self.project_service.sync_to_cache(force_full=True)
+            from auto_pm.application.core.project_service import ProjectService
+
+            with ProjectService(self.project_service.workspace_root).reserve_project_destination(project_id, dest_path):
+                self.template_service.copy_template(
+                    template_name,
+                    dest_path,
+                    {
+                        "project_id": project_id,
+                        "project_name": project_name,
+                        "description": project_name,
+                        "version": "V1.0.0",
+                        "stack": stack,
+                        "mode": mode if stack == "plc" else "",
+                        "business_line": business_line,
+                    },
+                )
+                if hasattr(self.project_service, "retrofit_project_by_path"):
+                    try:
+                        self.project_service.retrofit_project_by_path(dest_path)
+                    except Exception:
+                        pass
+            if self.project_service.is_cache_available():
+                self.project_service.sync_to_cache(force_full=True)
             try:
                 from auto_pm.infrastructure.logging.audit import audit_log
 
@@ -463,104 +471,105 @@ class WorkbenchUseCases:
             return CommandOutcome(False, str(exc))
 
     def save_workspace_root(self, workspace_root: str) -> CommandOutcome[dict[str, Any]]:
-        try:
-            from auto_pm.application.core.paths import get_config_file_path
+        payload: dict[str, Any] = {
+            "config_saved": False,
+            "runtime_reloaded": False,
+            "workspace_root": self.project_service.workspace_root,
+        }
 
-            workspace_root = os.path.abspath(workspace_root)
-            if not os.path.isdir(workspace_root):
-                return CommandOutcome(
-                    False,
-                    f"路径不存在或不是目录: {workspace_root}",
-                    {
-                        "config_saved": False,
-                        "runtime_reloaded": False,
-                        "workspace_root": workspace_root,
-                    },
-                )
-            with open(get_config_file_path(), "w", encoding="utf-8") as file:
-                file.write(workspace_root)
-            payload: dict[str, Any] = {
-                "config_saved": True,
-                "runtime_reloaded": False,
-                "workspace_root": workspace_root,
-            }
-            if not self.reload_callback:
-                return CommandOutcome(
-                    True,
-                    f"配置已保存到: {workspace_root}；当前运行态未执行重载",
-                    payload,
-                )
+        def failure(message: str) -> CommandOutcome[dict[str, Any]]:
+            saved_workspace = read_workspace_preference()
+            payload["saved_workspace_root"] = str(saved_workspace) if saved_workspace else ""
+            saved_status = (
+                f"已保存的工作空间为 {saved_workspace}。"
+                if saved_workspace else "未找到可恢复的工作空间偏好。"
+            )
+            return CommandOutcome(
+                False,
+                f"{message}。当前打开 {payload['workspace_root']}。{saved_status}",
+                payload,
+            )
+
+        if not workspace_root:
+            return failure("请选择工作空间目录")
+        workspace_root = os.path.abspath(workspace_root)
+        if not os.path.isdir(workspace_root):
+            return failure(f"路径不存在或不是目录：{workspace_root}")
+        if not callable(self.reload_callback):
+            return failure("工作空间重载功能不可用")
+
+        try:
             reload_result = self.reload_callback(workspace_root)
             payload["runtime_reloaded"] = bool(reload_result.get("success"))
             payload["reload_message"] = reload_result.get("message", "")
-            payload["reloaded_workspace_root"] = reload_result.get(
-                "workspace_root", workspace_root
-            )
-            if payload["runtime_reloaded"]:
-                return CommandOutcome(
-                    True,
-                    f"配置已保存，运行态已重载到: {workspace_root}",
-                    payload,
-                )
-            return CommandOutcome(
-                False,
-                f"配置已保存，但运行态重载失败: {reload_result.get('message', '未知错误')}",
-                payload,
+            payload["reloaded_workspace_root"] = reload_result.get("workspace_root") or (
+                workspace_root if payload["runtime_reloaded"] else payload["workspace_root"]
             )
         except Exception as exc:
-            return CommandOutcome(
-                False,
-                f"保存失败: {exc}",
-                {
-                    "config_saved": False,
-                    "runtime_reloaded": False,
-                    "workspace_root": workspace_root,
-                },
-            )
+            return failure(f"工作空间重载失败：{exc}")
+        if not payload["runtime_reloaded"]:
+            return failure(f"工作空间重载失败：{payload['reload_message'] or '未知错误'}")
+
+        active_workspace = payload["reloaded_workspace_root"]
+        payload["workspace_root"] = active_workspace
+        try:
+            write_workspace_preference(active_workspace)
+        except (OSError, UnicodeError) as exc:
+            return failure(f"工作空间已打开，但偏好保存失败：{exc}")
+
+        payload["config_saved"] = True
+        payload["saved_workspace_root"] = active_workspace
+        return CommandOutcome(True, f"已打开并记住工作空间：{active_workspace}", payload)
 
     def initialize_project_pm(self, project_id: str) -> CommandOutcome[dict[str, Any]]:
-        try:
-            project = self.project_service.get_project(project_id)
-            if not project:
-                return CommandOutcome(False, f"未找到项目: {project_id}", {"success": False})
+        from auto_pm.application.core.studio_state_service import business_operation
 
-            stack_str = str(project.stack).lower()
-            applicant = ""
-            if self.change_service:
-                # D-204: the applicant of a change order is a "who did this" record; resolve it before anything is written,
-                # and refuse when nobody can be named rather than file the order under a placeholder.
-                try:
-                    applicant = os.getenv("AUTO_PM_AUTHOR") or require_user_name()
-                except UserNameUnavailableError as error:
-                    return CommandOutcome(
-                        False, f"{error}，未初始化：变更单要记下申请人。请在正常登录的环境里重试，或设置环境变量 AUTO_PM_AUTHOR。", {"success": False}
-                    )
-            self.project_service.init_project_pm_framework(
-                project_path=project.path,
-                project_id=project_id,
-                project_name=project.name,
-                stack_type=stack_str,
-            )
-            if self.change_service:
-                domain = "PLC" if stack_str == "plc" else "SCPT"
-                self.change_service.create_change_request(
-                    project_id=project_id,
-                    domain=domain,
-                    business_nature="DEF",
-                    impact_scope=["LOCAL"],
-                    applicant=applicant,
-                    background="项目 PM 连续性基础文档与变更管理机制初始化。",
-                    necessity="对齐规范管理，启用变更管理与对账自愈系统。",
-                )
-            self.project_service.sync_to_cache(force_full=True)
-            return CommandOutcome(
-                True,
-                "项目 PM 与变更管理规范初始化成功",
-                {"success": True, "project_id": project_id},
-            )
+        try:
+            with business_operation(self.project_service.workspace_root, "initialize_project_pm"):
+                return self._initialize_project_pm(project_id)
         except Exception as exc:
             log.error("初始化项目 PM 失败: %s", exc, exc_info=True)
             return CommandOutcome(False, str(exc), {"success": False})
+
+    def _initialize_project_pm(self, project_id: str) -> CommandOutcome[dict[str, Any]]:
+        project = self.project_service.get_project(project_id)
+        if not project:
+            return CommandOutcome(False, f"未找到项目: {project_id}", {"success": False})
+
+        stack_str = str(project.stack).lower()
+        applicant = ""
+        if self.change_service:
+            # D-204: the applicant of a change order is a "who did this" record; resolve it before anything is written,
+            # and refuse when nobody can be named rather than file the order under a placeholder.
+            try:
+                applicant = os.getenv("AUTO_PM_AUTHOR") or require_user_name()
+            except UserNameUnavailableError as error:
+                return CommandOutcome(
+                    False, f"{error}，未初始化：变更单要记下申请人。请在正常登录的环境里重试，或设置环境变量 AUTO_PM_AUTHOR。", {"success": False}
+                )
+        self.project_service.init_project_pm_framework(
+            project_path=project.path,
+            project_id=project_id,
+            project_name=project.name,
+            stack_type=stack_str,
+        )
+        if self.change_service and not self.change_service.list_change_requests(project_id):
+            domain = "PLC" if stack_str == "plc" else "SCPT"
+            self.change_service.create_change_request(
+                project_id=project_id,
+                domain=domain,
+                business_nature="DEF",
+                impact_scope=["LOCAL"],
+                applicant=applicant,
+                background="项目 PM 连续性基础文档与变更管理机制初始化。",
+                necessity="对齐规范管理，启用变更管理与对账自愈系统。",
+            )
+        self.project_service.sync_to_cache(force_full=True)
+        return CommandOutcome(
+            True,
+            "项目 PM 与变更管理规范初始化成功",
+            {"success": True, "project_id": project_id},
+        )
 
     def is_git_hooks_installed(self, project_id: str) -> CommandOutcome[bool]:
         try:

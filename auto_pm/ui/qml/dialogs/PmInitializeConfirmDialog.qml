@@ -25,7 +25,7 @@ Item {
 
     function open(pid, pname) {
         if (pid) root.projectId = pid
-        if (pname) root.projectName = pname
+        root.projectName = pname || pid
         root._isOpen = true
     }
 

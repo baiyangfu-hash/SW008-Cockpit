@@ -10,13 +10,17 @@ Delivery Bridge (QML)
 M4 第 2 批重构：5 个 Slot 改用 dataclasses.asdict() 转换 DTO 为 dict 给 QML。
 M5 CHG-116：refreshAssetSummary / getAssetSummary Slot 已接入 WorkspaceView.qml 资产汇总 Card。
 """
+import csv
 import logging
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any, cast
 
-from PySide6.QtCore import Property, QObject, Slot
+from PySide6.QtCore import Property, QIODevice, QLockFile, QObject, QSaveFile, Slot
 
 from auto_pm.application.delivery_facade import DeliveryFacade
+from auto_pm.domain.vartable.io_points_document import IoPointsDocument
+from auto_pm.ui.qml.models.var_table_model import VarTableModel
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +60,8 @@ class DeliveryBridge(QObject):
             res = self._facade.get_spec_report()
             if res.success and res.payload:
                 return asdict(res.payload)
-        return {}
+            return {"success": False, "message": res.message}
+        return {"success": False, "message": "规范报告服务未初始化"}
 
     @Slot(result="QVariant")
     def getScanReport(self) -> dict[str, Any]:
@@ -94,67 +99,65 @@ class DeliveryBridge(QObject):
                 return asdict(res.payload)
         return {}
 
-    @Slot(str, QObject, result=bool)
-    def loadVarTable(self, project_id: str, var_model: Any) -> bool:
-        if not self._facade or not self._facade.has_project_service or self._facade._project_service is None:
-            return False
-        proj = self._facade._project_service.get_project(project_id)
-        if proj is None:
-            return False
-
-        import os
-
-        from auto_pm.vartable.parsers.io_points_parser import IoPointsParser
-
-        file_path = os.path.join(proj.path, "02_PLC程序", "工程资产", "io_points.csv")
-        if not os.path.isfile(file_path):
-            var_model.clear()
-            return False
-
-        parser = IoPointsParser()
-        result = parser.parse(file_path)
-        if result.success and result.var_table:
-            entries = []
-            for entry in result.var_table.entries:
-                entries.append({
-                    "station": entry.station,
-                    "signal_type": entry.signal_type,
-                    "address": entry.address,
-                    "tag": entry.tag,
-                    "signal_name": entry.signal_name,
-                    "device": entry.device,
-                    "comment": entry.comment,
-                })
-            var_model.setEntries(entries)
-            return True
-        return False
+    def _var_table_path(self, project_id: str) -> Path:
+        service = self._facade._project_service if self._facade else None
+        project = service.get_project(project_id) if service and project_id else None
+        if project is None:
+            raise ValueError("请选择有效工程")
+        root = Path(project.path).resolve(strict=True)
+        path = (root / "02_PLC程序" / "工程资产" / "io_points.csv").resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("变量表路径不属于当前工程")
+        return path
 
     @Slot(str, QObject, result=bool)
-    def saveVarTable(self, project_id: str, var_model: Any) -> bool:
-        if not self._facade or not self._facade.has_project_service or self._facade._project_service is None:
-            return False
-        proj = self._facade._project_service.get_project(project_id)
-        if proj is None:
-            return False
-
-        import csv
-        import os
-
-        file_path = os.path.join(proj.path, "02_PLC程序", "工程资产", "io_points.csv")
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-
-        entries = var_model.getEntries()
-        fieldnames = ["station", "signal_type", "address", "tag", "signal_name", "device", "comment"]
-
+    def loadVarTable(self, project_id: str, var_model: VarTableModel) -> bool:
+        var_model.leave_document()
         try:
-            with open(file_path, "w", encoding="utf-8-sig", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                for entry in entries:
-                    writer.writerow(entry)
+            path = self._var_table_path(project_id)
+            if var_model.restore_edits(project_id, path):
+                return True
+            document = IoPointsDocument.parse(project_id, path, path.read_bytes())
+            var_model.bind_document(document)
             return True
-        except OSError:
+        except (OSError, ValueError, RuntimeError, csv.Error) as exc:
+            var_model.set_file_message(f"未载入工程变量表：{exc}")
             return False
+
+    @Slot(str, QObject, result=bool)
+    def saveVarTable(self, project_id: str, var_model: VarTableModel) -> bool:
+        document = var_model.document
+        lock = None
+        try:
+            path = self._var_table_path(project_id)
+            if not document or (project_id, path) != (document.project_id, document.path):
+                raise ValueError("请先载入当前工程的变量表")
+            lock = QLockFile(str(path) + ".lock")
+            if not lock.tryLock(0):
+                raise ValueError("变量表正在由另一窗口保存")
+            if path.read_bytes() != document.original:
+                raise ValueError("工程文件已被修改，请核对并重新载入")
+            content = document.edited_bytes(var_model.getEntries())
+            if content != document.original:
+                replacement = IoPointsDocument.parse(project_id, path, content)
+                target = QSaveFile(str(path))
+                target.setDirectWriteFallback(False)
+                if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(content) != len(content):
+                    raise OSError(target.errorString())
+                if self._var_table_path(project_id) != path or path.read_bytes() != document.original:
+                    target.cancelWriting()
+                    raise ValueError("工程文件已被修改，请核对并重新载入")
+                if not target.commit():
+                    raise OSError(target.errorString())
+                document = replacement
+            var_model.saved_document(document)
+            return True
+        except (OSError, ValueError, RuntimeError, csv.Error) as exc:
+            var_model.set_file_message(f"变量表未保存：{exc}")
+            return False
+        finally:
+            if lock is not None and lock.isLocked():
+                lock.unlock()
 
     @Slot(str, result=list)
     def listProjectDocs(self, project_id: str) -> list[dict[str, Any]]:

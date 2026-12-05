@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 from typing import Final
 
 # ── 技术栈 → 模板名映射 ───────────────────────────────────
@@ -61,7 +62,7 @@ def get_plc_template_name(mode: str = DEFAULT_PLC_MODE) -> str:
     return PLC_MODE_TEMPLATE_MAP.get(mode, PLC_MODE_TEMPLATE_MAP[DEFAULT_PLC_MODE])
 
 
-def get_template_name(stack: str, mode: str = "") -> str:
+def get_template_name(stack: str, mode: str = "", *, available: Collection[str] = ()) -> str:
     """根据技术栈获取模板名
 
     Args:
@@ -73,7 +74,10 @@ def get_template_name(stack: str, mode: str = "") -> str:
     """
     if stack == "plc" and mode:
         return get_plc_template_name(mode)
-    return STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
+    name = STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
+    if stack == "python" and name not in available and "python-starter" in available:
+        return "python-starter"
+    return name
 
 
 # ── 业务线选项 ─────────────────────────────────────────────

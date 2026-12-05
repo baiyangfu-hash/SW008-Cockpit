@@ -85,12 +85,15 @@ from auto_pm.ui.cli.role import role_group  # noqa: E402
 from auto_pm.ui.cli.session import pm_session_group  # noqa: E402
 from auto_pm.ui.cli.spec import spec_group  # noqa: E402
 from auto_pm.ui.cli.state_backup import state_backup_group  # noqa: E402
+from auto_pm.ui.cli.studio import studio_group  # noqa: E402
 from auto_pm.ui.cli.template import template_group  # noqa: E402
 from auto_pm.ui.cli.vartable import vartable_group  # noqa: E402
 from auto_pm.ui.cli.workflow import workflow_group  # noqa: E402
 from auto_pm.ui.cli.worktree import worktree_group  # noqa: E402
 
 CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
+
+from auto_pm.application.core.project_scanner import ProjectIdentityError
 
 console = Console()
 
@@ -124,6 +127,8 @@ class _CliGroup(click.Group):
     def invoke(self, ctx: click.Context) -> object:
         try:
             return super().invoke(ctx)
+        except ProjectIdentityError as error:
+            raise click.ClickException(str(error)) from error
         except ContinuityStoreBindingError as error:
             click.echo(f"错误：{error}", err=True)
             ctx.exit(1)
@@ -164,6 +169,7 @@ def cli(ctx: click.Context, workspace: str | None, control_root: str | None) -> 
 
 
 # 挂载子命令组
+cli.add_command(studio_group)
 cli.add_command(project_group)
 cli.add_command(change_group)
 cli.add_command(delivery_group)

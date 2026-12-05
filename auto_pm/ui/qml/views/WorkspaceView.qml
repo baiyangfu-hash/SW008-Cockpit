@@ -165,7 +165,6 @@ Rectangle {
             case 1: _loadChangeTab(); break
             case 2: _loadCheckTab(); break
             case 3: _loadDocTab(); break
-            case 4: _loadVarTableTab(); break
             default: break
         }
     }
@@ -189,12 +188,6 @@ Rectangle {
     function _loadDocTab() {
         if (docTabItem && docTabItem.projectId !== undefined) {
             // DocBrowserView 监听 projectId 变化自动刷新
-        }
-    }
-
-    function _loadVarTableTab() {
-        if (typeof deliveryBridge !== "undefined" && deliveryBridge !== null && deliveryBridge.hasService) {
-            // VarTableEditorView 监听 projectId 变化自动刷新
         }
     }
 

@@ -37,11 +37,14 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.local_executor import (
     LocalCodexExecutor,
+    LocalExecutionHandle,
     LocalExecutionRequest,
     LocalExecutionResult,
     LocalExecutionStatus,
     LocalHandshakeStatus,
 )
+from auto_pm.infrastructure.studio_guard import studio_write
+from auto_pm.infrastructure.studio_journal import StudioStateError
 
 
 class LocalExecutionOrchestratorError(RuntimeError):
@@ -124,27 +127,54 @@ class LocalExecutionOrchestrator:
             sensitive_values=(dispatch.lease.token,),
             excluded_environment_keys=(lease_token_environment,),
         )
+        # Claim and process creation share the operating-state lock. Release it
+        # before waiting for the worker, so an operator can pause a running job.
+        with studio_write(self._root, "start_executor", LocalExecutionOrchestratorError):
+            try:
+                self._executor.validate(request)
+                run = self._store.get_run(plan.run_id)
+                lease = self._store.get_lease(plan.run_id)
+                claim, created = self._store.claim_execution_start(
+                    operation_id=plan.operation_id,
+                    run_id=plan.run_id,
+                    expected_run_version=run.version,
+                    owner_id=dispatch.receipt.owner_id,
+                    lease_token=dispatch.lease.token,
+                    plan_request_sha256=plan.request_sha256,
+                    marker_sha256=plan.marker_sha256,
+                    repository_path=plan.repository_path,
+                    microtask_commit=microtask.commit,
+                )
+            except (ContinuityStoreError, ValueError) as error:
+                raise LocalExecutionOrchestratorError(str(error)) from error
+            if not created:
+                return self._replay_receipt(plan.operation_id, claim.claim_sha256)
+            capability = self._capability(lease, dispatch.lease.token)
+            started = self._executor.start(request)
         try:
-            self._executor.validate(request)
-            run = self._store.get_run(plan.run_id)
-            lease = self._store.get_lease(plan.run_id)
-            claim, created = self._store.claim_execution_start(
+            return self._collect_started(
+                started, capability, plan, microtask.commit, claim.claim_sha256, policy, handshake_timeout_seconds
+            )
+        except (ExecutionSupervisorError, LocalExecutionOrchestratorError) as error:
+            # The provider already had the durable claim. A workstation pause can
+            # refuse the next receipt; it cannot turn missing evidence into failure.
+            cause: BaseException | None = error
+            while cause is not None and not isinstance(cause, StudioStateError):
+                cause = cause.__cause__
+            if cause is None:
+                raise
+            return ForegroundExecutionReceipt(
                 operation_id=plan.operation_id,
                 run_id=plan.run_id,
-                expected_run_version=run.version,
-                owner_id=dispatch.receipt.owner_id,
-                lease_token=dispatch.lease.token,
-                plan_request_sha256=plan.request_sha256,
-                marker_sha256=plan.marker_sha256,
-                repository_path=plan.repository_path,
-                microtask_commit=microtask.commit,
+                status="PENDING",
+                claim_sha256=claim.claim_sha256,
             )
-        except (ContinuityStoreError, ValueError) as error:
-            raise LocalExecutionOrchestratorError(str(error)) from error
-        if not created:
-            return self._replay_receipt(plan.operation_id, claim.claim_sha256)
-        capability = self._capability(lease, dispatch.lease.token)
-        started = self._executor.start(request)
+
+    def _collect_started(
+        self, started: LocalExecutionHandle | LocalExecutionResult, capability: LeaseCapability,
+        plan: ExecutionMicrotaskPlan, microtask_commit: str, claim_sha256: str,
+        policy: ExecutionLeasePolicy, handshake_timeout_seconds: float,
+    ) -> ForegroundExecutionReceipt:
         if isinstance(started, LocalExecutionResult):
             self._supervisor.fail_claimed_ready(
                 capability, idempotency_key=f"{plan.operation_id}:local-start"
@@ -153,7 +183,7 @@ class LocalExecutionOrchestrator:
                 plan.operation_id,
                 plan.run_id,
                 "FAILED",
-                claim.claim_sha256,
+                claim_sha256,
                 started,
                 None,
             )
@@ -180,7 +210,7 @@ class LocalExecutionOrchestrator:
                 plan.operation_id,
                 plan.run_id,
                 "FAILED",
-                claim.claim_sha256,
+                claim_sha256,
                 result,
                 None,
             )
@@ -188,8 +218,8 @@ class LocalExecutionOrchestrator:
         try:
             self._supervisor.record_started(
                 run_id=plan.run_id,
-                owner_id=dispatch.receipt.owner_id,
-                lease_token=dispatch.lease.token,
+                owner_id=capability.owner_id,
+                lease_token=capability.token,
                 evidence=evidence,
                 idempotency_key=f"{plan.operation_id}:run-started",
                 reap_current=lambda: self._executor.reap(handle),
@@ -210,7 +240,7 @@ class LocalExecutionOrchestrator:
                 operation_id=plan.operation_id,
                 run_id=plan.run_id,
                 status="PENDING",
-                claim_sha256=claim.claim_sha256,
+                claim_sha256=claim_sha256,
             )
         except ExecutionSupervisorError as error:
             raise LocalExecutionOrchestratorError(str(error)) from error
@@ -219,14 +249,14 @@ class LocalExecutionOrchestrator:
             try:
                 projection_receipt = self._projection.project(
                     plan.operation_id,
-                    expected_source_commit=microtask.commit,
+                    expected_source_commit=microtask_commit,
                 )
             except MicrotaskProjectionIndeterminateError:
                 return ForegroundExecutionReceipt(
                     operation_id=plan.operation_id,
                     run_id=plan.run_id,
                     status="PENDING",
-                    claim_sha256=claim.claim_sha256,
+                    claim_sha256=claim_sha256,
                 )
             except MicrotaskProjectionError:
                 projection_receipt = None
@@ -242,7 +272,7 @@ class LocalExecutionOrchestrator:
             plan.operation_id,
             plan.run_id,
             completed.run_state.value,
-            claim.claim_sha256,
+            claim_sha256,
             completed.result,
             (
                 projection_receipt.projection_sha256
@@ -399,8 +429,8 @@ class LocalExecutionOrchestrator:
             timeout=30,
             env=clean_git_environment(),
         )
-        if result.returncode != 0:
-            raise LocalExecutionOrchestratorError("Git 无法证明 microtask start 边界")
+        if result.returncode != 0 or result.stderr.strip():
+            raise LocalExecutionOrchestratorError(f"Git 无法证明 microtask start 边界: {result.stderr.strip()}")
         return result.stdout.strip()
 
 

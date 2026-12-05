@@ -526,3 +526,5 @@ def doctor_command(workspace: str | None, pre_release: bool) -> None:
         console.print("\n[bold green]🎉 恭喜！当前环境一切正常，可顺畅运行与开发 auto-pm！[/bold green]\n")
     else:
         console.print()
+    if pre_release and blocking:
+        raise SystemExit(1)

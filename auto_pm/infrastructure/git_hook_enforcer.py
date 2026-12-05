@@ -15,16 +15,23 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from auto_pm.change.parser import ChgParser
 from auto_pm.domain.secret_patterns import SecretFinding, scan_unified_diff
 from auto_pm.infrastructure import change_status_guard
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    clean_git_environment,
+    require_governed_worktree,
+)
 from auto_pm.infrastructure.git_timeout import (
     run_git_bounded,
     run_git_bounded_strict_text,
     run_git_bounded_text,
 )
+from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 log = logging.getLogger(__name__)
 
@@ -45,7 +52,7 @@ _VALID_CHANGE_STATUSES = change_status_guard.APPROVED_OR_LATER
 _CLOSED_CHANGE_STATUSES = frozenset({"completed", "closed"})
 _STATION_ALIAS_RE = re.compile(r"^([a-z][a-z0-9]*)-([0-9a-f]{6})$")
 _NON_AGENT_STATION_PREFIXES = ("deploy-", "run-plan-", "gate-")
-_STATION_OPS_LOG = Path(".auto-pm") / "logs" / "station-ops.jsonl"
+_STATION_OPS_LOG = Path("logs") / "station-ops.jsonl"
 _HYGIENE_TEXT_SUFFIXES = (".md", ".json", ".jsonl")
 RELEASE_TREE_PREFIX = "00_Infrastructure/auto_pm/releases/"
 # FLOW-001“要你点头”那一类的规则文件：不按后缀豁免。
@@ -129,6 +136,8 @@ class ProjectBinding:
 
     project_id: str
     relative_root: str
+    excluded_roots: tuple[str, ...] = ()
+    legacy_control: bool = False
 
 
 def _normalise_git_path(path: str) -> str:
@@ -471,27 +480,48 @@ def _is_rule_file(path: str) -> bool:
 def is_protected_production_file(path: str) -> bool:
     """FLOW-001“要你点头”那一类的生产代码：仍要绑定已批准的变更单，不能只凭卡号放行。"""
     normalised = path.replace("\\", "/")
-    return any(fnmatch.fnmatchcase(normalised, pattern) for pattern in PROTECTED_PROD_PATTERNS)
+    # PLC sources and the cockpit's own guards keep their protection when the
+    # registered checkout is itself the project (no enclosing monorepo folder).
+    return normalised.lower().endswith((".scl", ".st")) or any(
+        fnmatch.fnmatchcase(normalised, pattern)
+        or (pattern.startswith("*/") and fnmatch.fnmatchcase(normalised, pattern[2:]))
+        for pattern in PROTECTED_PROD_PATTERNS
+    )
 
 
 def _project_bindings(workspace_root: Path, projects: list[object]) -> tuple[ProjectBinding, ...]:
     """将注册项目转成可与 index 相对路径比对的受控根目录。"""
+    from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+
     workspace = workspace_root.resolve()
-    bindings: list[ProjectBinding] = []
-    for project in projects:
-        project_id = str(
-            getattr(project, "project_id", getattr(project, "id", ""))
-        ).strip()
-        project_path = getattr(project, "path", None)
-        if not project_id or not project_path:
+    service = WorkspaceContextService(str(workspace))
+    mappings = service.active_project_mappings()
+    scanned = {
+        (_project_id(project), root.resolve())
+        for project in projects
+        if (root := _project_root(project)) is not None
+    }
+    # A scanned but unregistered nested project is a boundary, never part of
+    # the outer project's approval. Declared paths must agree with their anchors.
+    boundaries = {root for _, root in scanned}
+    boundaries.update((workspace / mapping.project_root).resolve() for mapping in mappings)
+    bindings = []
+    for mapping in mappings:
+        root = (workspace / mapping.project_root).resolve()
+        if (mapping.project_id, root) not in scanned:
             continue
-        try:
-            relative = Path(project_path).resolve().relative_to(workspace)
-        except (OSError, ValueError):
-            continue
-        if not relative.parts:
-            continue
-        bindings.append(ProjectBinding(project_id, _normalise_git_path(relative.as_posix())))
+        root = service.registered_project_path(mapping.project_id)
+        relative = root.relative_to(workspace).as_posix()
+        excluded = tuple(sorted(
+            path.relative_to(workspace).as_posix() for path in boundaries
+            if path.is_relative_to(workspace) and not root.is_relative_to(path)
+        ))
+        legacy = (
+            mapping.project_id == "SW-2026-008"
+            and Path(mapping.runtime_root).as_posix() == PurePosixPath(RELEASE_TREE_PREFIX).parent.as_posix()
+            and (workspace / RELEASE_TREE_PREFIX).is_dir()
+        )
+        bindings.append(ProjectBinding(mapping.project_id, relative, excluded, legacy))
     return tuple(bindings)
 
 
@@ -499,11 +529,7 @@ def _binding_for_staged_file(
     path: str, bindings: tuple[ProjectBinding, ...]
 ) -> ProjectBinding:
     """Resolve one production path to exactly one registered project."""
-    matches = [
-        binding
-        for binding in bindings
-        if path == binding.relative_root or path.startswith(f"{binding.relative_root}/")
-    ]
+    matches = [binding for binding in bindings if _path_is_in_project(path, binding)]
     if len(matches) == 1:
         return matches[0]
     if matches:
@@ -518,7 +544,9 @@ def _binding_for_staged_file(
         control_root_project_id = "SW-2026-008"
     if control_root_project_id:
         control_matches = [
-            binding for binding in bindings if binding.project_id == control_root_project_id
+            binding for binding in bindings
+            if binding.legacy_control and binding.project_id == control_root_project_id
+            and not any(PurePosixPath(path).is_relative_to(other) for other in binding.excluded_roots)
         ]
         if len(control_matches) == 1:
             return control_matches[0]
@@ -597,6 +625,21 @@ def _run_ledger_gate(
     projects = ps.list_projects()
     related = set(related_project_ids or ())
     global_gate = related_project_ids is None
+    if global_gate:
+        from auto_pm.application.core.workspace_registry_service import WorkspaceRegistryService
+
+        registry = WorkspaceRegistryService(workspace_root).registry()
+        registered = [entry for entry in registry.projects if entry.status != "deleted"]
+        if not registered:
+            print("❌ [auto-pm ledger gate] 未登记任何可核验工程，不能发布")
+            return 1
+        for entry in registered:
+            roots = [p for p in projects if _project_id(p) == entry.project_id]
+            scanned = _project_root(roots[0]) if len(roots) == 1 else None
+            expected = (workspace_root / entry.project_root).resolve()
+            if scanned is None or not expected.is_relative_to(workspace_root.resolve()) or scanned.resolve() != expected:
+                print(f"❌ [auto-pm ledger gate] 无法唯一核对登记工程目录: {entry.project_id}")
+                return 1
     reconciler = LedgerReconciler()
     has_blocking_error = False
 
@@ -653,7 +696,10 @@ def _run_ledger_gate(
 
 
 def _path_is_in_project(path: str, binding: ProjectBinding) -> bool:
-    return path == binding.relative_root or path.startswith(f"{binding.relative_root}/")
+    file = PurePosixPath(path)
+    return file.is_relative_to(binding.relative_root) and not any(
+        file.is_relative_to(other) for other in binding.excluded_roots
+    )
 
 
 def _change_entry(
@@ -679,9 +725,10 @@ def _ledger_entry(snapshot: StagedSnapshot, binding: ProjectBinding) -> StagedIn
         "04_监控/01_变更管理/02_变更记录/01_版本变更台账.md",
         "11_监控/01_变更管理/02_变更记录/01_版本变更台账.md",
     )
-    expected_paths = {f"{binding.relative_root}/{suffix}" for suffix in ledger_suffixes}
+    expected_paths = {(PurePosixPath(binding.relative_root) / suffix).as_posix() for suffix in ledger_suffixes}
     matches = [
-        entry for entry in snapshot.entries if entry.path in expected_paths and not entry.deleted
+        entry for entry in snapshot.entries
+        if entry.path in expected_paths and _path_is_in_project(entry.path, binding) and not entry.deleted
     ]
     if len(matches) != 1:
         raise StagedSnapshotError("暂存快照缺少或重复关联项目台账")
@@ -795,18 +842,20 @@ def _find_change_in_control_root(
     control_root: Path, binding: ProjectBinding, chg_id: str
 ) -> Path | None:
     """从控制根目录中检索项目下的指定变更单文件。"""
+    control_root = control_root.resolve()
     project_root = control_root / binding.relative_root
     target_name = f"{chg_id}.md"
     search_dirs = (
         project_root / "04_监控" / "01_变更管理" / "01_变更单",
         project_root / "11_监控" / "01_变更管理" / "01_变更单",
     )
-    for sdir in search_dirs:
-        if sdir.is_dir():
-            for p in sdir.rglob(target_name):
-                if p.is_file():
-                    return p
-    return None
+    matches = [
+        path for directory in search_dirs for path in directory.rglob(target_name)
+        if path.is_file() and _path_is_in_project(path.resolve().relative_to(control_root).as_posix(), binding)
+    ]
+    if len(matches) > 1:
+        raise StagedSnapshotError(f"控制根项目有重复变更单: {chg_id}")
+    return next(iter(matches), None)
 
 
 def _validate_control_root_change_evidence(
@@ -822,6 +871,7 @@ def _validate_control_root_change_evidence(
     - control_root 下的项目台账必须包含该变更单；
     - 候选工作树中的历史 CHG/台账陈旧或缺失不得造成假失败。
     """
+    control_root = control_root.resolve()
     change_path = _find_change_in_control_root(control_root, binding, chg_id)
     if change_path is None or not change_path.is_file():
         raise StagedSnapshotError(f"控制根缺少关联变更单文件: {chg_id}.md (项目 {binding.project_id})")
@@ -838,8 +888,8 @@ def _validate_control_root_change_evidence(
         )
 
     ledger_path = _project_ledger_file(control_root / binding.relative_root)
-    if ledger_path is None or not ledger_path.is_file():
-        raise StagedSnapshotError(f"控制根缺少项目版本变更台账: {binding.project_id}")
+    if ledger_path is None or not _path_is_in_project(ledger_path.resolve().relative_to(control_root).as_posix(), binding):
+        raise StagedSnapshotError(f"控制根缺少本项目版本变更台账: {binding.project_id}")
 
     try:
         ledger_content = ledger_path.read_text(encoding="utf-8")
@@ -926,7 +976,7 @@ def _detect_station_actor() -> tuple[str, str, str]:
 
 def _append_station_op(gov_root: Path, record: dict[str, object]) -> None:
     """Best-effort append of a station operation record to ``.auto-pm/logs/station-ops.jsonl``."""
-    log_path = gov_root / _STATION_OPS_LOG
+    log_path = runtime_data_root(gov_root) / _STATION_OPS_LOG
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as handle:
@@ -959,14 +1009,32 @@ def _enforce_station_ownership(workspace_root: Path, control_root: Path | None) 
         return 0
     if cand == ctrl:
         return 0
-    worktrees_dir = (ctrl / ".auto-pm" / "worktrees").resolve()
+    runtime = runtime_data_root(ctrl)
+    worktrees_dir = (runtime / "worktrees").resolve()
     if cand.parent != worktrees_dir:
         return 0
     station = cand.name
     if station.startswith(_NON_AGENT_STATION_PREFIXES):
         return 0
+    if is_compact_run_station(station):
+        try:
+            require_governed_worktree(ctrl, cand)
+            branch = run_git_bounded_strict_text(
+                ["git", "symbolic-ref", "--quiet", "HEAD"], default_timeout=60, error_cls=StagedSnapshotError,
+                where=cand, cwd=cand, env=clean_git_environment(), capture_output=True, check=False,
+            )
+        except (ControlRootGuardError, StagedSnapshotError, OSError) as error:
+            print(f"无法验证短目录工位归属：{error}")
+            return 1
+        ref = branch.stdout.strip()
+        slug = verified_compact_run_slug(station, ref.removeprefix("refs/heads/"))
+        if branch.returncode or branch.stderr.strip() or not ref.startswith("refs/heads/") or not slug:
+            print("[auto-pm pre-commit] 短目录工位与当前登记分支不一致，已拒绝提交 (station-branch-mismatch)。")
+            return 1
+        if slug.startswith(_NON_AGENT_STATION_PREFIXES):
+            return 0
 
-    holder = _read_json_dict(ctrl / ".auto-pm" / "station-holders" / f"{station}.json")
+    holder = _read_json_dict(runtime / "station-holders" / f"{station}.json")
     borrow = _read_json_dict(worktrees_dir / f".borrowed-{station}.json")
     holder_sid = str(holder.get("session_id") or "").strip()
     owner = str(holder.get("agent") or station).strip()
@@ -1104,13 +1172,17 @@ def _enforce_no_open_run(workspace_root: Path, control_root: Path | None) -> int
     except OSError as exc:
         print(f"❌ [auto-pm pre-commit] 物理拦截：解析不出工位或控制根的真实路径，分不清这是不是控制根，为防止证据作废已拒绝提交：{exc}")
         return 1
-    if not (control_root / ".auto-pm" / "continuity.db").is_file():
-        return 0
     from auto_pm.contracts.run_open_commit import run_open_commit_hint
     from auto_pm.infrastructure.continuity_store import ContinuityStore
 
     try:
-        runs = ContinuityStore(control_root).list_open_runs_in_worktree(workspace_root)
+        store = ContinuityStore(control_root)
+        if not store.ledger_exists():
+            return 0
+        try:
+            runs = store.list_open_runs_in_worktree(workspace_root)
+        finally:
+            store.close_read_snapshot()
     except Exception as exc:  # noqa: BLE001 - any read failure means "cannot tell", which refuses
         print(f"❌ [auto-pm pre-commit] 物理拦截：读不出账本里这个工位有没有开着的 Run，为防止证据作废已拒绝提交：{exc}")
         return 1

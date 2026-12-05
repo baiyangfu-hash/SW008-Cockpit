@@ -13,24 +13,16 @@
 
 from __future__ import annotations
 
-import fnmatch
 from collections.abc import Sequence
 from enum import Enum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+
+from auto_pm.contracts.protected_files import is_protected_path
 
 
 class ChangeTrack(str, Enum):
     QUICK = "Quick"
     FULL = "Full"
-
-
-# 敏感/核心路径模式（触及这些路径的变更强制走 Full Track）
-SENSITIVE_PATH_PATTERNS: list[str] = [
-    ".trae/skills/**",
-    "auto_pm/constraint/definitions/**",
-    "auto_pm/constraint/guard.py",
-    "auto_pm/constraint/checker.py",
-]
 
 
 class ChangeTrackClassifier:
@@ -70,19 +62,15 @@ class ChangeTrackClassifier:
         else:
             scopes = [str(s).strip().upper() for s in scope if str(s).strip()]
 
-        for s in scopes:
-            if s not in cls.QUICK_SCOPES:
+        if not scopes or any(s not in cls.QUICK_SCOPES for s in scopes):
+            return ChangeTrack.FULL
+
+        # This is advice for an explicitly identified change. An empty manifest or an
+        # ambiguous path cannot establish that a proposed local edit is lightweight.
+        if not changed_files or domain.strip().upper() == "SAFE":
+            return ChangeTrack.FULL
+        for raw in changed_files:
+            path = PureWindowsPath(raw)
+            if path.drive or path.root or not path.parts or ".." in path.parts or is_protected_path(path.as_posix()):
                 return ChangeTrack.FULL
-
-        # 3. 敏感路径检查: 若修改了技能规则或约束引擎定义，必须走 Full Track
-        if changed_files:
-            for file_path in changed_files:
-                path_str = str(file_path).replace("\\", "/")
-                for pattern in SENSITIVE_PATH_PATTERNS:
-                    if fnmatch.fnmatch(path_str, pattern) or (
-                        pattern.startswith(".trae/") and path_str.startswith(".trae/")
-                    ):
-                        return ChangeTrack.FULL
-
-        # 4. 符合所有 Quick 条件，归为 Quick Track
         return ChangeTrack.QUICK

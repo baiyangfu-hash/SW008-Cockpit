@@ -12,12 +12,18 @@ from auto_pm.contracts.execution_adapter import WorktreeMode
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     clean_git_environment,
+    managed_worktree_path,
     require_control_root,
     require_git_worktree_root,
     require_governed_worktree,
-    require_safe_workspace_path,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_worktree_path import (
+    compact_run_station_name,
+    fits_windows_git_discovery,
+    worktree_add_args,
+)
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class WorktreePolicyError(RuntimeError):
@@ -106,6 +112,8 @@ class WorktreePolicyService:
         if target.exists():
             raise WorktreePolicyError(f"隔离工作树目标已存在，拒绝复用: {target}")
         self._require_branch_absent(branch_name)
+        # Refuse an unrepresentable Windows path before a caller reserves its durable execution intent.
+        worktree_add_args(self._root, target, ("-b", branch_name), git_head, error_type=WorktreePolicyError)
         return WorktreePlan(
             worktree_mode=WorktreeMode.ISOLATED,
             worktree_path=target,
@@ -114,6 +122,7 @@ class WorktreePolicyService:
             origin_dirty_paths=dirty_paths,
         )
 
+    @studio_action(lambda self: self._control_root, WorktreePolicyError)
     def materialize(self, plan: WorktreePlan) -> WorktreePlan:
         """Create an authorized isolated worktree without cleaning or reusing anything."""
 
@@ -145,9 +154,9 @@ class WorktreePolicyService:
         self._validate_target_path(plan.worktree_path)
         plan.worktree_path.parent.mkdir(parents=True, exist_ok=True)
         self._validate_target_path(plan.worktree_path)
-        result = self._run_git(
-            "worktree", "add", "-b", plan.branch_name, str(plan.worktree_path), plan.git_head
-        )
+        result = self._run_git(*worktree_add_args(
+            self._root, plan.worktree_path, ("-b", plan.branch_name), plan.git_head, error_type=WorktreePolicyError,
+        ))
         if result.returncode != 0:
             details = result.stderr.strip() or result.stdout.strip() or "unknown git error"
             raise WorktreePolicyError(f"创建隔离工作树失败: {details}")
@@ -218,30 +227,30 @@ class WorktreePolicyService:
             raise WorktreePolicyError(str(error)) from error
 
     def _target_path(self, run_id: str) -> Path:
-        target = self._worktree_root() / self._slug(run_id)
+        directory = self._worktree_root()
+        slug = self._slug(run_id)
+        target = directory / slug
         self._validate_target_path(target)
+        if not fits_windows_git_discovery(self._root, target) and not os.path.lexists(target):
+            # Only a new Run may select a compact leaf; persisted receipt paths and existing stations keep their identity.
+            target = directory / compact_run_station_name(slug)
+            self._validate_target_path(target)
         return target
 
     def _worktree_root(self) -> Path:
         try:
-            return require_safe_workspace_path(
-                self._root,
-                self._root / ".auto-pm" / "worktrees",
-                label="Git worktree 目录",
-            )
+            return managed_worktree_path(self._root)
         except ControlRootGuardError as error:
             raise WorktreePolicyError(str(error)) from error
 
     def _validate_target_path(self, target: Path) -> None:
         try:
-            safe_target = require_safe_workspace_path(
-                self._root,
-                target,
-                label="Git worktree target",
-            )
-            safe_target.relative_to(self._worktree_root())
-        except (ControlRootGuardError, ValueError) as error:
-            raise WorktreePolicyError("隔离工作树必须位于 .auto-pm/worktrees 内") from error
+            managed = self._worktree_root()
+            if target.parent != managed:
+                raise WorktreePolicyError("隔离工作树必须是此工程受管目录下的独立工位")
+            managed_worktree_path(self._root, target)
+        except ControlRootGuardError as error:
+            raise WorktreePolicyError(str(error)) from error
 
     def _branch_name(self, run_id: str) -> str:
         return f"{self._BRANCH_PREFIX}{self._slug(run_id)}"

@@ -1,15 +1,53 @@
 """Direct acceptance harness: installed wheel only; no source-tree product imports."""
 from __future__ import annotations
+
 import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+M1_SUITES = (
+    "vartable", "implementation_privacy", "change_ledger", "project_identity",
+    "delivery_selection", "hooks", "intake_roots", "studio_state", "studio_gate", "studio_ui",
+    "studio_cli", "workbench_pause",
+)
+
+M2_SUITES = (
+    "test_m2a_tracks", "test_m2a_triage", "test_m2a_register", "test_m2a_daily", "test_m2a_workbench",
+    "test_m2b_desk", "test_m2b_focus", "test_m2b_specs", "test_m2_desk_handoff",
+    "test_spec_vault", "test_spec_vault_cli", "test_spec_vault_consumers",
+    "test_project_spec_snapshot", "test_spec_coverage_report",
+)
+
+RUN_REQUIRED_TESTS = """
+import sys
+from pathlib import Path
+import xml.etree.ElementTree as ET
+import pytest
+
+suite, report = sys.argv[1:]
+if Path(suite).is_dir():
+    # Local imports between disposable fixtures. Product imports still use the installed wheel.
+    sys.path.append(str(Path(suite).resolve()))
+status = pytest.main(["-q", "-ra", "--durations=8", "--import-mode=importlib", "--junitxml", report, suite])
+if status:
+    sys.exit(status)
+cases = ET.parse(report).findall(".//testcase")
+if not cases or any(case.find("skipped") is not None for case in cases):
+    sys.exit("Required installed-product cases were skipped or missing")
+if Path(suite).is_dir():
+    reported = {part for case in cases for part in case.attrib["classname"].split(".")}
+    missing = {module.stem for module in Path(suite).glob("test_*.py")} - reported
+    if missing:
+        sys.exit(f"No installed-product results for {sorted(missing)}")
+"""
 
 PROBE = r"""
 import importlib, importlib.metadata as md, json, sys
@@ -242,10 +280,59 @@ def main() -> int:
                 "--disable-pip-version-check", *constraint_args, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3",
             ], 240, category="ENVIRONMENT")
             if quality_ready:
-                for scenario in ("gui-scope", "claim-only", "gui-accept"):
+                plain_folder_probe = trial / "test_personal_plain_drafts.py"
+                plain_folder_probe.write_bytes(
+                    (source / "tests/unit_portable" / plain_folder_probe.name).read_bytes()
+                )
+                stage("08-personal-plain-drafts", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(plain_folder_probe), str(reports / "plain-draft-checks.xml"),
+                ], 120)
+                # Keep the protection tests outside the checkout so all product imports come from the wheel.
+                protection_tests = trial / "project-data-tests"
+                protection_tests.mkdir()
+                modules = [*(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES, "test_r1_worktree", "test_r1_vartable_export"]
+                for module in modules:
+                    test_file = f"{module}.py"
+                    (protection_tests / test_file).write_bytes(
+                        (source / "tests/unit_portable" / test_file).read_bytes()
+                    )
+                stage("08-project-data-protection", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(protection_tests), str(reports / "project-data-checks.xml"),
+                ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
+                release_suite = trial / "release-checks"
+                for relative in (
+                    "scripts/promote_release.py", "tests/test_release_promotion.py",
+                    "tests/upgrade_package.py", "tests/test_upgrade_package.py",
+                    "packaging/windows/trial_gui.py", "tests/unit_portable/test_trial_upgrade_continuity.py",
+                    "tests/unit_portable/test_database_upgrade_format.py",
+                ):
+                    target = release_suite / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source / relative, target)
+                stage("08-release-and-upgrade-checks", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(release_suite / "tests"), str(reports / "release-checks.xml"),
+                ], 180)
+                quality_suite = trial / "test_m2c_quality.py"
+                quality_suite.write_bytes((source / "tests/unit_portable" / quality_suite.name).read_bytes())
+                stage("08-quality-outcomes", [
+                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                    str(quality_suite), str(reports / "quality-outcomes.xml"),
+                ], 180)
+                # Execute the private, single-checkout authority regression against this installed wheel.
+                stage("08-personal-scope-identity", [
+                    str(python), "-I", "-X", "utf8", "-c",
+                    "import runpy, sys, unittest; ns = runpy.run_path(sys.argv[1]); "
+                    "suite = unittest.defaultTestLoader.loadTestsFromTestCase(ns['PersonalPlanningTests']); "
+                    "r = unittest.TextTestRunner().run(suite); sys.exit(not r.wasSuccessful() or bool(r.skipped))",
+                    str(source / "tests/unit_portable/test_personal_planning.py"),
+                ], 120)
+                for scenario in ("gui-scope", "claim-only", "gui-accept", "personal-resume", "quality-cases"):
                     stage(f"08-workflow-{scenario}", [
                         str(python), "-I", "-X", "utf8", str(source / "tests" / "installed_workflow_approval_probe.py"),
-                        str(trial), scenario,
+                        str(trial), scenario, *([str(reports / "mission-quality")] if scenario == "quality-cases" else []),
                     ], 240)
     finally:
         # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
@@ -266,6 +353,18 @@ def main() -> int:
                               "Offscreen QML startup/normal shutdown is not manual usability acceptance.",
                               "No product mutations, migrations, or old-state operations; only synthetic test fixtures.",
                               "Product logs may use the hosted runner's disposable real user profile."]}
+        protection_report = reports / "project-data-checks.xml"
+        if protection_report.is_file():
+            summary["project_data_checks_sha256"] = hashlib.sha256(protection_report.read_bytes()).hexdigest()
+        release_report = reports / "release-checks.xml"
+        if release_report.is_file():
+            summary["release_checks_sha256"] = hashlib.sha256(release_report.read_bytes()).hexdigest()
+        quality_report = reports / "quality-outcomes.xml"
+        if quality_report.is_file():
+            summary["quality_outcomes_sha256"] = hashlib.sha256(quality_report.read_bytes()).hexdigest()
+        quality_manifest = reports / "mission-quality" / "manifest.json"
+        if quality_manifest.is_file():
+            summary["mission_quality_manifest_sha256"] = hashlib.sha256(quality_manifest.read_bytes()).hexdigest()
         (reports / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
     return 1 if any(step["result"] != "PASS" for step in steps) else 0

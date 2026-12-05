@@ -31,7 +31,9 @@ V2.3 Week3 T12-T14：
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 import click
@@ -39,6 +41,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from auto_pm.application.core.workspace_context_service import WorkspaceContextError, WorkspaceContextService
 from auto_pm.domain.vartable.batch_parser import BatchParser
 from auto_pm.domain.vartable.converter import SUPPORTED_OUTPUT_FORMATS, VariableConverter
 from auto_pm.domain.vartable.models import FormatType, ParseResult
@@ -48,8 +51,9 @@ from auto_pm.domain.vartable.parsers.format_detector import (
     list_supported_formats,
 )
 from auto_pm.domain.vartable.utils.encoding import SUPPORTED_ENCODINGS, detect_encoding
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_safe_workspace_path
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.guard_refusal import GuardClickRefusal
 
 console = Console()
 
@@ -116,6 +120,11 @@ def _parse_with_format(file_path: str, fmt_value: str | None) -> ParseResult:
     )
 
 
+def _validation_payload(result: ParseResult, source: str) -> dict:
+    return {**result.to_dict(), "success": result.fully_parsed,
+            "partial": result.success and bool(result.errors), "source_path": source}
+
+
 @click.group(name="vartable")
 def vartable_group() -> None:
     """变量表管理 - 解析/编码检测/格式识别（V2.3 吸收 SW-2026-001）"""
@@ -153,12 +162,14 @@ def parse_command(file_path: str, fmt: str | None, output_fmt: str) -> None:
 
     if output_fmt == "json":
         # JSON 输出禁止任何非 JSON 文本污染 stdout（日志走 stderr）
-        click.echo(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        click.echo(json.dumps(_validation_payload(result, file_path), ensure_ascii=False, indent=2))
+        if not result.fully_parsed:
+            raise SystemExit(1)
         return
 
     # 表格输出
-    if not result.success:
-        console.print("[red]解析失败[/red]")
+    if not result.fully_parsed:
+        console.print(f"[red]解析失败[/red] {escape(file_path)}")
         for err in result.errors:
             console.print(
                 f"  [red]L{err.line_number}[/red] {escape(err.field)}: {escape(err.message)}"
@@ -439,6 +450,31 @@ def detect_format_command(file_path: str, fmt: str) -> None:
     console.print(f"   格式: [green]{escape(detected.value)}[/green]")
 
 
+def _export_target(ctx: click.Context, source: Path, output: str) -> Path:
+    app = ctx.find_root().obj
+    root = Path(app.control_root).resolve()
+    if Path(app.workspace_root).resolve() != root:
+        raise click.ClickException("请从原控制根打开工程后导出变量表。")
+    try:
+        target = require_safe_workspace_path(root, Path(output).absolute(), label="变量表输出")
+        if any(part.casefold() in {".git", ".auto-pm", "sys-2026-001_workspacegovernance"}
+               for part in target.relative_to(root).parts):
+            raise click.ClickException("输出目标属于工作室管理目录，请选择工程文件。")
+        service = WorkspaceContextService(str(root))
+        context = service.resolve(start_path=target.parent)
+        if context.conflicts:
+            raise GuardClickRefusal("G-IDENTITY-WRITE", "输出工程身份冲突：" + "；".join(context.conflicts))
+        if source.is_relative_to(root):
+            owner = service.resolve(start_path=source.parent)
+            if owner.subject_project_id != context.subject_project_id:
+                raise click.ClickException("输入和输出属于不同工程，请在来源工程内导出。")
+        if target.exists() and (not target.is_file() or target.samefile(source) or target.stat().st_nlink > 1):
+            raise click.ClickException("请选择独立的输出文件，保留来源文件和已有链接。")
+    except (WorkspaceContextError, ControlRootGuardError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    return target
+
+
 @vartable_group.command(name="convert")
 @click.option(
     "--format",
@@ -457,9 +493,9 @@ def detect_format_command(file_path: str, fmt: str) -> None:
 @click.option(
     "--output",
     "output_path",
-    type=CallerPath(dir_okay=False, resolve_path=True),
+    type=CallerPath(dir_okay=False),
     default=None,
-    help="输出文件路径（默认输出到 stdout）",
+    help="工程内的输出文件路径（默认输出到 stdout）",
 )
 @click.argument("file_path", type=CallerPath(exists=True, dir_okay=False, resolve_path=True))
 @click.pass_context
@@ -482,8 +518,6 @@ def convert_command(
     auto-pm vartable convert path/to/file.scl --output-format yaml --output out.yaml
     auto-pm vartable convert path/to/program_blocks.yml --output-format json
     """
-    if output_path:  # without --output the result goes to stdout and nothing is written
-        require_runtime_identity_for_workspace(ctx)
     result = _parse_with_format(file_path, fmt)
 
     if not result.success:
@@ -504,7 +538,26 @@ def convert_command(
         raise SystemExit(1) from exc
 
     if output_path is not None:
-        Path(output_path).write_text(content, encoding="utf-8")
+        target = _export_target(ctx, Path(file_path), output_path)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+            # Windows chmod only toggles the read-only attribute. The old target keeps
+            # its protection, and the new staging file must remain removable on refusal.
+            if os.name != "nt" and target.exists():
+                temporary.chmod(target.stat().st_mode)
+            temporary.replace(target)
+            temporary = None
+        except OSError as error:
+            raise click.ClickException(f"无法导出变量表：{error}") from error
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as error:
+                    click.echo(f"导出临时文件仍需清理：{temporary}（{error}）", err=True)
         icon = "✅" if _supports_unicode_output() else "[OK]"
         console.print(f"{icon} 已导出到: {escape(output_path)}")
         console.print(f"   格式: [green]{escape(output_fmt)}[/green]")
@@ -549,29 +602,31 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
         console.print(f"[red]错误: {escape(str(exc))}[/red]")
         raise SystemExit(1) from exc
 
+    success_count = sum(1 for result in results if result.fully_parsed)
+    failure_count = len(results) - success_count
     if output_fmt == "json":
         payload = {
             "dir_path": dir_path,
             "recursive": recursive,
             "total_files": len(results),
-            "success_count": sum(1 for r in results if r.success),
-            "failure_count": sum(1 for r in results if not r.success),
-            "results": [r.to_dict() for r in results],
+            "success_count": success_count,
+            "failure_count": failure_count,
+            "results": [_validation_payload(r, r.source_path) for r in results],
         }
         click.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        if failure_count or not results:
+            raise SystemExit(1)
         return
 
     # 表格输出
     icon = "✅" if _supports_unicode_output() else "[OK]"
-    success_count = sum(1 for r in results if r.success)
-    failure_count = len(results) - success_count
     console.print(f"{icon} 批量解析完成: {len(results)} 个文件（成功 {success_count} / 失败 {failure_count}）")
     console.print(f"   目录: {escape(dir_path)}")
     console.print(f"   递归: {'是' if recursive else '否'}")
 
     if not results:
         console.print("[yellow]   未找到支持的变量表文件[/yellow]")
-        return
+        raise SystemExit(1)
 
     detail_table = Table(title="批量解析结果", expand=True)
     detail_table.add_column("#", style="cyan", justify="right", no_wrap=True)
@@ -583,7 +638,7 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
 
     for idx, result in enumerate(results, start=1):
         # 从 result 提取文件路径和格式信息
-        source_path = ""
+        source_path = result.source_path
         source_format = ""
         if result.var_table is not None:
             source_path = result.var_table.source_path
@@ -595,13 +650,13 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
             source_path = result.channel_table.source_path
             source_format = result.channel_table.source_format
 
-        status = "✅ 成功" if result.success else "❌ 失败"
+        status = "✅ 成功" if result.fully_parsed else "❌ 失败"
         if not _supports_unicode_output():
-            status = "[OK]" if result.success else "[FAIL]"
+            status = "[OK]" if result.fully_parsed else "[FAIL]"
 
         # 仅显示文件名（完整路径太长）
         display_path = Path(source_path).name if source_path else "(未知)"
-        entry_count = str(result.entry_count) if result.success else "-"
+        entry_count = str(result.entry_count) if result.fully_parsed else "-"
         warn_info = ""
         if result.warnings:
             warn_info = f"警告 {result.warning_count}"
@@ -619,3 +674,5 @@ def batch_parse_command(dir_path: str, recursive: bool, output_fmt: str) -> None
 
     wide_console = Console(width=max(console.width, 200))
     wide_console.print(detail_table)
+    if failure_count:
+        raise SystemExit(1)

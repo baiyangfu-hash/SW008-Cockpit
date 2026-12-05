@@ -9,7 +9,7 @@ import fnmatch
 import os
 import re
 import sys
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -57,9 +57,10 @@ class ConstraintChecker:
 
         return report
 
-    def check_file(self, file_path: Path) -> list[Violation]:
+    def check_file(self, file_path: Path, *, constraints: Sequence[Constraint] | None = None) -> list[Violation]:
         """对指定文件匹配所有约束进行针对性检查"""
-        constraints = self._loader.load_all()
+        if constraints is None:
+            constraints = self._loader.load_all()
         violations: list[Violation] = []
 
         rel_path = self._to_relative(file_path)

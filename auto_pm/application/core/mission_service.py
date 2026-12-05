@@ -51,6 +51,13 @@ _TRANSITIONS: dict[MissionState, frozenset[MissionState]] = {
 }
 
 
+def planning_source_fingerprint(decision: DecisionPackageDTO, plan_hash: str) -> str:
+    """Canonical snapshot retained by the Mission when its approved Decision is materialized."""
+    payload = {"decision": decision.to_dict(), "plan_hash": plan_hash}
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class MissionService:
     """Create and advance one explicit, user-authorized Mission at a time."""
 
@@ -213,10 +220,8 @@ class MissionService:
             "required_worktree_mode",
             "declared_dirty_paths",
         }
-        if not isinstance(grant, dict) or set(grant) not in (
-            base_grant_keys,
-            base_grant_keys | {"plan_checklist"},
-        ):
+        optional = {"plan_checklist", "allowed_providers", "prerequisite_work_ids"}
+        if not isinstance(grant, dict) or not base_grant_keys <= grant.keys() <= base_grant_keys | optional:
             raise MissionServiceError("Decision execution_grant schema 不精确")
         try:
             adapter_raw = grant["adapter"]
@@ -257,18 +262,6 @@ class MissionService:
         instant = self._instant()
         if approved_at > instant:
             raise MissionServiceError("Decision approved_at 晚于当前时间，拒绝物化 Mission")
-        source_payload = {
-            "decision": decision.to_dict(),
-            "plan_hash": plan_hash,
-        }
-        source_hash = hashlib.sha256(
-            json.dumps(
-                source_payload,
-                ensure_ascii=False,
-                separators=(",", ":"),
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()
         envelope_hash = hashlib.sha256(
             f"{draft.request_id}\n{decision.decision_id}\n{plan_hash}".encode()
         ).hexdigest()
@@ -284,6 +277,8 @@ class MissionService:
                 allow_execution_branch_changes=True,
                 allowed_execution_adapters=frozenset({adapter}),
                 approved_model=approved_model,
+                allowed_providers=grant.get("allowed_providers", ()),
+                prerequisite_work_ids=grant.get("prerequisite_work_ids", ()),
                 required_worktree_mode=worktree_mode,
                 declared_dirty_paths=declared_dirty_paths,
             ),
@@ -294,7 +289,7 @@ class MissionService:
                 created_at=instant,
                 approved_by=decision.approver,
                 approved_at=approved_at,
-                source_fingerprint=f"sha256:{source_hash}",
+                source_fingerprint=planning_source_fingerprint(decision, plan_hash),
             ),
         )
         return self.create(
@@ -325,6 +320,7 @@ class MissionService:
         root_work_id: str | None,
         idempotency_key: str,
         acceptance_evidence: str = "",
+        focus_pin: str = "",
     ) -> Mission:
         """Apply one legal transition.
 
@@ -354,6 +350,12 @@ class MissionService:
                     "搁着和拿回只能走 park/unpark：它们在同一个事务里记断点、摘牌或发新租约"
                 )
             if new_state is MissionState.ACTIVE:
+                if current.authority.routing.allowed_providers:
+                    from auto_pm.application.core.desk_access import owner_proof
+                    try:
+                        owner_proof(self._store.workspace_root, pin=focus_pin, purpose="desk-focus", subject=mission_id)
+                    except RuntimeError as error:
+                        raise MissionServiceError(str(error)) from error
                 self._assert_no_other_active(current)
             self._assert_authority_is_current(
                 current.authority,

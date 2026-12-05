@@ -1,7 +1,5 @@
-// Read-only four-column board of one project's cards (TD-071 card 4): 在干 / 等你 / 搁着 / 已关.
-// There are no buttons on purpose: putting a card down, picking one back up and switching are done on the
-// command line (pm park / pm unpark / pm switch), and only on the user's word. Internal ids are not rendered.
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import "../theme"
 
@@ -9,10 +7,12 @@ Rectangle {
     id: root
 
     property var board: ({})
+    signal copyDeskRequested(string projectId, string missionId)
+    signal focusRequested(var choice)
 
     readonly property var columns: [
         { key: "active", label: "在干", hint: "同一时刻只有一张" },
-        { key: "waiting", label: "等你", hint: "待批、待开工、待验收或卡住了" },
+        { key: "waiting", label: "待处理", hint: "待批准、开工、验收或处理阻塞" },
         { key: "parked", label: "搁着", hint: "断点已记，等你说拿回哪张" },
         { key: "closed", label: "已关", hint: "最近的几张" }
     ]
@@ -105,6 +105,15 @@ Rectangle {
                                 anchors.fill: parent
                                 anchors.margins: Theme.spacingSm
                                 spacing: 2
+                                Button {
+                                    objectName: "copyDeskOrder"
+                                    Layout.maximumWidth: cardText.width
+                                    readonly property var providers: (root.board.desk_providers || {})[modelData.mission_id] || []
+                                    visible: providers.length > 0
+                                    text: "复制给 " + providers.join("、")
+                                    Accessible.name: text + "，" + modelData.title
+                                    onClicked: root.copyDeskRequested(root.board.project_id, modelData.mission_id)
+                                }
                                 Text {
                                     text: modelData.title
                                     color: Theme.textPrimary
@@ -126,6 +135,23 @@ Rectangle {
                                     font.pixelSize: Theme.fontSizeXs
                                     wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
+                                }
+                                Button {
+                                    objectName: "focusManualTicketButton"
+                                    visible: modelData.can_focus === true
+                                    text: "选为当前任务"
+                                    onClicked: {
+                                        var prior = root.board.active[0]
+                                        root.focusRequested({
+                                            project: root.board.project_id,
+                                            target: modelData.mission_id,
+                                            targetTitle: modelData.title,
+                                            targetVersion: modelData.version,
+                                            prior: prior ? prior.mission_id : "",
+                                            priorVersion: prior ? prior.version : 0,
+                                            priorTitle: prior ? prior.title : ""
+                                        })
+                                    }
                                 }
                             }
                         }

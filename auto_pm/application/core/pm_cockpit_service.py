@@ -11,9 +11,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
+from auto_pm.application.core.local_project_registration import local_children
 from auto_pm.application.core.mission_admission import admission_verdict
+from auto_pm.application.core.mission_switch_service import MissionSwitchError, MissionSwitchService
+from auto_pm.application.core.personal_project import personal_project_mapping
 from auto_pm.application.core.pm_closure_service import (
     ClosureCompletionState,
     PmClosureError,
@@ -42,7 +45,11 @@ from auto_pm.contracts.mission import (
     MissionBoard,
     MissionState,
 )
-from auto_pm.contracts.planning_workflow import PlanningWorkflowItem, StartClaimReview
+from auto_pm.contracts.planning_workflow import (
+    HumanProofReadiness,
+    PlanningWorkflowItem,
+    StartClaimReview,
+)
 from auto_pm.contracts.pm_cockpit import (
     CockpitUserAction,
     PmCockpitActivity,
@@ -64,6 +71,7 @@ from auto_pm.contracts.pm_cockpit import (
 from auto_pm.contracts.pm_facade import PlanningApprovalResult, PmConfirmationCard, PmRunOutcome
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping, WorkspaceRegistry
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
 
@@ -114,8 +122,7 @@ class _ProjectFacts:
 
 _EXPECTED_CAPABILITIES = {"PARK": "SUPPORTED", "RESUME_PARKED": "SUPPORTED", "PREEMPT": "UNSUPPORTED"}
 _CAPABILITY_DECLARED = (
-    "挂起与拿回：支持，只在命令行做（pm park / pm unpark / pm switch），拿回哪张只听用户的；"
-    "运行中插队：不支持（能力查询 runtime-capabilities.v2）。驾驶舱只显示四栏，不提供切换按钮。"
+    "已批准的手动工单可由负责人选为当前任务。搁着的任务支持按断点拿回（pm unpark）；运行中不自动插队。"
 )
 _BOARD_CLOSED_SHOWN = 5
 _CAPABILITY_UNVERIFIED = "挂起与插队的能力查询未能确认；为安全起见这些操作保持停用，驾驶舱不会假装挂起。"
@@ -162,8 +169,9 @@ class PmCockpitService:
 
     def snapshot(self) -> PmCockpitSnapshot:
         """Return the default screen's complete status without initializing any persistence."""
+        notices: list[str] = []
         try:
-            mappings = self._mappings()
+            mappings = self._mappings(notices)
         except PmCockpitError as error:
             return PmCockpitSnapshot(projects=(), notices=(str(error),))
 
@@ -173,18 +181,25 @@ class PmCockpitService:
         pending: list[PmCockpitPendingScopeCard] = []
         planning: list[PlanningWorkflowItem] = []
         boards: list[PmCockpitMissionBoard] = []
-        notices: list[str] = [store_note] if store_note else []
+        if store_note:
+            notices.append(store_note)
+        proof = ApprovalProofService(self._control_root).cockpit_readiness()
+        if proof.status == "BLOCKED":
+            notices.append(proof.reason)
         for mapping in mappings:
             if store_note:
                 cards.append(self._unavailable_card(mapping, store_note))
                 continue
             try:
                 facts = self._snapshot_facts(mapping.project_id)
-                cards.append(self._card(mapping, facts))
+                project_pending = self._pending_cards(mapping, facts, notices, proof)
+                pending.extend(project_pending)
+                cards.append(self._card(mapping, facts, proof, project_pending))
                 activities.extend(self._activities(mapping.project_id, facts))
-                pending.extend(self._pending_cards(mapping, facts, notices))
                 try:
-                    planning.extend(self._store.list_planning_workflow(mapping.project_id))
+                    planning.extend(
+                        item.with_readiness(proof) for item in self._store.list_planning_workflow(mapping.project_id)
+                    )
                 except (ContinuityStoreError, sqlite3.Error, OSError, ValueError):
                     notices.append(f"{mapping.project_id}: 规划进度无法安全读取。")
                 boards.append(
@@ -193,6 +208,7 @@ class PmCockpitService:
                         self._store.list_missions_by_board(
                             mapping.project_id, closed_limit=_BOARD_CLOSED_SHOWN
                         ),
+                        proof,
                     )
                 )
             except (ContinuityStoreError, sqlite3.Error, OSError, ValueError) as error:
@@ -209,14 +225,45 @@ class PmCockpitService:
             notices=tuple(dict.fromkeys(notices)),
         )
 
-    def _board(self, mapping: WorkspaceProjectMapping, board: MissionBoard) -> PmCockpitMissionBoard:
+    def _board(
+        self, mapping: WorkspaceProjectMapping, board: MissionBoard, proof: HumanProofReadiness
+    ) -> PmCockpitMissionBoard:
         """The four columns, read-only (TD-071 card 4): who is in hand, who waits for you, who is put down and why."""
 
         now = self._now()
 
+        focus_problem = ""
+        if any(m.authority.routing.allowed_providers and m.state is MissionState.AWAITING_APPROVAL for m in board.waiting):
+            if self._capability_notice() != _CAPABILITY_DECLARED:
+                focus_problem = _CAPABILITY_UNVERIFIED
+            else:
+                try:
+                    ApprovalProofService(self._control_root).committed_studio_owner()
+                except ApprovalProofError as error:
+                    focus_problem = str(error)
+
         def plain(mission: Mission) -> PmCockpitBoardCard:
+            providers = mission.authority.routing.allowed_providers
+            label = self._milestone(mission)
+            note = ""
+            can_focus = False
+            if providers and mission.state is MissionState.AWAITING_APPROVAL:
+                label = "已批准，待选择当前任务"
+                problem = focus_problem
+                if not mission.authority.valid_from <= now < mission.authority.expires_at:
+                    problem = "任务授权不在有效期内，请先核对授权。"
+                if len(board.active) > 1:
+                    problem = "当前有多个在办任务，请先核对工作室记录。"
+                can_focus = not problem
+                note = problem or "授权主办：" + "、".join(providers)
+            elif providers and mission.state is MissionState.ACTIVE:
+                label = "当前任务"
+                note = "授权主办：" + "、".join(providers)
+            elif proof.status == "BLOCKED" and mission.state is MissionState.ACCEPTANCE_PENDING:
+                label = "终验签署暂不可用，待环境维护者处理"
             return PmCockpitBoardCard(
-                mission_id=mission.mission_id, title=mission.title, state_label=self._milestone(mission)
+                mission_id=mission.mission_id, version=mission.version, title=mission.title,
+                state_label=label, note=note, can_focus=can_focus,
             )
 
         parked = []
@@ -243,6 +290,11 @@ class PmCockpitService:
             project_id=mapping.project_id,
             project_name=self._project_name(mapping),
             open_count=board.open_count,
+            desk_providers={
+                m.mission_id: m.authority.routing.allowed_providers
+                for m in (*board.active, *board.waiting, *(row.mission for row in board.parked))
+                if m.authority.routing.allowed_providers
+            },
             open_limit=OPEN_MISSION_SOFT_LIMIT,
             active=tuple(plain(mission) for mission in board.active),
             waiting=tuple(plain(mission) for mission in board.waiting),
@@ -250,6 +302,36 @@ class PmCockpitService:
             closed=tuple(plain(mission) for mission in shown_closed),
             closed_hidden=len(board.closed) - len(shown_closed) + board.closed_hidden,
         )
+
+    def focus_manual_ticket(
+        self, project_id: str, mission_id: str, version: int, active_id: str, active_version: int,
+        summary: str, pin: str,
+    ) -> str:
+        """Bind the operator's choice to both cards they actually saw; the action creates no Run."""
+        self._mapping(project_id)
+        switcher = MissionSwitchService(self._control_root, store=self._store, now=self._now)
+        try:
+            board = switcher.board(project_id)
+            target = next((m for m in board.waiting if m.mission_id == mission_id), None)
+            if target is None or target.state is not MissionState.AWAITING_APPROVAL or not target.authority.routing.allowed_providers:
+                raise PmCockpitError("所选工单不再等待负责人切换，请刷新。")
+            if not target.authority.valid_from <= self._now() < target.authority.expires_at:
+                raise PmCockpitError("任务授权不在有效期内，请先核对授权。")
+            if len(board.active) > 1:
+                raise PmCockpitError("当前有多个在办任务，请先核对工作室记录。")
+            if self._capability_notice() != _CAPABILITY_DECLARED:
+                raise PmCockpitError(_CAPABILITY_UNVERIFIED)
+            if active_id and not summary.strip():
+                raise PmCockpitError("请记录当前任务的断点，方便回来接着做。")
+            outcome = switcher.switch(
+                project_id=project_id, to_mission_id=mission_id,
+                reason=f"负责人选择工单 {mission_id}", summary=summary, as_owner="",
+                approval_evidence_ref="", approval_pin=pin, expected_target_version=version,
+                expected_active=(active_id, active_version),
+            )
+        except MissionSwitchError as error:
+            raise PmCockpitError(str(error)) from error
+        return outcome.note
 
     @staticmethod
     def _capability_notice() -> str:
@@ -487,9 +569,19 @@ class PmCockpitService:
             message=_PENDING_SYNC_MESSAGE,
         ), receipt.pending_reason or ""
 
-    def _mappings(self) -> tuple[WorkspaceProjectMapping, ...]:
+    def _mappings(self, notices: list[str] | None = None) -> tuple[WorkspaceProjectMapping, ...]:
         self._require_workspace_path(self._registry_path)
         if not self._registry_path.is_file():
+            if self._registry_path == self._control_root / self._REGISTRY_RELATIVE_PATH:
+                try:
+                    local = personal_project_mapping(self._control_root)
+                    if local is not None:
+                        slot = personal_state_root(self._control_root)
+                        if slot is None:
+                            raise PmCockpitError("个人工作空间登记已改变。")
+                        return (local, *local_children(self._control_root, slot, notices))
+                except (OSError, ValueError, RuntimeError) as error:
+                    raise PmCockpitError(str(error)) from error
             raise PmCockpitError("工作空间项目清单不存在，驾驶舱已保持只读并停止加载。")
         try:
             registry = WorkspaceRegistry.model_validate_json(
@@ -500,13 +592,15 @@ class PmCockpitService:
         return registry.projects
 
     def _mapping(self, project_id: str) -> WorkspaceProjectMapping:
-        for mapping in self._mappings():
+        notices: list[str] = []
+        for mapping in self._mappings(notices):
             if mapping.project_id == project_id:
                 return mapping
-        raise PmCockpitError("该项目不在工作空间项目清单中，无法显示未经登记的状态。")
+        reason = next((notice for notice in notices if notice.startswith(f"本地工程 {project_id}：")), "")
+        raise PmCockpitError(reason or "该项目不在工作空间项目清单中，无法显示未经登记的状态。")
 
     def _store_note(self) -> str:
-        if not self._store.db_path.is_file():
+        if not self._store.ledger_exists():
             return "尚未建立连续性记录；驾驶舱仅显示项目清单，未创建任何数据。"
         return ""
 
@@ -581,9 +675,26 @@ class PmCockpitService:
         )
 
     def _card(
-        self, mapping: WorkspaceProjectMapping, facts: _ProjectFacts
+        self, mapping: WorkspaceProjectMapping, facts: _ProjectFacts, proof: HumanProofReadiness,
+        pending: tuple[PmCockpitPendingScopeCard, ...],
     ) -> PmCockpitProjectCard:
         mission = self._primary_mission(facts.missions)
+        if mission is None and pending:
+            blocked = not any(card.can_approve for card in pending)
+            return PmCockpitProjectCard(
+                project_id=mapping.project_id,
+                project_name=self._project_name(mapping),
+                mission=pending[0].objective if len(pending) == 1 else f"已提交 {len(pending)} 份范围",
+                milestone="范围审查",
+                progress="范围已保存",
+                blocked=blocked,
+                verification="等待范围确认后执行",
+                risk="待核验审批条件" if blocked else "待审阅范围",
+                current_owner="环境维护者" if proof.status == "BLOCKED" else "审批人",
+                next_user_action=pending[0].approve_blocked_reason if blocked else "请在范围卡审阅并确认",
+                needs_policy_repair=proof.status == "BLOCKED",
+            )
+
         work = self._primary_work(mission, facts.works)
         blocked = self._is_blocked(mission, work, facts.runs_by_work)
         action, next_action = self._next_action(mission, blocked)
@@ -594,31 +705,54 @@ class PmCockpitService:
             action, next_action = CockpitUserAction.REVIEW_ESCALATION, claim_review.reason
             blocked = True
         acceptance_pin_required = False
+        repair_acceptance = action is CockpitUserAction.CONFIRM_ACCEPTANCE and proof.status == "BLOCKED"
         if action is CockpitUserAction.CONFIRM_ACCEPTANCE:
-            proof = ApprovalProofService(self._control_root).cockpit_readiness()
             if proof.status == "BLOCKED":
                 action, next_action = CockpitUserAction.NONE, proof.reason
                 blocked = True
-            elif proof.status == "PIN_REQUIRED":
-                acceptance_pin_required = True
-                next_action = "本人输入口令，确认最终验收"
+            else:
+                currency, reason = self._evidence_currency(mission)
+                if currency is not PmCockpitEvidenceCurrency.CURRENT:
+                    action, next_action = CockpitUserAction.REVIEW_ESCALATION, reason
+                    blocked = True
+                elif proof.status == "PIN_REQUIRED":
+                    acceptance_pin_required = True
+                    next_action = "本人输入口令，确认最终验收"
+        if repair_acceptance:
+            milestone, progress = "最终验收", "终验签署暂不可用"
+            verification = "验证记录已保存"
+            risk, owner = "审批条件待维护者核实", "环境维护者"
+        else:
+            milestone = self._milestone(mission)
+            progress = "启动待核对" if review_start else self._progress(
+                mission, work, facts.runs_by_work, facts.started_run_ids
+            )
+            verification = self._verification(mission, work, facts.runs_by_work)
+            risk = self._risk(mission, blocked)
+            owner = work.owner if work else "驾驶舱待命"
+        if mission and mission.authority.routing.allowed_providers:
+            if mission.state is MissionState.AWAITING_APPROVAL:
+                milestone, progress = "任务选择", "已批准，待选择"
+            elif mission.state is MissionState.ACTIVE and focused_run is None:
+                milestone, progress = "等待领取", "已选为当前任务"
+                owner = "、".join(mission.authority.routing.allowed_providers)
+                next_action = f"等待 {owner} 领取"
         completion_state, completion_note = self._completion(mission)
         return PmCockpitProjectCard(
             project_id=mapping.project_id,
             project_name=self._project_name(mapping),
             mission=mission.title if mission else "暂无进行中的需求",
             mission_id=mission.mission_id if mission else "",
-            milestone=self._milestone(mission),
-            progress="启动待核对" if review_start else self._progress(
-                mission, work, facts.runs_by_work, facts.started_run_ids
-            ),
+            milestone=milestone,
+            progress=progress,
             blocked=blocked,
-            verification=self._verification(mission, work, facts.runs_by_work),
-            risk=self._risk(mission, blocked),
-            current_owner=work.owner if work else "驾驶舱待命",
+            verification=verification,
+            risk=risk,
+            current_owner=owner,
             next_user_action=next_action,
             user_action=action,
             acceptance_pin_required=acceptance_pin_required,
+            needs_policy_repair=repair_acceptance,
             completion_state=completion_state,
             completion_note=completion_note,
         )
@@ -637,6 +771,7 @@ class PmCockpitService:
         mapping: WorkspaceProjectMapping,
         facts: _ProjectFacts,
         notices: list[str],
+        proof: HumanProofReadiness,
     ) -> tuple[PmCockpitPendingScopeCard, ...]:
         """Pending scope cards of one project; an unreadable record never hides the project card."""
 
@@ -647,24 +782,28 @@ class PmCockpitService:
                 f"{mapping.project_id}: 待批准范围卡无法安全读取；驾驶舱没有尝试修复或重建它。"
             )
             return ()
-        proof = ApprovalProofService(self._control_root).cockpit_readiness() if submitted else None
 
-        def blocked_reason(scope_paths: tuple[str, ...]) -> str:
-            if proof is not None and proof.status == "BLOCKED":
+        def blocked_reason(scope_paths: tuple[str, ...], existing_mission_id: str) -> str:
+            if proof.status == "BLOCKED":
                 return proof.reason
-            if not self._approver and (proof is None or proof.status != "PIN_REQUIRED"):
+            if not self._approver and proof.status != "PIN_REQUIRED":
                 return _APPROVER_MISSING_REASON
             # TD-071 card 3: past the soft limit or over an open card's paths, the button stays off and
             # the reason says why; the user's word is given on the command line (pm approve --admission-release-ref).
+            if existing_mission_id:
+                # Continuing this already-admitted Mission never competes with its own scope.
+                return ""
             verdict = admission_verdict(facts.missions, scope_paths)
             return _clip(verdict.reason() + _ADMISSION_RELEASE_HINT) if verdict.needs_user_release else ""
 
         return tuple(
             PmCockpitPendingScopeCard(
+                approval_stage=item.approval_stage,
                 project_id=mapping.project_id,
                 project_name=self._project_name(mapping),
                 request_id=item.card.request_id,
                 plan_hash=item.card.plan_hash,
+                spec_content_sha256=item.card.spec_content_sha256,
                 revision=item.revision,
                 objective=item.objective,
                 acceptance_criteria=item.card.acceptance_criteria,
@@ -672,15 +811,19 @@ class PmCockpitService:
                 risks=item.card.risks,
                 non_goals=item.card.non_goals,
                 executor=(
-                    f"{item.card.execution_grant.adapter.value} · "
+                    "、".join(item.card.execution_grant.allowed_providers)
+                    if item.card.execution_grant.allowed_providers else f"{item.card.execution_grant.adapter.value} · "
                     f"{item.card.execution_grant.approved_model}"
                 ),
+                allowed_providers=item.card.execution_grant.allowed_providers,
+                prerequisite_work_ids=item.card.execution_grant.prerequisite_work_ids,
                 submitted_by=item.submitted_by,
                 submitted_at=item.submitted_at,
                 approver=self._approver,
-                can_approve=not blocked_reason(item.card.scope_paths),
-                approval_pin_required=proof is not None and proof.status == "PIN_REQUIRED",
-                approve_blocked_reason=blocked_reason(item.card.scope_paths),
+                can_approve=not blocked_reason(item.card.scope_paths, item.existing_mission_id),
+                approval_pin_required=proof.status == "PIN_REQUIRED",
+                needs_policy_repair=proof.status == "BLOCKED",
+                approve_blocked_reason=blocked_reason(item.card.scope_paths, item.existing_mission_id),
             )
             for item in submitted
         )
@@ -859,6 +1002,8 @@ class PmCockpitService:
                 action.REVIEW_ESCALATION,
                 "存在需要您决策的阻塞事项；不会自动重复启动。",
             )
+        if mission.authority.routing.allowed_providers and mission.state is MissionState.AWAITING_APPROVAL:
+            return resume(state.WAITING_FOR_USER, action.NONE, "工单已批准，等待负责人在任务看板选择。")
         if mission.state is MissionState.AWAITING_APPROVAL:
             return resume(
                 state.WAITING_FOR_USER,
@@ -1073,6 +1218,8 @@ class PmCockpitService:
             return CockpitUserAction.REVIEW_ESCALATION, "查看需要您决策的事项"
         if mission is None:
             return CockpitUserAction.NONE, "向 PM 描述您的需求"
+        if mission.authority.routing.allowed_providers and mission.state is MissionState.AWAITING_APPROVAL:
+            return CockpitUserAction.NONE, "请在任务看板选择这张工单"
         if mission.state is MissionState.AWAITING_APPROVAL or PmCockpitService._is_start_ready(mission):
             return CockpitUserAction.CONFIRM_START, "确认开始执行"
         if mission.state is MissionState.ACCEPTANCE_PENDING:
@@ -1084,9 +1231,14 @@ class PmCockpitService:
         return CockpitUserAction.NONE, "向 PM 描述下一项需求"
 
     def _read_set(self) -> tuple[str, ...]:
-        paths = [self._relative(self._registry_path)]
-        if self._store.db_path.is_file():
-            paths.append(self._relative(self._store.db_path))
+        personal = personal_state_root(self._control_root)
+        paths = []
+        if self._registry_path.is_file():
+            paths.append(self._relative(self._registry_path))
+        elif personal is not None:
+            paths.append(str(personal / "identity.json"))
+        if self._store.ledger_exists():
+            paths.append(str(self._store.db_path) if personal else self._relative(self._store.db_path))
         return tuple(paths)
 
     @staticmethod
@@ -1105,8 +1257,9 @@ class PmCockpitService:
             "FAILED": "失败",
         }.get(value, value)
 
-    @staticmethod
-    def _project_name(mapping: WorkspaceProjectMapping) -> str:
+    def _project_name(self, mapping: WorkspaceProjectMapping) -> str:
+        if mapping.project_root == ".":
+            return self._control_root.name
         leaf = Path(mapping.project_root).name
         prefix = f"{mapping.project_id}_"
         return leaf.removeprefix(prefix).replace("_", " ") or mapping.project_id

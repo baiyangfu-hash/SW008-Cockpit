@@ -18,7 +18,9 @@ import os
 import sqlite3
 from pathlib import Path
 
+from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 from auto_pm.infrastructure.db.schema import INDEX_DDL, TABLE_DDL, migrate_schema
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
 
@@ -38,9 +40,11 @@ class DatabaseManager:
     def __init__(self, workspace_root: str) -> None:
         self.workspace_root = os.path.abspath(workspace_root)
         self._reject_db_path_as_root(self.workspace_root)
-        self.db_dir = os.path.join(self.workspace_root, self.DB_DIR)
+        self._personal_root = personal_state_root(self.workspace_root)
+        self.db_dir = os.path.join(self._personal_root or self.workspace_root, self.DB_DIR)
         self.db_path = os.path.join(self.db_dir, self.DB_FILE)
         self._conn: sqlite3.Connection | None = None
+        self._read_only = False
 
     @classmethod
     def _reject_db_path_as_root(cls, workspace_root: str) -> None:
@@ -58,6 +62,11 @@ class DatabaseManager:
 
     def _ensure_dir(self) -> None:
         """确保 DB 目录存在"""
+        if self._personal_root is not None:
+            if personal_state_root(self.workspace_root) != self._personal_root:
+                raise ValueError("工程的个人数据位置已改变，请重新打开工作台。")
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                require_safe_workspace_path(self._personal_root, self.db_path + suffix, label="个人索引")
         Path(self.db_dir).mkdir(parents=True, exist_ok=True)
 
     def get_connection(self) -> sqlite3.Connection:
@@ -66,9 +75,25 @@ class DatabaseManager:
         Returns:
             sqlite3.Connection: 已配置的连接（同一实例多次调用返回同一对象）
         """
+        if self._conn is None or self._read_only:
+            from auto_pm.application.core.studio_state_service import studio_mode
+
+            held = studio_mode(self.workspace_root) != "ACTIVE"
+            if self._conn is not None and not held:
+                self.close()
+            if self._conn is None and held:
+                path = Path(self.db_path)
+                if not path.is_file():
+                    raise RuntimeError("工作室暂停，尚无索引；可直接查看工程文件。")
+                self._ensure_dir()  # Recheck the original personal binding before opening its existing cache.
+                require_safe_workspace_path(Path(self.db_dir).parent, path, label="工程索引")
+                self._conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+                self._conn.row_factory = sqlite3.Row
+                self._read_only = True
         if self._conn is None:
             self._ensure_dir()
             self._conn = sqlite3.connect(self.db_path)
+            self._read_only = False
             self._conn.row_factory = sqlite3.Row  # 行以 dict-like 方式访问
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")

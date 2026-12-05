@@ -31,7 +31,7 @@ import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +46,9 @@ from auto_pm.infrastructure.control_root_guard import (
     is_link_like,
     require_safe_workspace_path,
 )
+from auto_pm.infrastructure.sqlite_compat import require_writer
+from auto_pm.infrastructure.studio_guard import studio_action
+from auto_pm.infrastructure.studio_journal import set_current_backup
 
 BACKUP_RELATIVE_DIR = Path(".auto-pm") / "backups" / "continuity"
 MANIFEST_SCHEMA = "continuity-backup.v1"
@@ -191,7 +194,7 @@ def inspect_connection(conn: sqlite3.Connection, path: Path, sha256: str, size: 
         versions = tuple(sorted({str(row[0]) for row in conn.execute("SELECT schema_version FROM schema_meta")}))
     except sqlite3.DatabaseError:
         findings.append("缺少 schema_meta，不是连续性账本")
-    if versions and not set(versions).issubset(_KNOWN_SCHEMA_VERSIONS):
+    if len(versions) > 1 or (versions and not set(versions).issubset(_KNOWN_SCHEMA_VERSIONS)):
         findings.append(f"账本版本不被本工具识别：{', '.join(versions)}")
     elif not versions and not findings:
         findings.append("schema_meta 为空，不是已初始化的连续性账本")
@@ -271,10 +274,12 @@ class ContinuityBackupService(ContinuityStore):
 
     def __init__(self, workspace_root: str | Path, backup_dir: str | Path | None = None) -> None:
         super().__init__(workspace_root)
-        selected = Path(backup_dir) if backup_dir is not None else self.workspace_root / BACKUP_RELATIVE_DIR
+        backup_root = self._personal_root or self.workspace_root
+        self._record_studio_backup = backup_dir is None
+        selected = Path(backup_dir) if backup_dir is not None else backup_root / BACKUP_RELATIVE_DIR
         try:
             self.backup_dir = require_safe_workspace_path(
-                self.workspace_root, selected, label="Continuity backup directory"
+                backup_root, selected, label="Continuity backup directory"
             )
         except ControlRootGuardError as error:
             raise ContinuityBackupError(str(error)) from error
@@ -283,8 +288,31 @@ class ContinuityBackupService(ContinuityStore):
     def backup(self, *, keep: int | None = None, now: datetime | None = None) -> tuple[Path, LedgerReport]:
         """Take a consistent online copy of the live ledger, verify it, then publish it atomically."""
 
+        # Export staging copies can be redacted or removed. They are never recovery sources.
+        if not self._record_studio_backup:
+            return self._verified_backup(keep=keep, now=now)
+        from auto_pm.application.core.studio_state_service import StudioStateError, studio_backup
+
+        try:
+            with studio_backup(self.workspace_root) as record:
+                path, report = self._verified_backup(keep=keep, now=now)
+                record(report)
+                return path, report
+        except StudioStateError as error:
+            raise ContinuityBackupError(str(error)) from error
+
+    def backup_before_migration(self, db_path: Path) -> None:
+        """The caller holds BEGIN IMMEDIATE. A separate reader sees its last committed, WAL-inclusive state."""
+        if db_path != self._validated_db_path():
+            raise ContinuityBackupError("升级前备份与当前账本身份不符")
+        with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=5)) as source:
+            self._verified_backup(keep=None, now=None, locked_source=source)
+
+    def _verified_backup(
+        self, *, keep: int | None, now: datetime | None, locked_source: sqlite3.Connection | None = None,
+    ) -> tuple[Path, LedgerReport]:
         self._require_control_root()
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在，无可备份: {self.db_path}")
         if keep is not None and keep < 1:
             raise ContinuityBackupError("--keep 至少为 1")
@@ -293,7 +321,8 @@ class ContinuityBackupService(ContinuityStore):
         stamp = taken_at.strftime("%Y%m%dT%H%M%SZ")
         partial = self.backup_dir / f".partial-{stamp}-{os.getpid()}.db"
         try:
-            with self._read_connection() as source, closing(sqlite3.connect(partial)) as target:
+            read = self._read_connection() if locked_source is None else nullcontext(locked_source)
+            with read as source, closing(sqlite3.connect(partial)) as target:
                 source.backup(target)
                 target.execute("PRAGMA journal_mode=DELETE").fetchone()
             _fsync(partial)
@@ -355,13 +384,14 @@ class ContinuityBackupService(ContinuityStore):
     def verify_live(self) -> LedgerReport:
         """Verify the live ledger through the store's strict read snapshot (the live file is only read)."""
 
-        if not self.db_path.is_file():
+        if not self.ledger_exists():
             raise ContinuityBackupError(f"账本不存在: {self.db_path}")
         with self._read_connection() as conn:
             # integrity_check inside the snapshot transaction sees the WAL-merged state.
             return inspect_connection(conn, self.db_path, "", self.db_path.stat().st_size)
 
     # ---------------------------------------------------------------- restore
+    @studio_action(lambda self: self.workspace_root, ContinuityBackupError)
     def restore(self, backup: str | Path, *, now: datetime | None = None) -> RestoreResult:
         """Replace the live ledger with a verified backup; the replaced files are moved aside, never deleted."""
 
@@ -371,6 +401,7 @@ class ContinuityBackupService(ContinuityStore):
         if not report.ok:
             raise ContinuityBackupError("备份未通过校验，拒绝恢复：" + "；".join(report.findings))
         db_path = self._validated_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
         stamp = (now or self._utc_now()).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
         staged = db_path.with_name(f"{db_path.name}.restoring")
         staged.unlink(missing_ok=True)
@@ -381,7 +412,10 @@ class ContinuityBackupService(ContinuityStore):
             raise ContinuityBackupError("备份复制到账本目录时内容发生变化，已放弃恢复")
         replaced_dir: Path | None = None
         try:
+            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
+                require_writer(copy, ContinuityBackupError)
             with self._exclusive_quiesce(db_path):
+                set_current_backup(db_path.parent, "")
                 replaced_dir = self._move_aside(db_path, stamp)
                 os.replace(staged, db_path)
         finally:
@@ -395,6 +429,7 @@ class ContinuityBackupService(ContinuityStore):
                 "恢复后复查与备份不一致；原账本保存在 "
                 f"{replaced_dir or '（原来就没有账本）'}：" + "；".join(restored.findings)
             )
+        self._mark_ledger_established()
         return RestoreResult(source, restored, replaced_dir)
 
     @staticmethod
@@ -414,6 +449,10 @@ class ContinuityBackupService(ContinuityStore):
             with closing(sqlite3.connect(db_path, timeout=0.5, isolation_level=None)) as conn:
                 conn.execute("PRAGMA locking_mode=EXCLUSIVE")
                 conn.execute("BEGIN EXCLUSIVE")
+                require_writer(conn, ContinuityBackupError)
+                versions = ContinuityStore._schema_versions(conn)
+                if len(versions) > 1 or not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
+                    raise ContinuityBackupError("原账本格式较新，请使用兼容版本核对并恢复。")
                 conn.execute("COMMIT")
                 busy, _log, _done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
                 if int(busy) != 0:

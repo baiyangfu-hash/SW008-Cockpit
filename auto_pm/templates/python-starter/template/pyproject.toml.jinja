@@ -1,0 +1,4 @@
+[project]
+name = {{ project_id | lower | tojson }}
+version = {{ version | lower | replace("v", "") | tojson }}
+requires-python = ">=3.11"

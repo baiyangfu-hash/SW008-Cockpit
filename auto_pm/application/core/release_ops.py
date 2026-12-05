@@ -35,6 +35,7 @@ from auto_pm.application.core.release_deploy_check import (
     exact_tree_ok,
     release_id_for,
 )
+from auto_pm.infrastructure.studio_guard import studio_write
 
 POINTERS = ("previous_release.json", "active_release.json")  # the order they are written in
 BACKUP_FILES = ("active_release.json", "previous_release.json", "deployment_manifest.json")
@@ -111,6 +112,11 @@ def _load_builder(repo: Path, commit: str, workdir: Path) -> Any:
 
 def build(root: Path, repo: Path, commit_spec: str) -> dict[str, Any]:
     """Install ``releases/<id>`` and its manifest entry from ``commit_spec``; on any failure leave no folder and the old manifest."""
+    with studio_write(root, "release_build", ReleaseOpsError):
+        return _build(root, repo, commit_spec)
+
+
+def _build(root: Path, repo: Path, commit_spec: str) -> dict[str, Any]:
 
     container = container_of(root)
     manifest_path = container / "deployment_manifest.json"
@@ -167,6 +173,11 @@ def _identity_matches(identity: dict[str, Any], release_id: str) -> bool:
 
 def switch(root: Path, new: str, old: str, backup: Path, identity: Identity) -> dict[str, Any]:
     """Back up both pointers and the manifest, then ``previous := old``, ``active := new``; refuse unless everything checks out first."""
+    with studio_write(root, "release_switch", ReleaseOpsError):
+        return _switch(root, new, old, backup, identity)
+
+
+def _switch(root: Path, new: str, old: str, backup: Path, identity: Identity) -> dict[str, Any]:
 
     container = container_of(root)
     if pointer_release(container, "active_release.json") != old:
@@ -232,6 +243,11 @@ def _check_backup_sums(backup: Path) -> None:
 
 def rollback(root: Path, backup: Path, identity: Identity) -> dict[str, Any]:
     """Restore both pointers from ``backup`` (after its checksum check).  The manifest and the database stay as they are."""
+    with studio_write(root, "release_rollback", ReleaseOpsError):
+        return _rollback(root, backup, identity)
+
+
+def _rollback(root: Path, backup: Path, identity: Identity) -> dict[str, Any]:
 
     container = container_of(root)
     backup = Path(backup)

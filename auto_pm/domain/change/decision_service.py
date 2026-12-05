@@ -36,6 +36,9 @@ from auto_pm.infrastructure.control_root_guard import (
     require_control_root,
     require_safe_workspace_path,
 )
+from auto_pm.infrastructure.personal_planning import personal_project_cabinet
+from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 from auto_pm.models import ChangeRequest
 from auto_pm.models.enums import ChangeStatus
 
@@ -71,9 +74,11 @@ class DecisionNotFoundError(DecisionError):
 class DecisionService:
     """决策包领域服务"""
 
-    def __init__(self, workspace_root: str | Path) -> None:
+    def __init__(self, workspace_root: str | Path, *, planning: bool = False) -> None:
         self.workspace_root = Path(workspace_root).resolve()
-        self.decisions_dir = self.workspace_root / ".auto-pm" / "decisions"
+        self._personal = personal_state_root(self.workspace_root) if planning else None
+        self._record_root = self._personal or self.workspace_root
+        self.decisions_dir = self._record_root / ".auto-pm" / "decisions"
 
     def _generate_decision_id(self) -> str:
         date_str = datetime.now(UTC).strftime("%Y%m%d")
@@ -101,6 +106,8 @@ class DecisionService:
         """Validate externally supplied human approval without creating evidence."""
 
         resolved_approver = approver.strip()
+        if not resolved_approver or resolved_approver != approver:
+            raise DecisionValidationError("planning 批准人必须是规范非空字符串")
         if _PLAN_HASH.fullmatch(plan_hash) is None:
             raise DecisionValidationError("planning plan_hash 必须是 64 位小写 SHA256")
         if not is_user_confirmation(approval_evidence_ref):
@@ -127,10 +134,8 @@ class DecisionService:
                 "required_worktree_mode",
                 "declared_dirty_paths",
             }
-            if set(execution_grant) not in (
-                expected_grant_keys,
-                expected_grant_keys | {"plan_checklist"},
-            ):
+            optional = {"plan_checklist", "allowed_providers", "prerequisite_work_ids"}
+            if not expected_grant_keys <= execution_grant.keys() <= expected_grant_keys | optional:
                 raise DecisionValidationError("planning execution_grant schema 不精确")
             approval = {
                 "schema_version": "planning-approval.v2",
@@ -145,6 +150,7 @@ class DecisionService:
             }
         }
 
+    @studio_action(lambda self: self.workspace_root, DecisionError)
     def create_decision(
         self,
         change_id: str,
@@ -620,11 +626,13 @@ class DecisionService:
         """Read one ordinary planning CHG from its registered canonical project path."""
 
         self._validate_runtime_change_id(change_id)
-        project_root = self._registered_project_root(project_id)
+        project_root = self._registered_project_root(project_id, personal_planning=self._personal is not None)
+        if self._personal is not None:
+            project_root = personal_project_cabinet(self._personal, project_id)
         candidate = self._project_change_candidate(project_root, change_id, label="Planning CHG 真源")
         try:
             path = require_safe_workspace_path(
-                self.workspace_root,
+                self._record_root,
                 candidate,
                 label="Planning CHG 真源",
             )
@@ -638,7 +646,7 @@ class DecisionService:
             source_before.decode("utf-8", errors="strict")
             change = ChgParser().parse(str(path))
             verified_path = require_safe_workspace_path(
-                self.workspace_root,
+                self._record_root,
                 candidate,
                 label="Planning CHG 真源",
             )
@@ -727,7 +735,7 @@ class DecisionService:
         change.sections = sections
         return change
 
-    def _registered_project_root(self, project_id: str) -> Path:
+    def _registered_project_root(self, project_id: str, *, personal_planning: bool = False) -> Path:
         registry_candidate = (
             self.workspace_root / "SYS-2026-001_WorkspaceGovernance" / "workspace_registry.json"
         )
@@ -740,6 +748,19 @@ class DecisionService:
         except ControlRootGuardError as error:
             raise DecisionValidationError(str(error)) from error
         if not registry_path.is_file():
+            # Only the personal planning flow may use the user's explicit checkout selection.
+            # Neither arbitrary runtime CHGs nor missing/damaged team registries obtain authority here.
+            if personal_planning:
+                from auto_pm.application.core.personal_project import personal_project_mapping
+                from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError
+
+                try:
+                    local = personal_project_mapping(self.workspace_root)
+                    if local is not None and local.project_id == project_id:
+                        require_control_root(self.workspace_root)
+                        return self.workspace_root
+                except (OSError, ControlRootGuardError, PersonalWorkspaceError) as error:
+                    raise DecisionValidationError(str(error)) from error
             raise DecisionValidationError("runtime Decision 签发要求 Workspace Registry 真源")
         try:
             identity_before = self._unique_regular_file_identity(
@@ -823,15 +844,17 @@ class DecisionService:
             raise DecisionValidationError(str(error)) from error
 
     def _decision_directory(self) -> Path:
-        runtime_dir = self.workspace_root / ".auto-pm"
+        if self._personal is not None and personal_state_root(self.workspace_root) != self._personal:
+            raise DecisionValidationError("个人工程绑定已变更，请重新打开原工程")
+        runtime_dir = self._record_root / ".auto-pm"
         try:
             require_safe_workspace_path(
-                self.workspace_root,
+                self._record_root,
                 runtime_dir,
                 label="Decision runtime 目录",
             )
             return require_safe_workspace_path(
-                self.workspace_root,
+                self._record_root,
                 self.decisions_dir,
                 label="Decision 目录",
             )
@@ -843,7 +866,7 @@ class DecisionService:
         target = decisions_dir / f"{decision_id}.json"
         try:
             return require_safe_workspace_path(
-                self.workspace_root,
+                self._record_root,
                 target,
                 label="Decision 文件",
             )

@@ -179,20 +179,11 @@ class ReportService:
             raise RuntimeError("未注入 workspace_root，无法生成规范报告")
 
         # 延迟导入避免循环依赖
-        from auto_pm.domain.spec.core.config import DEFAULT_REGISTRY_PATH
         from auto_pm.domain.spec.core.registry import SpecRegistry
 
-        registry = SpecRegistry(Path(self._workspace_root), registry_path=DEFAULT_REGISTRY_PATH)
+        registry = SpecRegistry(Path(self._workspace_root))
         if not registry.load():
-            # 注册表不存在或格式错误时返回空报告
-            log.warning("spec_registry.json 不存在或格式错误: %s", registry.path)
-            return {
-                "total": 0,
-                "found": 0,
-                "missing": 0,
-                "by_stack": {},
-                "missing_codes": [],
-            }
+            raise ValueError(registry.load_error)
 
         by_stack: dict[str, dict[str, Any]] = {}
         total = 0
@@ -209,9 +200,10 @@ class ReportService:
             total += 1
 
             canonical = spec_info.canonical_path or ""
-            file_exists = bool(canonical) and (
-                Path(self._workspace_root) / canonical
-            ).exists()
+            try:
+                file_exists = bool(canonical) and registry.resolve_document(canonical).is_file()
+            except (ValueError, OSError) as error:
+                raise ValueError(f"无法核对规范 {spec_info.spec_id} 的正文：{error}") from error
             if file_exists:
                 found += 1
                 by_stack[domain]["found"] += 1

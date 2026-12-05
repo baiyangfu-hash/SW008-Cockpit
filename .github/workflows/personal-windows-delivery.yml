@@ -1,0 +1,138 @@
+name: Package and verify personal cockpit
+on:
+  workflow_call:
+    inputs:
+      product_commit:
+        type: string
+        required: true
+      wheel_artifact_id:
+        type: string
+        required: true
+      verify_upgrade:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows-desktop:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PRODUCT_COMMIT: ${{ inputs.product_commit }}
+    outputs:
+      kit_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.product_commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Fetch and verify the previous Windows desktop release
+        if: inputs.verify_upgrade
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -X utf8 tests/upgrade_package.py baseline "$env:RUNNER_TEMP/old-kit"
+      - name: Download the exact wheel that passed on Windows
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ inputs.wheel_artifact_id }}
+          path: ${{ runner.temp }}/accepted
+          merge-multiple: true
+      - name: Package accepted wheel and record checksums
+        shell: pwsh
+        run: |
+          ./tests/windows_personal_package.ps1 -Accepted "$env:RUNNER_TEMP/accepted" -Output "$env:RUNNER_TEMP/delivery" -ProductCommit $env:PRODUCT_COMMIT
+      - name: Open actual archived exe in two clean profiles, sharing one file between independent clones
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'delivery'
+          $target = Join-Path $env:RUNNER_TEMP '只读 安装'
+          python -I -m zipfile -e "$out/SW008-Cockpit-Windows-x64.zip" $target
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract portable ZIP' }
+          ./tests/windows_personal_desktop.ps1 -Bundle "$target/SW008-Cockpit-Trial" -Evidence "$out/acceptance"
+      - name: Inspect remote sharing using the installed bundle
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP '只读 安装/SW008-Cockpit-Trial'
+          $python = Join-Path $bundle 'runtime/python.exe'
+          $env:PATH = (Join-Path $bundle 'git/cmd') + ';' + $env:PATH
+          $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP 'sharing')).FullName
+          $result = & $python -I -B -X utf8 tests/installed_personal_sharing_probe.py $scratch
+          if ($LASTEXITCODE -ne 0) { throw 'Installed sharing checks failed' }
+          $null = ($result -join "`n") | ConvertFrom-Json -ErrorAction Stop
+          $result | Set-Content -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/delivery/acceptance/sharing.json"
+          $desk = & $python -I -B -X utf8 tests/installed_desk_launcher.py $scratch
+          if ($LASTEXITCODE -ne 0) { throw 'Portable Agent desk authentication failed' }
+          $desk | Set-Content -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/delivery/acceptance/agent-desk.json"
+      - name: Upgrade two synthetic projects between the actual portable versions
+        if: inputs.verify_upgrade
+        shell: pwsh
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP 'old-kit'
+          $kit = Join-Path $env:RUNNER_TEMP 'delivery'
+          $bundle = Join-Path $env:RUNNER_TEMP '只读 安装/SW008-Cockpit-Trial'
+          $report = Join-Path $kit 'acceptance/upgrade.json'
+          python -I -X utf8 tests/windows_cross_version.py --old-bundle "$old/SW008-Cockpit-Trial" --new-bundle $bundle --old-zip "$old/SW008-Cockpit-Windows-x64.zip" --new-zip "$kit/SW008-Cockpit-Windows-x64.zip" --scratch "$env:RUNNER_TEMP/upgrade" --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'The installed cross-version upgrade did not pass' }
+          python -I -X utf8 tests/windows_upgrade_hooks.py --old-bundle "$old/SW008-Cockpit-Trial" --new-bundle $bundle --scratch "$env:RUNNER_TEMP/hook-upgrade" --report $report
+          if ($LASTEXITCODE -ne 0) { throw 'The original Git hooks did not recover when the previous bundle was moved' }
+          python -I -X utf8 tests/upgrade_package.py bind $old $kit $env:PRODUCT_COMMIT
+          exit $LASTEXITCODE
+      - name: Publish desktop-tested package with evidence
+        uses: actions/upload-artifact@v4
+        id: upload
+        with:
+          name: SW008-Cockpit-Windows-x64-${{ inputs.product_commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+      - name: Retain synthetic diagnostics on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: personal-cockpit-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/delivery/acceptance/
+          if-no-files-found: ignore
+          retention-days: 14
+  read-back-published-package:
+    needs: windows-desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.product_commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-desktop.outputs.kit_id }}
+          path: ${{ runner.temp }}/kit
+          merge-multiple: true
+      - name: Read back downloaded ZIP, exe and wheel against the recorded checks
+        env:
+          PRODUCT_COMMIT: ${{ inputs.product_commit }}
+        run: python3 -I tests/readback_windows_personal.py "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Check the cross-version record against the independently downloaded release candidate
+        if: inputs.verify_upgrade
+        env:
+          PRODUCT_COMMIT: ${{ inputs.product_commit }}
+        run: python3 -I tests/upgrade_package.py readback "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Attach the verified receipts separately for review
+        if: inputs.verify_upgrade
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-upgrade-receipts-${{ inputs.product_commit }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/kit/provenance.json
+            ${{ runner.temp }}/kit/wheel-acceptance.json
+            ${{ runner.temp }}/kit/acceptance/*.json
+          if-no-files-found: error
+          retention-days: 90
