@@ -291,7 +291,7 @@ def main() -> int:
                 # Keep the protection tests outside the checkout so all product imports come from the wheel.
                 protection_tests = trial / "project-data-tests"
                 protection_tests.mkdir()
-                modules = [*(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES]
+                modules = [*(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES, "test_r1_worktree"]
                 for module in modules:
                     test_file = f"{module}.py"
                     (protection_tests / test_file).write_bytes(

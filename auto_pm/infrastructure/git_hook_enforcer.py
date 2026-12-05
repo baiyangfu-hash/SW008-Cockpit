@@ -842,6 +842,7 @@ def _find_change_in_control_root(
     control_root: Path, binding: ProjectBinding, chg_id: str
 ) -> Path | None:
     """从控制根目录中检索项目下的指定变更单文件。"""
+    control_root = control_root.resolve()
     project_root = control_root / binding.relative_root
     target_name = f"{chg_id}.md"
     search_dirs = (
@@ -870,6 +871,7 @@ def _validate_control_root_change_evidence(
     - control_root 下的项目台账必须包含该变更单；
     - 候选工作树中的历史 CHG/台账陈旧或缺失不得造成假失败。
     """
+    control_root = control_root.resolve()
     change_path = _find_change_in_control_root(control_root, binding, chg_id)
     if change_path is None or not change_path.is_file():
         raise StagedSnapshotError(f"控制根缺少关联变更单文件: {chg_id}.md (项目 {binding.project_id})")
