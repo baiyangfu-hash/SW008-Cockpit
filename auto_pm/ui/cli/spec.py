@@ -41,7 +41,7 @@ from auto_pm.domain.spec.services.index_svc import IndexService
 from auto_pm.domain.spec.services.report_svc import ReportService
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_selected_workspace
 
 console = Console()
 
@@ -142,16 +142,19 @@ def _resolve_workspace(workspace: str | None, ctx: click.Context | None = None) 
     return ws
 
 
-def _load_ws_config(config_path: Path | None, workspace: Path) -> WorkspaceConfig | None:
+def _load_ws_config(config_path: Path | None, workspace: Path, *, writing: bool = False) -> WorkspaceConfig | None:
     """加载工作空间配置文件(YAML)。返回 None 表示用默认配置。"""
     if config_path is None:
-        return None
+        return WorkspaceConfig(workspace=workspace, workspace_writes_only=True) if writing else None
     if not config_path.exists():
         console.print(f"[red]错误: 配置文件不存在: {config_path}[/red]")
         raise SystemExit(1)
     cfg = load_config(config_path)
     # 用 -w 指定的 workspace 覆盖 config 中的 workspace(-w 优先)
     cfg.workspace = workspace
+    cfg.workspace_writes_only = writing
+    if writing:
+        cfg.guard_write(cfg.full_registry_path)
     return cfg
 
 
@@ -263,8 +266,8 @@ def cmd_check(
         if config_path is None:
             resolve_spec_vault(ws).guard_write()
         refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-        require_runtime_identity_for_workspace(ctx)
-    ws_config = _load_ws_config(config_path, ws)
+        check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=auto_fix and not dry_run)
 
     resolved_project_root: Path | None = None
     if scope == "project":
@@ -453,8 +456,8 @@ def cmd_index(
     if config_path is None:
         resolve_spec_vault(ws).guard_write()
     refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-    require_runtime_identity_for_workspace(ctx)
-    ws_config = _load_ws_config(config_path, ws)
+    check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=True)
     svc = IndexService(ws, config=ws_config)
     domains = None if domain == "all" else [domain]
     output = svc.run(domains=domains)
@@ -513,8 +516,8 @@ def cmd_frontmatter(
         if config_path is None:
             resolve_spec_vault(ws).guard_write()
         refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-        require_runtime_identity_for_workspace(ctx)
-    ws_config = _load_ws_config(config_path, ws)
+        check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=fix)
     svc = FrontmatterService(ws, config=ws_config)
     items = svc.preview(spec_id=spec_id)
 
@@ -889,8 +892,8 @@ def sync(
     if config_path is None:
         resolve_spec_vault(ws).guard_write()
     refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-    require_runtime_identity_for_workspace(ctx)
-    ws_config = _load_ws_config(Path(config_path) if config_path else None, ws)
+    check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(Path(config_path) if config_path else None, ws, writing=True)
     unicode_output = _supports_unicode_output()
 
     console.print("[bold cyan]==================================================[/bold cyan]")

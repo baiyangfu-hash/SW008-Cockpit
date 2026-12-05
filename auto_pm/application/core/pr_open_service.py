@@ -22,6 +22,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from auto_pm.application.core.agent_worktree_service import (
@@ -108,7 +109,7 @@ class PrOpened:
     pushed: bool
 
 
-def default_gh(args: Sequence[str], stdin: str | None) -> subprocess.CompletedProcess[str]:
+def default_gh(args: Sequence[str], stdin: str | None, *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     gh = find_on_path("gh")
     if gh is None:
         raise PrOpenRefusedError(
@@ -117,6 +118,8 @@ def default_gh(args: Sequence[str], stdin: str | None) -> subprocess.CompletedPr
     try:
         return subprocess.run(
             [gh, *args],
+            cwd=cwd,
+            env={key: value for key, value in os.environ.items() if key != "GH_REPO"} if cwd else None,
             input=stdin,
             capture_output=True,
             text=True,
@@ -158,7 +161,7 @@ class PrOpenService:
     ) -> None:
         self._stations = AgentWorktreeService(control_root, measure_size=False)
         self._root = Path(control_root).resolve()
-        self._gh = gh or default_gh
+        self._gh = gh or partial(default_gh, cwd=self._root)
         self._judge_script = judge_script or self._root / JUDGE_RELATIVE
         self._judge = judge or self._run_judge
         self._sleep = sleep

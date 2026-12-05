@@ -37,7 +37,7 @@ from auto_pm.domain.constraint.guard import FileGuard
 from auto_pm.domain.constraint.loader import ConstraintLoader, ConstraintLoadError
 from auto_pm.domain.constraint.models import Constraint, Violation
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime, checked_workspace_file, project_for_target
 
 console = Console()
 
@@ -215,9 +215,10 @@ def guard_file(ctx: click.Context, file: str) -> None:
 
     FILE: 要守护的文件路径
     """
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     workspace = _resolve_workspace(ctx)
-    fp = Path(file).resolve()
+    fp = checked_workspace_file(ctx, Path(file))
+    project_for_target(ctx, fp)
 
     guard = FileGuard(workspace)
     try:
@@ -279,13 +280,16 @@ def heal_files(
     使用 --dry-run 预览将要修复的内容。
     """
     if not dry_run:
-        require_runtime_identity_for_workspace(ctx)
+        check_workspace_runtime(ctx)
     workspace = _resolve_workspace(ctx)
     guard = FileGuard(workspace)
 
     # ── 单文件模式 ──
     if file_path:
         fp = workspace / file_path
+        if not dry_run:
+            fp = checked_workspace_file(ctx, fp, writable=True)
+            project_for_target(ctx, fp)
         if not fp.is_file():
             console.print(f"[red]文件不存在: {fp}[/red]")
             raise SystemExit(1)
@@ -360,6 +364,9 @@ def heal_files(
             console.print(f"[green]{_icon(True)} 所有 {len(all_files)} 个文件编码正常[/green]")
             return
 
+        owners = {project_for_target(ctx, checked_workspace_file(ctx, fp, writable=True)) for fp in files_to_heal}
+        if len(owners) > 1:
+            raise click.ClickException("匹配了多个工程，请按工程指定修复文件。")
         healed_count = 0
         for fp in files_to_heal:
             result = guard.heal_bom(fp)
