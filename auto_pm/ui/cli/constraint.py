@@ -158,9 +158,6 @@ def check_constraints(
     # ── 单文件模式 ──
     if file_path:
         fp = workspace / file_path
-        if not dry_run:
-            fp = checked_workspace_file(ctx, fp, writable=True)
-            project_for_target(ctx, fp)
         if not fp.is_file():
             console.print(f"[red]文件不存在: {fp}[/red]")
             raise SystemExit(1)
