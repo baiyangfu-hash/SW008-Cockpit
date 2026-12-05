@@ -15,7 +15,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from auto_pm.change.parser import ChgParser
 from auto_pm.domain.secret_patterns import SecretFinding, scan_unified_diff
@@ -136,6 +136,8 @@ class ProjectBinding:
 
     project_id: str
     relative_root: str
+    excluded_roots: tuple[str, ...] = ()
+    legacy_control: bool = False
 
 
 def _normalise_git_path(path: str) -> str:
@@ -478,27 +480,48 @@ def _is_rule_file(path: str) -> bool:
 def is_protected_production_file(path: str) -> bool:
     """FLOW-001“要你点头”那一类的生产代码：仍要绑定已批准的变更单，不能只凭卡号放行。"""
     normalised = path.replace("\\", "/")
-    return any(fnmatch.fnmatchcase(normalised, pattern) for pattern in PROTECTED_PROD_PATTERNS)
+    # PLC sources and the cockpit's own guards keep their protection when the
+    # registered checkout is itself the project (no enclosing monorepo folder).
+    return normalised.lower().endswith((".scl", ".st")) or any(
+        fnmatch.fnmatchcase(normalised, pattern)
+        or (pattern.startswith("*/") and fnmatch.fnmatchcase(normalised, pattern[2:]))
+        for pattern in PROTECTED_PROD_PATTERNS
+    )
 
 
 def _project_bindings(workspace_root: Path, projects: list[object]) -> tuple[ProjectBinding, ...]:
     """将注册项目转成可与 index 相对路径比对的受控根目录。"""
+    from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+
     workspace = workspace_root.resolve()
-    bindings: list[ProjectBinding] = []
-    for project in projects:
-        project_id = str(
-            getattr(project, "project_id", getattr(project, "id", ""))
-        ).strip()
-        project_path = getattr(project, "path", None)
-        if not project_id or not project_path:
+    service = WorkspaceContextService(str(workspace))
+    mappings = service.active_project_mappings()
+    scanned = {
+        (_project_id(project), root.resolve())
+        for project in projects
+        if (root := _project_root(project)) is not None
+    }
+    # A scanned but unregistered nested project is a boundary, never part of
+    # the outer project's approval. Declared paths must agree with their anchors.
+    boundaries = {root for _, root in scanned}
+    boundaries.update((workspace / mapping.project_root).resolve() for mapping in mappings)
+    bindings = []
+    for mapping in mappings:
+        root = (workspace / mapping.project_root).resolve()
+        if (mapping.project_id, root) not in scanned:
             continue
-        try:
-            relative = Path(project_path).resolve().relative_to(workspace)
-        except (OSError, ValueError):
-            continue
-        if not relative.parts:
-            continue
-        bindings.append(ProjectBinding(project_id, _normalise_git_path(relative.as_posix())))
+        root = service.registered_project_path(mapping.project_id)
+        relative = root.relative_to(workspace).as_posix()
+        excluded = tuple(sorted(
+            path.relative_to(workspace).as_posix() for path in boundaries
+            if path.is_relative_to(workspace) and not root.is_relative_to(path)
+        ))
+        legacy = (
+            mapping.project_id == "SW-2026-008"
+            and Path(mapping.runtime_root).as_posix() == PurePosixPath(RELEASE_TREE_PREFIX).parent.as_posix()
+            and (workspace / RELEASE_TREE_PREFIX).is_dir()
+        )
+        bindings.append(ProjectBinding(mapping.project_id, relative, excluded, legacy))
     return tuple(bindings)
 
 
@@ -506,11 +529,7 @@ def _binding_for_staged_file(
     path: str, bindings: tuple[ProjectBinding, ...]
 ) -> ProjectBinding:
     """Resolve one production path to exactly one registered project."""
-    matches = [
-        binding
-        for binding in bindings
-        if path == binding.relative_root or path.startswith(f"{binding.relative_root}/")
-    ]
+    matches = [binding for binding in bindings if _path_is_in_project(path, binding)]
     if len(matches) == 1:
         return matches[0]
     if matches:
@@ -525,7 +544,9 @@ def _binding_for_staged_file(
         control_root_project_id = "SW-2026-008"
     if control_root_project_id:
         control_matches = [
-            binding for binding in bindings if binding.project_id == control_root_project_id
+            binding for binding in bindings
+            if binding.legacy_control and binding.project_id == control_root_project_id
+            and not any(PurePosixPath(path).is_relative_to(other) for other in binding.excluded_roots)
         ]
         if len(control_matches) == 1:
             return control_matches[0]
@@ -675,7 +696,10 @@ def _run_ledger_gate(
 
 
 def _path_is_in_project(path: str, binding: ProjectBinding) -> bool:
-    return path == binding.relative_root or path.startswith(f"{binding.relative_root}/")
+    file = PurePosixPath(path)
+    return file.is_relative_to(binding.relative_root) and not any(
+        file.is_relative_to(other) for other in binding.excluded_roots
+    )
 
 
 def _change_entry(
@@ -701,9 +725,10 @@ def _ledger_entry(snapshot: StagedSnapshot, binding: ProjectBinding) -> StagedIn
         "04_监控/01_变更管理/02_变更记录/01_版本变更台账.md",
         "11_监控/01_变更管理/02_变更记录/01_版本变更台账.md",
     )
-    expected_paths = {f"{binding.relative_root}/{suffix}" for suffix in ledger_suffixes}
+    expected_paths = {(PurePosixPath(binding.relative_root) / suffix).as_posix() for suffix in ledger_suffixes}
     matches = [
-        entry for entry in snapshot.entries if entry.path in expected_paths and not entry.deleted
+        entry for entry in snapshot.entries
+        if entry.path in expected_paths and _path_is_in_project(entry.path, binding) and not entry.deleted
     ]
     if len(matches) != 1:
         raise StagedSnapshotError("暂存快照缺少或重复关联项目台账")
@@ -823,12 +848,13 @@ def _find_change_in_control_root(
         project_root / "04_监控" / "01_变更管理" / "01_变更单",
         project_root / "11_监控" / "01_变更管理" / "01_变更单",
     )
-    for sdir in search_dirs:
-        if sdir.is_dir():
-            for p in sdir.rglob(target_name):
-                if p.is_file():
-                    return p
-    return None
+    matches = [
+        path for directory in search_dirs for path in directory.rglob(target_name)
+        if path.is_file() and _path_is_in_project(path.resolve().relative_to(control_root).as_posix(), binding)
+    ]
+    if len(matches) > 1:
+        raise StagedSnapshotError(f"控制根项目有重复变更单: {chg_id}")
+    return next(iter(matches), None)
 
 
 def _validate_control_root_change_evidence(
@@ -860,8 +886,8 @@ def _validate_control_root_change_evidence(
         )
 
     ledger_path = _project_ledger_file(control_root / binding.relative_root)
-    if ledger_path is None or not ledger_path.is_file():
-        raise StagedSnapshotError(f"控制根缺少项目版本变更台账: {binding.project_id}")
+    if ledger_path is None or not _path_is_in_project(ledger_path.resolve().relative_to(control_root).as_posix(), binding):
+        raise StagedSnapshotError(f"控制根缺少本项目版本变更台账: {binding.project_id}")
 
     try:
         ledger_content = ledger_path.read_text(encoding="utf-8")

@@ -25,7 +25,7 @@ from auto_pm.infrastructure.git_hook_install import (
     project_hooks_directory,
 )
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime
 
 console = Console()
 
@@ -185,7 +185,7 @@ def _installed_launcher() -> str:
 @click.pass_context
 def cmd_install(ctx: click.Context, repair_existing: bool) -> None:
     """安装工作区 Git 提交门禁，保留已有的自定义钩子。"""
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     try:
         hooks_dir = project_hooks_directory(_workspace(ctx))
         launcher = _installed_launcher()

@@ -249,6 +249,27 @@ class WorkspaceContextService:
             raise WorkspaceContextError("维修目标与已登记开发目录不符")
         return path
 
+    def active_project_mappings(self) -> tuple[WorkspaceProjectMapping, ...]:
+        """The original workspace's declared projects, including its verified personal root."""
+        local = self._personal_mapping()
+        if local is not None:
+            return self._local_mappings(local)
+        _, mappings = self._load_registry()
+        return tuple(mapping for mapping in mappings.values() if mapping.status != "deleted")
+
+    def workspace_runtime_conflicts(self) -> tuple[str, ...]:
+        """Roster changes and hook installation belong to the original workspace."""
+        if self._execution_root != self._workspace_root:
+            raise WorkspaceContextError("工作区操作须从原控制根办理，请重新打开登记的工作区。")
+        mappings = self.active_project_mappings()
+        if not mappings:
+            raise WorkspaceContextError("工作区缺少有效工程登记。")
+        conflicts: list[str] = []
+        for mapping in mappings:
+            context = self.resolve(project_id=mapping.project_id, start_path=self._workspace_root)
+            conflicts.extend(f"{mapping.project_id}: {reason}" for reason in context.conflicts)
+        return tuple(conflicts)
+
     def registered_project_ids(self, *, registry_text: str | None = None) -> tuple[str, ...]:
         """Read-only list of the project ids the Workspace Registry declares."""
 

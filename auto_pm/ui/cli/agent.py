@@ -29,11 +29,7 @@ from auto_pm.application.core.agent_registry import (
 from auto_pm.application.core.agent_worktree_service import BUILTIN_ROSTER
 from auto_pm.application.core.lease_handover_service import agent_markers
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import (
-    COCKPIT_PROJECT_ID,
-    require_runtime_identity_for_workspace,
-    warn_runtime_identity,
-)
+from auto_pm.ui.cli.runtime_identity_guard import check_workspace_runtime
 
 
 def _root(ctx: click.Context) -> str:
@@ -68,7 +64,7 @@ def agent_register(ctx: click.Context, name: str, via: str) -> None:
 
     if agent_markers(os.environ):  # 只限用户本人：带任何 agent 标记一律拒（命令层先拦一道，服务层再拦一道）
         _fail(AgentRegistryRefusedError(user_only_refusal("登记新 AI")))
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     try:
         done = AgentRegistryService(_root(ctx)).register(name, via=via)
     except AgentRegistryError as error:
@@ -89,7 +85,7 @@ def agent_unregister(ctx: click.Context, name: str) -> None:
 
     if agent_markers(os.environ):  # 只限用户本人：带任何 agent 标记一律拒（命令层先拦一道，服务层再拦一道）
         _fail(AgentRegistryRefusedError(user_only_refusal("注销 AI")))
-    require_runtime_identity_for_workspace(ctx)
+    check_workspace_runtime(ctx)
     try:
         done = AgentRegistryService(_root(ctx)).unregister(name)
     except AgentRegistryError as error:
@@ -106,7 +102,7 @@ def agent_list(ctx: click.Context, as_json: bool, include_retired: bool) -> None
     """列出名册：内置的五个和本机登记的 AI（只读）"""
 
     # 只读：运行身份有冲突只在 stderr 提醒，不拦（看板只解析 stdout）
-    warn_runtime_identity(ctx, COCKPIT_PROJECT_ID)
+    check_workspace_runtime(ctx, read_only=True)
     try:
         registered = AgentRegistryService(_root(ctx)).list(include_retired=include_retired)
     except AgentRegistryError as error:
