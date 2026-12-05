@@ -72,6 +72,23 @@ def _warn(ctx: click.Context, text: str) -> None:
     ctx.find_root().meta.setdefault(WARNINGS_META_KEY, []).append(text)
 
 
+def check_workspace_runtime(ctx: click.Context, *, read_only: bool = False) -> None:
+    """Check the actual workspace without assuming it contains the cockpit project."""
+    app_ctx: AppContext = ctx.find_root().obj
+    try:
+        conflicts = WorkspaceContextService(
+            str(app_ctx.control_root), execution_root=app_ctx.workspace_root
+        ).workspace_runtime_conflicts()
+    except (WorkspaceContextError, OSError) as error:
+        conflicts = (str(error),)
+    if conflicts:
+        reason = "；".join(conflicts)
+        if read_only:
+            _warn(ctx, f"警告：工作区运行身份无法核对：{reason}")
+        else:
+            raise GuardClickRefusal("G-IDENTITY-WRITE", f"工作区运行身份未通过，已拒绝写入：{reason}")
+
+
 def warn_runtime_identity(ctx: click.Context, project_id: str | Callable[[], str]) -> None:
     """Recovery commands never refuse (they are what repairs a broken runtime); a conflict is reported on stderr and in the JSON receipt.
 
