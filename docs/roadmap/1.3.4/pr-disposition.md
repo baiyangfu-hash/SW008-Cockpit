@@ -4,8 +4,9 @@
 
 ## 当前交接
 
-- #15 是指向 main 的集成草稿。#17（普通工程接入）已获独立复核通过，#18（工位生命周期）交接时以 #17 为代码起点。两个切片 PR 的目标均为 #15 的候选分支。[#17 复核](https://github.com/baiyangfu-hash/SW008-Cockpit/issues/16#issuecomment-7430495531) · [#18 独立提交](https://github.com/baiyangfu-hash/SW008-Cockpit/commit/3d922e66e1634f6f74869526020c07a13be21df7)
-- 建议后续切片沿用这个目标分支。在负责人授权范围内，独立复核通过、Windows 结果覆盖实际代码树、候选没有新冲突时吸收切片。若有冲突或集成树有变化，对最终组合复验。每次登记切片 SHA、候选 SHA 和 Windows 证据。主线合入与正式发布按 R3 单独裁决。
+- #15 是指向 main 的集成草稿。负责人于 2026-12-05 授权将通过独立复核与 Windows 验收的 R1/R2 切片合入 #15 的候选分支。主线合入和正式发布仍由负责人单独决定。历史 PR 关闭按归属另行处置。
+- #17 已于北京时间 10:55 合入候选。切片为 `af2972366f0835db00e058635266273cc067c25a`，候选合并提交为 `312e6b3011656bfe605a3a9aa7829cc22d8ae6dd`，合入后的代码树和 Windows 受测代码树均为 `dedda809e8067aa620c39ee107dd716c452317ce`。[独立复核](https://github.com/baiyangfu-hash/SW008-Cockpit/issues/16#issuecomment-7430495531) · [合并记录](https://github.com/baiyangfu-hash/SW008-Cockpit/pull/17) · [集成候选作业](https://github.com/baiyangfu-hash/SW008-Cockpit/actions/runs/47470355389)
+- #18 直接指向 #15 的候选分支。对照更新后的候选，新增量为一笔提交、五个文件，GitHub 试合并代码树与 #18 实测对象相同。每次合入仍须核对当时的对象、独立复核回执和 Windows 结果。出现冲突或合成代码树有变化时，对最终组合复验。[#18 候选差异](https://github.com/baiyangfu-hash/SW008-Cockpit/compare/312e6b3011656bfe605a3a9aa7829cc22d8ae6dd...3d922e66e1634f6f74869526020c07a13be21df7)
 
 ## 13 张历史 PR
 
