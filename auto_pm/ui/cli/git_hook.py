@@ -20,6 +20,7 @@ from auto_pm.infrastructure.git_hook_enforcer import (
 )
 from auto_pm.infrastructure.git_hook_install import (
     HookInstallError,
+    hook_contents,
     hook_launcher_argv,
     install_owned_hooks,
     project_hooks_directory,
@@ -188,6 +189,18 @@ def cmd_install(ctx: click.Context, repair_existing: bool) -> None:
     check_workspace_runtime(ctx)
     try:
         hooks_dir = project_hooks_directory(_workspace(ctx))
+        if repair_existing:
+            from auto_pm.application.core.project_service import ProjectService
+
+            project = _workspace(ctx)
+            service = ProjectService(str(_control_root(ctx)))
+            if service.is_git_hooks_installed(str(project), include_earlier_portable=True):
+                if hook_contents(hooks_dir / "commit-msg") is not None:
+                    raise HookInstallError("专业 pre-commit 与另一 commit-msg 并存，请核对两者归属，已保留原配置。")
+                raise HookInstallError(
+                    "已识别专业项目提交钩子。请在专业窗口中选择此工程，进入设置的 Git 提交门禁区域核对状态，"
+                    "需要更新时点击“安装门禁”。"
+                )
         launcher = _installed_launcher()
         prefix = f'exec {launcher} -w "$WORKTREE_ROOT" --control-root "$PROJECT_ROOT" git-hook'
         scripts = {

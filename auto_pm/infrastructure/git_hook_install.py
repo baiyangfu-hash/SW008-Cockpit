@@ -37,6 +37,14 @@ def project_hooks_directory(project: Path) -> Path:
     metadata = root / ".git"
     if not metadata.is_dir() or metadata.resolve() != metadata:
         raise HookInstallError(f"请在含 .git 目录的主工作树安装钩子：{root}")
+    configuration = run_git_bounded_strict_text(
+        ["git", "config", "--get", "core.hooksPath"], default_timeout=15,
+        error_cls=HookInstallError, where=root, cwd=root, capture_output=True,
+    )
+    if configuration.returncode == 0:
+        raise HookInstallError("已显式配置 core.hooksPath，请保留团队的钩子目录设置。")
+    if configuration.returncode != 1 or configuration.stderr:
+        raise HookInstallError("无法核对 core.hooksPath，请先检查工程的 Git 配置。")
     result = run_git_bounded_strict_text(
         ["git", "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--git-path", "hooks"],
         default_timeout=15, error_cls=HookInstallError, where=root, cwd=root, capture_output=True,

@@ -406,3 +406,31 @@ def test_r1_legacy_root_alias_requires_registered_release_layout(repo):
         assert _binding_for_staged_file(path, legacy).project_id == "SW-2026-008"
     with pytest.raises(StagedSnapshotError):
         _binding_for_staged_file("other.py", legacy)
+
+
+def test_repair_picker_routes_professional_hook_without_replacing_it(root):
+    open_personal(root)
+    assert ProjectService(str(root)).install_git_hooks(str(root))["success"]
+    path = root / ".git/hooks/pre-commit"
+    original = path.read_bytes()
+    result = workspace_cli(root, "git-hook", "install", "--repair-existing")
+    assert result.exit_code and "专业" in result.output and "设置" in result.output, result.output
+    assert path.read_bytes() == original and not (path.parent / "commit-msg").exists()
+    other = path.parent / "commit-msg"
+    other.write_bytes(b"team check")
+    result = workspace_cli(root, "git-hook", "install", "--repair-existing")
+    assert result.exit_code and "并存" in result.output, result.output
+    assert path.read_bytes() == original and other.read_bytes() == b"team check"
+
+
+@pytest.mark.parametrize("configuration", ["relative", "absolute"])
+def test_explicit_default_looking_hooks_path_is_still_team_configuration(root, configuration):
+    open_personal(root)
+    directory = root / ".git/hooks"
+    configured = ".git/hooks" if configuration == "relative" else directory.as_posix()
+    git(root, "config", "core.hooksPath", configured)
+    result = install(root)
+    assert result.exit_code and "core.hooksPath" in result.output, result.output
+    assert not ProjectService(str(root)).install_git_hooks(str(root))["success"]
+    assert not (directory / "pre-commit").exists() and not (directory / "commit-msg").exists()
+    assert git(root, "config", "--get", "core.hooksPath").stdout.strip() == configured
