@@ -202,6 +202,21 @@ def business_operation(workspace_root: str | Path, operation: str):
     return _operation(workspace_root, operation, ("ACTIVE",))
 
 
+def hook_configuration_operation(workspace_root: str | Path, project: str | Path):
+    """Serialize ordinary hook writes with owner transitions, including abandoned maintenance."""
+    root = Path(workspace_root).resolve()
+    target = Path(project).resolve()
+    authority = _authority_root(root)
+    if target != root:
+        target_authority = _authority_root(target)
+        if authority and target_authority and authority != target_authority:
+            raise StudioStateError("钩子目标属于另一工作室，请从原工程办理。")
+        authority = target_authority or authority
+    # Closing the desktop normally pauses it. Offline upgrades still need to relocate
+    # hooks in that state. A pending repair retains MAINTENANCE in the journal.
+    return _operation(authority or root, "普通钩子配置，请从原工作室接续本人维修", ("ACTIVE", "PAUSED"))
+
+
 def draft_operation(workspace_root: str | Path, operation: str):
     return _operation(workspace_root, operation, ("ACTIVE", "PAUSED"))
 
@@ -533,8 +548,8 @@ def transition(
                             "仅可修复本产品的项目提交钩子，保留团队和第三方配置。"
                         )
                     service = ProjectService(str(root))
-                    result = (service.install_git_hooks(str(project)) if action == "repair-hook"
-                              else service.uninstall_git_hooks(str(project)))
+                    result = (service._install_professional_hook(str(project)) if action == "repair-hook"
+                              else service._uninstall_professional_hook(str(project)))
                     if not result["success"]:
                         raise StudioStateError(result["message"])
                     after = _hook_snapshot(root, project)
