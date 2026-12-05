@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import click
@@ -39,6 +40,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from auto_pm.application.core.workspace_context_service import WorkspaceContextError, WorkspaceContextService
 from auto_pm.domain.vartable.batch_parser import BatchParser
 from auto_pm.domain.vartable.converter import SUPPORTED_OUTPUT_FORMATS, VariableConverter
 from auto_pm.domain.vartable.models import FormatType, ParseResult
@@ -48,8 +50,9 @@ from auto_pm.domain.vartable.parsers.format_detector import (
     list_supported_formats,
 )
 from auto_pm.domain.vartable.utils.encoding import SUPPORTED_ENCODINGS, detect_encoding
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_safe_workspace_path
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.guard_refusal import GuardClickRefusal
 
 console = Console()
 
@@ -446,6 +449,31 @@ def detect_format_command(file_path: str, fmt: str) -> None:
     console.print(f"   格式: [green]{escape(detected.value)}[/green]")
 
 
+def _export_target(ctx: click.Context, source: Path, output: str) -> Path:
+    app = ctx.find_root().obj
+    root = Path(app.control_root).resolve()
+    if Path(app.workspace_root).resolve() != root:
+        raise click.ClickException("请从原控制根打开工程后导出变量表。")
+    try:
+        target = require_safe_workspace_path(root, Path(output).absolute(), label="变量表输出")
+        if any(part.casefold() in {".git", ".auto-pm", "sys-2026-001_workspacegovernance"}
+               for part in target.relative_to(root).parts):
+            raise click.ClickException("输出目标属于工作室管理目录，请选择工程文件。")
+        service = WorkspaceContextService(str(root))
+        context = service.resolve(start_path=target.parent)
+        if context.conflicts:
+            raise GuardClickRefusal("G-IDENTITY-WRITE", "输出工程身份冲突：" + "；".join(context.conflicts))
+        if source.is_relative_to(root):
+            owner = service.resolve(start_path=source.parent)
+            if owner.subject_project_id != context.subject_project_id:
+                raise click.ClickException("输入和输出属于不同工程，请在来源工程内导出。")
+        if target.exists() and (not target.is_file() or target.samefile(source) or target.stat().st_nlink > 1):
+            raise click.ClickException("请选择独立的输出文件，保留来源文件和已有链接。")
+    except (WorkspaceContextError, ControlRootGuardError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    return target
+
+
 @vartable_group.command(name="convert")
 @click.option(
     "--format",
@@ -464,9 +492,9 @@ def detect_format_command(file_path: str, fmt: str) -> None:
 @click.option(
     "--output",
     "output_path",
-    type=CallerPath(dir_okay=False, resolve_path=True),
+    type=CallerPath(dir_okay=False),
     default=None,
-    help="输出文件路径（默认输出到 stdout）",
+    help="工程内的输出文件路径（默认输出到 stdout）",
 )
 @click.argument("file_path", type=CallerPath(exists=True, dir_okay=False, resolve_path=True))
 @click.pass_context
@@ -489,8 +517,6 @@ def convert_command(
     auto-pm vartable convert path/to/file.scl --output-format yaml --output out.yaml
     auto-pm vartable convert path/to/program_blocks.yml --output-format json
     """
-    if output_path:  # without --output the result goes to stdout and nothing is written
-        require_runtime_identity_for_workspace(ctx)
     result = _parse_with_format(file_path, fmt)
 
     if not result.success:
@@ -511,7 +537,20 @@ def convert_command(
         raise SystemExit(1) from exc
 
     if output_path is not None:
-        Path(output_path).write_text(content, encoding="utf-8")
+        target = _export_target(ctx, Path(file_path), output_path)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as stream:
+                temporary = Path(stream.name)
+                stream.write(content)
+            if target.exists():
+                temporary.chmod(target.stat().st_mode)
+            temporary.replace(target)
+        except OSError as error:
+            raise click.ClickException(f"无法导出变量表：{error}") from error
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
         icon = "✅" if _supports_unicode_output() else "[OK]"
         console.print(f"{icon} 已导出到: {escape(output_path)}")
         console.print(f"   格式: [green]{escape(output_fmt)}[/green]")
