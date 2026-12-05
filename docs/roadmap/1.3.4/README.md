@@ -75,3 +75,5 @@ L03 要求维修程序在切换账本前确认独占。2026-12-05 在 Linux 临�
 |---|---|---|
 | #19，Windows 只读目标拒绝覆盖后，暂存文件也可能变成只读 | 实际只读目标的字节与属性保留，目录无新残留，用户能看到原导出失败原因；POSIX 保留既有权限语义 | [#22](https://github.com/baiyangfu-hash/SW008-Cockpit/pull/22) |
 | #20，维修中或暂停待复核时，从普通命令或桌面修复入口改写钩子 | 原维修会话持有期间，普通双钩操作、专业项目安装与卸载均拒绝；有效旧双钩和专业单钩字节保全；本人限定维修仍可操作，普通暂停后升级仍可办理。另验文件写入与进入维修的竞争 | [#21](https://github.com/baiyangfu-hash/SW008-Cockpit/pull/21) |
+
+在最终候选 `7745e72` 上，按 [identity.csv](identity.csv) 所列 19 个直接 A 类函数逐一核对调用：9 个已改用工作区或目标工程校验，10 个仍含旧工具工程身份调用。剩余为 constraint 的 guard/heal 两项、pr open 一项、session 的 archive/view 两项、spec 的 check/index/frontmatter/sync 四项、workflow run 一项。这是源码调用统计；部分命令仅写文件时进入该分支。后续须分别检查实际写入工程、纯预览和错误归属拒绝，保留 B 类旧发布环境的约束。
