@@ -186,7 +186,17 @@ def _installed_launcher() -> str:
 @click.pass_context
 def cmd_install(ctx: click.Context, repair_existing: bool) -> None:
     """安装工作区 Git 提交门禁，保留已有的自定义钩子。"""
+    from auto_pm.application.core.studio_state_service import StudioStateError, hook_configuration_operation
+
     check_workspace_runtime(ctx)
+    try:
+        with hook_configuration_operation(_control_root(ctx), _workspace(ctx)):
+            _install_workspace_hooks(ctx, repair_existing)
+    except StudioStateError as error:
+        raise click.ClickException(str(error)) from error
+
+
+def _install_workspace_hooks(ctx: click.Context, repair_existing: bool) -> None:
     try:
         hooks_dir = project_hooks_directory(_workspace(ctx))
         if repair_existing:

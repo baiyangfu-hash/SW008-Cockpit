@@ -1177,6 +1177,16 @@ class ProjectService:
 
     def install_git_hooks(self, project_path: str) -> dict[str, Any]:
         """Install the existing offline quality checks while preserving a project's custom hooks."""
+        from auto_pm.application.core.studio_state_service import hook_configuration_operation
+
+        try:
+            with hook_configuration_operation(self.workspace_root, project_path):
+                return self._install_professional_hook(project_path)
+        except StudioStateError as error:
+            return {"success": False, "message": str(error)}
+
+    def _install_professional_hook(self, project_path: str) -> dict[str, Any]:
+        """Caller holds the normal studio lock or the scoped owner transition."""
         try:
             directory = project_hooks_directory(Path(project_path))
             install_owned_hooks(
@@ -1190,6 +1200,16 @@ class ProjectService:
 
     def uninstall_git_hooks(self, project_path: str) -> dict[str, Any]:
         """Only remove the exact script installed by this professional project action."""
+        from auto_pm.application.core.studio_state_service import hook_configuration_operation
+
+        try:
+            with hook_configuration_operation(self.workspace_root, project_path):
+                return self._uninstall_professional_hook(project_path)
+        except StudioStateError as error:
+            return {"success": False, "message": str(error)}
+
+    def _uninstall_professional_hook(self, project_path: str) -> dict[str, Any]:
+        """Caller holds the normal studio lock or the scoped owner transition."""
         if not os.path.lexists(Path(project_path) / ".git"):
             return {"success": True, "message": "该项目无独立的 Git 钩子可卸载"}
         try:

@@ -545,3 +545,97 @@ def test_markerless_foreign_journal_never_acquires_local_identity_marker(tmp_pat
             pytest.fail("Foreign studio journal was accepted")
     assert not (candidate / "studio-state-established").exists()
     assert foreign.read_bytes() == original
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["maintenance", "awaiting-review"])
+def test_ordinary_hook_entrypoints_preserve_owner_repair(workspace, held):
+    from auto_pm.application.core.project_service import ProjectService
+    from test_m1_hooks import workspace_cli
+
+    root, _ = workspace
+    service = ProjectService(str(root))
+    assert service.install_git_hooks(str(root))["success"]
+    hooks = root / ".git" / "hooks"
+    professional = (hooks / "pre-commit").read_bytes()
+    enter(workspace, "hooks")
+    if held:
+        action(workspace, "abandon-maintenance")
+    history = studio_history(root)
+    for args in ((), ("--repair-existing",)):
+        result = workspace_cli(root, "git-hook", "install", *args)
+        assert result.exit_code and "接续本人维修" in result.output, result.output
+    for method in (service.install_git_hooks, service.uninstall_git_hooks):
+        result = method(str(root))
+        assert not result["success"] and "接续本人维修" in result["message"]
+    assert (hooks / "pre-commit").read_bytes() == professional and not (hooks / "commit-msg").exists()
+    assert studio_history(root) == history
+    if held:
+        enter(workspace, "hooks")
+    assert action(workspace, "disable-hook")["mode"] == "MAINTENANCE"
+    assert not (hooks / "pre-commit").exists()
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+
+
+def test_paused_desktop_upgrade_keeps_complete_pair_repair_available(workspace):
+    from test_m1_hooks import workspace_cli
+
+    root, _ = workspace
+    assert workspace_cli(root, "git-hook", "install").exit_code == 0
+    assert action(workspace, "pause")["mode"] == "PAUSED"
+    result = workspace_cli(root, "git-hook", "install", "--repair-existing")
+    assert result.exit_code == 0 and "无需修复" in result.output, result.output
+    assert studio_mode(root) == "PAUSED"
+
+
+def test_maintenance_waits_for_hook_publication(workspace, monkeypatch):
+    from auto_pm.application.core import project_service
+
+    root, _ = workspace
+    entered, release = threading.Event(), threading.Event()
+    publish = project_service.install_owned_hooks
+
+    def slow_publish(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+        return publish(*args, **kwargs)
+
+    monkeypatch.setattr(project_service, "install_owned_hooks", slow_publish)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        install = pool.submit(project_service.ProjectService(str(root)).install_git_hooks, str(root))
+        assert entered.wait(10)
+        maintenance = pool.submit(enter, workspace, "hooks")
+        try:
+            with pytest.raises(TimeoutError):
+                maintenance.result(timeout=0.15)
+        finally:
+            release.set()
+        assert install.result(timeout=10)["success"]
+        assert maintenance.result(timeout=10)["mode"] == "MAINTENANCE"
+    assert studio_history(root)[-1]["state"]["maintenance"]["before"]["hooks"]["professional"]
+
+
+def test_complete_previous_workspace_hooks_wait_for_owner_review(workspace, monkeypatch):
+    from auto_pm.ui.cli import git_hook
+    from test_m1_hooks import workspace_cli
+
+    root, _ = workspace
+    old = "C:/Old/runtime/python.exe -I -B -X utf8 C:/Old/trial_cli.py"
+    new = "E:/New/runtime/python.exe -I -B -X utf8 E:/New/trial_cli.py"
+    monkeypatch.setattr(git_hook, "_installed_launcher", lambda: old)
+    assert workspace_cli(root, "git-hook", "install").exit_code == 0
+    paths = [root / ".git/hooks" / name for name in ("pre-commit", "commit-msg")]
+    before = [path.read_bytes() for path in paths]
+    assert all(old.encode() in contents for contents in before)
+    enter(workspace, "hooks")
+    monkeypatch.setattr(git_hook, "_installed_launcher", lambda: new)
+    for held in (False, True):
+        if held:
+            action(workspace, "abandon-maintenance")
+        for args in ((), ("--repair-existing",)):
+            result = workspace_cli(root, "git-hook", "install", *args)
+            assert result.exit_code and "接续本人维修" in result.output, result.output
+            assert [p.read_bytes() for p in paths] == before
+    assert action(workspace, "end-maintenance")["mode"] == "PAUSED"
+    result = workspace_cli(root, "git-hook", "install", "--repair-existing")
+    assert result.exit_code == 0, result.output
+    assert [p.read_bytes() for p in paths] == [s.replace(old.encode(), new.encode()) for s in before]
