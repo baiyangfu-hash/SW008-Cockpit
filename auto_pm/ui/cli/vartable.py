@@ -31,6 +31,7 @@ V2.3 Week3 T12-T14：
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -543,14 +544,20 @@ def convert_command(
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as stream:
                 temporary = Path(stream.name)
                 stream.write(content)
-            if target.exists():
+            # Windows chmod only toggles the read-only attribute. The old target keeps
+            # its protection, and the new staging file must remain removable on refusal.
+            if os.name != "nt" and target.exists():
                 temporary.chmod(target.stat().st_mode)
             temporary.replace(target)
+            temporary = None
         except OSError as error:
             raise click.ClickException(f"无法导出变量表：{error}") from error
         finally:
             if temporary is not None:
-                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError as error:
+                    click.echo(f"导出临时文件仍需清理：{temporary}（{error}）", err=True)
         icon = "✅" if _supports_unicode_output() else "[OK]"
         console.print(f"{icon} 已导出到: {escape(output_path)}")
         console.print(f"   格式: [green]{escape(output_fmt)}[/green]")
