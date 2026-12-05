@@ -1,0 +1,39 @@
+种类,分层,模块,函数或职责,实现约定,固定源码
+直接,A,agent,agent_register,工作室名册，保留本人权限,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/agent.py#L66
+直接,A,agent,agent_unregister,工作室名册，保留本人权限,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/agent.py#L87
+直接,B,clean,clean_cmd,治理工作区清扫，保留旧布局的适用边界,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/clean.py#L23
+直接,A,constraint,guard_file,限定目标工程及修复范围,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/constraint.py#L213
+直接,A,constraint,heal_files,限定目标工程及修复范围,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/constraint.py#L270
+直接,B,delivery,cmd_build,旧工作区交付布局,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/delivery.py#L56
+直接,B,delivery,cmd_package,旧工作区交付布局,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/delivery.py#L134
+直接,B,delivery,cmd_archive_clean,旧工作区交付布局,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/delivery.py#L257
+直接,B,dogfood,prepare_dogfood,旧候选工作站与发布树,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/dogfood.py#L65
+直接,B,dogfood,review_dogfood,旧候选工作站与发布树,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/dogfood.py#L136
+直接,B,gate,run_command,旧门禁运行环境,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/gate.py#L164
+直接,B,gate,start_command,旧门禁运行环境,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/gate.py#L300
+直接,B,gate,status_command,旧门禁运行环境,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/gate.py#L316
+直接,B,gate,stop_command,旧门禁运行环境,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/gate.py#L339
+直接,B,gate,retry_command,旧门禁运行环境,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/gate.py#L357
+直接,A,git_hook,cmd_install,按实际 Git 根归属；真实提交正反例,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/git_hook.py#L186
+直接,B,long_run,start_command,原监护配置与进程管理前提，普通工作室不隐式启动,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/long_run.py#L73
+直接,B,long_run,status_command,原监护配置与进程管理前提，普通工作室不隐式启动,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/long_run.py#L98
+直接,B,long_run,stop_command,原监护配置与进程管理前提，普通工作室不隐式启动,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/long_run.py#L115
+直接,A,pr,open_cmd,预览或隔离模拟远端；不向真实协作仓库推送测试 PR,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/pr.py#L58
+直接,B,release,release_deploy,旧运行指针和工作区发布树,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/release.py#L74
+直接,B,release,release_ship,旧运行指针和工作区发布树,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/release.py#L120
+直接,A,session,cmd_archive,所选工作空间；仅在具备旧会话资料时执行其自身操作,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/session.py#L226
+直接,A,session,cmd_view,所选工作空间；仅在具备旧会话资料时执行其自身操作,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/session.py#L461
+直接,A,spec,cmd_check,规范所属根及读写模式；缺规范源给真实原因,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/spec.py#L245
+直接,A,spec,cmd_index,规范所属根及读写模式；缺规范源给真实原因,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/spec.py#L443
+直接,A,spec,cmd_frontmatter,规范所属根及读写模式；缺规范源给真实原因,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/spec.py#L498
+直接,A,spec,sync,规范所属根及读写模式；缺规范源给真实原因,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/spec.py#L879
+直接,A,vartable,convert_command,写出时验证目标归属，纯标准输出保持只读,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/vartable.py#L473
+直接,A,workflow,run_workflow,目标工单/工程及前置条件,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/workflow.py#L84
+直接,A,worktree,open_cmd,控制根与所选工位，含错根拒绝,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/worktree.py#L229
+直接,A,worktree,close_cmd,控制根与所选工位，含错根拒绝,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/worktree.py#L312
+直接,A,worktree,release_cmd,控制根与所选工位，含错根拒绝,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/worktree.py#L332
+直接,A,worktree,reclaim_cmd,控制根与所选工位，含错根拒绝,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/worktree.py#L432
+直接,A,worktree,sweep_cmd,控制根与所选工位，含错根拒绝,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/worktree.py#L459
+间接只读,A,agent,agent_list,核工作室只读身份，不再以工具 PID 误报,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/ui/cli/agent.py#L109
+下游,A,git_hook_enforcer,_project_bindings / _binding_for_staged_file,单根生产/规则文件，所有权唯一；母仓映射有明确适用条件,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/infrastructure/git_hook_enforcer.py#L484
+下游,A,git_hook_enforcer,_path_is_in_project / _ledger_entry,同步处理根目录变更单、台账相对路径，避免隐含前导分隔符,https://github.com/baiyangfu-hash/SW008-Cockpit/blob/2d6afd0412a54cf06f1ed36f83ed2508420339ea/auto_pm/infrastructure/git_hook_enforcer.py#L677
