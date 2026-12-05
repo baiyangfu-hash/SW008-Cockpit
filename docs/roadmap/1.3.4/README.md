@@ -1,6 +1,6 @@
 # SW008 驾驶舱 1.3.4 项目计划
 
-**计划 v1.1 · 2026-12-05。R0 经 Gemini 有条件通过，开发方已将五项意见写入本版。R1–R3 的产品验收仍待执行。** 负责人已在对话确认选项 A；它授权设计和实现本人确认的有损恢复能力，每次实际恢复仍由当事人另行确认。[决策和阶段交接 #16](https://github.com/baiyangfu-hash/SW008-Cockpit/issues/16)
+**计划 v1.1 · 2026-12-05。R0 已通过第二轮独立复核，R1 正在实施。** 负责人已在对话确认选项 A；它授权设计和实现本人确认的有损恢复能力，每次实际恢复仍由当事人另行确认。[决策和阶段交接 #16](https://github.com/baiyangfu-hash/SW008-Cockpit/issues/16)
 
 [里程碑与 WBS](wbs.md) · [技术架构](architecture.md) · [详细设计 D1–D6](design.md) · [25 项验收矩阵](acceptance.csv) · [工作空间检查处置表](identity.csv)
 
@@ -26,8 +26,8 @@
 
 | 阶段 | 当前状态 | 交接出口 |
 |---|---|---|
-| R0 设计基线 | Gemini 有条件通过；F1–F5 已按选项 A 写入 v1.1 | #16 开发回复与此版差异；外审原结论保留 |
-| R1 接入与维修 | 进入身份归属与坏库独占验证；尚无修订版通过回执 | 普通单根真实提交正反例、钩子维修、精确/有损恢复及并发拒绝均可独立复验 |
+| R0 设计基线 | 通过。冻结设计为 b4c8fdb | [Gemini 第二轮复核结论](https://github.com/baiyangfu-hash/SW008-Cockpit/issues/16#issuecomment-7429541778) |
+| R1 接入与维修 | 首个切片进入独立复核，Linux 安装版定向通过 15/15。[PR #17](https://github.com/baiyangfu-hash/SW008-Cockpit/pull/17) · [Windows 安装作业](https://github.com/baiyangfu-hash/SW008-Cockpit/actions/runs/47464142332) | 普通单根真实提交正反例、钩子维修、精确/有损恢复及并发拒绝均可独立复验 |
 | R2 日常交办 | 待 R1 | 轻记、批准、原单失败重交与选件共享；额外查命令、抄号、补背景次数可见 |
 | R3 收敛与发版 | 待 R2 与相应授权 | 主线手动验收、下载回读、阶段签收；软件发布有独立授权 |
 
