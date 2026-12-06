@@ -29,9 +29,9 @@ def visible_rows(view):
             and enclosed(node["bounds"], view["screen"])]
 
 
-def matches(rows, identity):
+def matches(rows, identity, phases=("本地草稿", "待 Agent 编制范围")):
     return any(f"{identity['project_id']} · {identity['goal']}\n{phase} · {identity['request_id']}"
-               in rows for phase in ("本地草稿", "待 Agent 编制范围"))
+               in rows for phase in phases)
 
 
 def read(directory, name):
@@ -63,7 +63,8 @@ def baseline_control(original):
         view = read(original, f"reopen-{tag}-raw.json")
         if (identity["exe_sha256"].lower() != "37085752e7c7caf43e36b65dcf6ef436849739f1ac9f6187e806e0d2f2d1eb7a"
                 or view["pid"] != identity["pid"] or not view["foreground"]
-                or not view["nodes"] or matches(visible_rows(view), identity)):
+                or not view["nodes"] or matches(visible_rows(view), identity)
+                or len(named(view, "copyPlanningHandoff")) != (0 if tag == "New" else 1)):
             raise ValueError(f"Invalid original EXE negative control for {tag}")
 
 
@@ -83,12 +84,17 @@ def evaluate(directory):
         rows = visible_rows(view)
         others = [other for key, other in ids.items() if key != tag]
         button = named(view, "copyPlanningHandoff")
+        # In the archived fixtures the two clones prepare an Agent scope; the
+        # freshly created project stores a local-only draft with no handoff action.
+        local_only = tag == "New"
+        phase = "本地草稿" if local_only else "待 Agent 编制范围"
         checks = {
-            "one_exact_visible": len(rows) == 1 and matches(rows, identity),
+            "one_exact_visible": len(rows) == 1 and matches(rows, identity, (phase,)),
             "single_announcement": sum(identity["request_id"] in n["name"] for n in view["nodes"]) == 1,
-            "handoff_button": len(button) == 1 and button[0]["role"] == "ControlType.Button"
-            and button[0]["name"] == "复制给 Agent" and not button[0]["offscreen"]
-            and button[0]["invokable"],
+            "handoff_matches_stage": not button if local_only else (
+                len(button) == 1 and button[0]["role"] == "ControlType.Button"
+                and button[0]["name"] == "复制给 Agent" and not button[0]["offscreen"]
+                and button[0]["invokable"]),
             "other_project_refused": all(not matches(rows, dict(identity, project_id=o["project_id"])) for o in others),
             "same_title_wrong_id_refused": all(not matches(rows, dict(identity, request_id=o["request_id"])) for o in others),
             "minimized_refused": minimized["minimized"] and not matches(visible_rows(minimized), identity),
