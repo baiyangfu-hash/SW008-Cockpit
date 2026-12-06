@@ -81,11 +81,16 @@ def checkout_identity(root: Path) -> str:
     return _digest(identity)
 
 
-def _path_bucket(root: Path) -> Path:
+def personal_data_directory() -> Path:
+    """Product-owned user data directory; observing its path never creates it."""
     home = _data_home()
     if not home.is_absolute():
         raise PersonalWorkspaceError("用户数据目录必须是绝对路径。")
-    return home.resolve() / "auto-pm" / "personal-workspaces" / _digest(os.path.normcase(str(root)))[:24]
+    return home.resolve() / "auto-pm"
+
+
+def _path_bucket(root: Path) -> Path:
+    return personal_data_directory() / "personal-workspaces" / _digest(os.path.normcase(str(root)))[:24]
 
 
 def _require_separate(root: Path, bucket: Path) -> None:
