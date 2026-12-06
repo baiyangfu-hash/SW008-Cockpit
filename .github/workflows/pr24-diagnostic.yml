@@ -1,0 +1,40 @@
+name: PR24 original Windows wheel protection diagnostic
+on:
+  push:
+    branches: [codex/pr24-protection-diagnostic]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original-wheel:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: frozen
+          ref: 961c823662b9cca95b1bb49ace89ff22193ff0af
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 47620721605
+          artifact-ids: 15976081603
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/input
+      - name: Observe the complete original protection group
+        run: python -I -X utf8 tests/pr24_diagnostic.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr24-original-wheel-protection-progress
+          path: ${{ runner.temp }}/pr24/evidence/
+          if-no-files-found: error
