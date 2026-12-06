@@ -29,29 +29,27 @@ def ownership(project, paths):
             records[relative] = dict(uid=info.st_uid, gid=info.st_gid, mode=oct(stat.S_IMODE(info.st_mode)))
         return dict(effective_uid=os.geteuid(), effective_gid=os.getegid(), paths=records)
 
-    script = r"""
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-$result = [ordered]@{}
-foreach ($p in (ConvertFrom-Json $env:H04_PATHS)) {
-    $acl = Get-Acl -LiteralPath (Join-Path $env:H04_PROJECT $p)
-    $result[$p] = @{
-        owner_sid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-        sddl = $acl.Sddl
-    }
-}
-@{subject_sid=$identity.User.Value; paths=$result} | ConvertTo-Json -Depth 5 -Compress
-"""
-    result = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        env=dict(os.environ, H04_PROJECT=str(project), H04_PATHS=json.dumps(paths)),
-        capture_output=True, encoding="utf-8", check=True, timeout=45,
-    )
-    data = json.loads(result.stdout)
-    assert data["subject_sid"].startswith("S-")
-    assert all(row["owner_sid"] and row["sddl"] for row in data["paths"].values())
-    return data
+    import win32api
+    import win32con
+    import win32security as security
+
+    token = security.OpenProcessToken(win32api.GetCurrentProcess(), win32con.TOKEN_QUERY)
+    try:
+        sid, _ = security.GetTokenInformation(token, security.TokenUser)
+        subject = security.ConvertSidToStringSid(sid)
+    finally:
+        token.Close()
+    records = {}
+    fields = security.OWNER_SECURITY_INFORMATION | security.DACL_SECURITY_INFORMATION
+    for relative in paths:
+        descriptor = security.GetNamedSecurityInfo(
+            str(project / relative), security.SE_FILE_OBJECT, fields,
+        )
+        owner = security.ConvertSidToStringSid(descriptor.GetSecurityDescriptorOwner())
+        sddl = security.ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, fields)
+        assert owner.startswith("S-") and "D:" in sddl
+        records[relative] = dict(owner_sid=owner, sddl=sddl)
+    return dict(subject_sid=subject, paths=records)
 
 
 def test_new_default_pair_has_no_separate_publisher(tmp_path, monkeypatch):

@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-2025]
+        # The Linux result for this wheel is already archived by run 47642565520.
+        os: [windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
@@ -37,7 +38,7 @@ jobs:
           $testCopy = Join-Path $env:RUNNER_TEMP test_h04_ownership.py
           Copy-Item $test $testCopy
           Set-Location $env:RUNNER_TEMP
-          python -I -m pip install --disable-pip-version-check $env:H04_WHEEL pytest
+          python -I -m pip install --disable-pip-version-check $env:H04_WHEEL pytest pywin32
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -I -m pytest --import-mode=importlib --noconftest -q $testCopy --junitxml="$env:H04_EVIDENCE/junit.xml"
           exit $LASTEXITCODE
