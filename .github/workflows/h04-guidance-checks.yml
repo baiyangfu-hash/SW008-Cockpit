@@ -1,0 +1,45 @@
+name: H04 installed repair guidance
+on:
+  push:
+    branches: [codex/h04-guidance-installed-checks]
+permissions:
+  contents: read
+jobs:
+  guidance:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2a53e7bac1ff834433f670c7761a98703a7d7afb
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run installed QML and CLI against one synthetic maintenance session
+        env:
+          PYTHONUTF8: '1'
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          set -eu
+          mkdir evidence
+          git rev-parse HEAD 'HEAD^{tree}' > evidence/revision.txt
+          python -m pip wheel --no-deps . -w evidence
+          sha256sum evidence/*.whl > evidence/wheel.sha256
+          python -m pip install evidence/*.whl pytest
+          target=$(mktemp -d)
+          cp tests/unit_portable/test_m1_{hooks,studio_state}.py "$target/"
+          cd "$target"
+          python -I -m pytest -q --junitxml="$GITHUB_WORKSPACE/evidence/guidance.xml" test_m1_studio_state.py -k 'h04_guidance or ordinary_hook_entrypoints or complete_previous_workspace_hooks'
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h04-guidance-${{ matrix.os }}
+          path: evidence/
