@@ -1,0 +1,42 @@
+name: H04 isolated refusal checks
+on:
+  push:
+    branches: [codex/h04-refusal-evidence]
+permissions:
+  contents: read
+jobs:
+  refusal:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the wheel and exercise two fresh repair processes per case
+        run: |
+          set -eu
+          probe=$(mktemp -d)
+          python -m pip wheel --no-deps . -w "$probe/dist"
+          python -m pip install "$probe"/dist/*.whl pytest
+          cp tests/unit_portable/test_m1_{hooks,studio_state}.py "$probe/"
+          cd "$probe"
+          python -I -c 'import auto_pm; print(auto_pm.__file__)'
+          python -I -m pytest test_m1_studio_state.py -k test_h04_refusal -q --junitxml="$GITHUB_WORKSPACE/h04-refusal.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: h04-refusal-${{ matrix.os }}
+          path: h04-refusal.xml
+          if-no-files-found: error

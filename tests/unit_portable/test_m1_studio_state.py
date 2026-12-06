@@ -639,3 +639,61 @@ def test_complete_previous_workspace_hooks_wait_for_owner_review(workspace, monk
     result = workspace_cli(root, "git-hook", "install", "--repair-existing")
     assert result.exit_code == 0, result.output
     assert [p.read_bytes() for p in paths] == [s.replace(old.encode(), new.encode()) for s in before]
+
+
+@pytest.mark.parametrize("retired", [False, True], ids=["working-check", "retired-launcher"])
+def test_h04_refusal_preserves_pair_across_processes(workspace, monkeypatch, retired):
+    """One disposable checkout, same maintenance record, two fresh repair processes."""
+    import sys
+    from test_m1_hooks import git as git_result, workspace_cli
+    from auto_pm.ui.cli import git_hook
+
+    root, identifier = workspace
+    if retired:
+        # Represent a prior installation whose interpreter is no longer available.
+        monkeypatch.setattr(git_hook, "_installed_launcher", lambda: "synthetic-retired-cockpit-2099")
+    result = workspace_cli(root, "git-hook", "install")
+    assert result.exit_code == 0, result.output
+    paths = [root / ".git/hooks" / name for name in ("pre-commit", "commit-msg")]
+    with paths[1].open("ab") as stream:
+        stream.write(b"\n# Synthetic team's local note\n")
+    (root / "widget.py").write_text("answer = 42\n", encoding="utf-8")
+    git(root, "add", "widget.py")
+
+    def check_commit():
+        attempt = git_result(root, "commit", "-m", "Synthetic undocumented change", check=False)
+        expected = "synthetic-retired-cockpit-2099" if retired else "auto-pm pre-commit"
+        assert attempt.returncode != 0 and expected in attempt.stderr, attempt.stderr
+
+    def snapshot():
+        return (
+            [(p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in paths],
+            (root / ".git/config").read_bytes(),
+            git(root, "rev-parse", "HEAD").stdout,
+            git(root, "ls-files", "--stage").stdout,
+            studio_history(root),
+        )
+
+    check_commit()
+    enter(workspace, "hooks")
+    before = snapshot()
+    # Each process reopens the committed synthetic identity and the original journal.
+    probe = """
+import sys
+from auto_pm.application.core.studio_state_service import StudioStateError, transition
+try:
+    transition(sys.argv[1], project_id=sys.argv[2], action="repair-hook", pin=sys.argv[3])
+except StudioStateError as exc:
+    print(exc)
+    sys.exit(3)
+"""
+    for _ in range(2):
+        result = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", "-c", probe, str(root), identifier, PIN],
+            cwd=root, capture_output=True, text=True, encoding="utf-8", timeout=60,
+        )
+        assert result.returncode == 3 and "保留团队" in result.stdout, (result.stdout, result.stderr)
+        assert studio_mode(root) == "MAINTENANCE"
+        assert snapshot() == before
+        check_commit()
+        assert snapshot() == before
