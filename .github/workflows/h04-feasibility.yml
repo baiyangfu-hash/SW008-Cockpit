@@ -1,0 +1,49 @@
+name: H04 disposable ownership evidence
+on:
+  push:
+    branches: [codex/h04-ownership-feasibility]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  ownership:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: protection-input
+          run-id: 47638616364
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/frozen
+      - name: Verify frozen input and run in disposable project
+        shell: pwsh
+        run: |
+          $env:H04_WHEEL = Join-Path $env:RUNNER_TEMP 'frozen/auto_pm-1.3.4-py3-none-any.whl'
+          $digest = (Get-FileHash $env:H04_WHEEL -Algorithm SHA256).Hash
+          if ($digest -ne '1e9167840b79a497f6207967b63fb46fb93758ff43695a7ef40c68b3875a209e') { throw 'Candidate wheel changed' }
+          $env:H04_EVIDENCE = Join-Path $env:RUNNER_TEMP h04-evidence
+          $test = Join-Path $env:GITHUB_WORKSPACE tests/feasibility/test_h04_ownership.py
+          $testCopy = Join-Path $env:RUNNER_TEMP test_h04_ownership.py
+          Copy-Item $test $testCopy
+          Set-Location $env:RUNNER_TEMP
+          python -I -m pip install --disable-pip-version-check $env:H04_WHEEL pytest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -m pytest --import-mode=importlib --noconftest -q $testCopy --junitxml="$env:H04_EVIDENCE/junit.xml"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: H04-ownership-${{ matrix.os }}
+          path: ${{ runner.temp }}/h04-evidence
+          if-no-files-found: error
