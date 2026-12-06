@@ -16,7 +16,7 @@ What leaves the computer, and what does not:
 Git uses the user's credential manager. A registered personal checkout loads its destination
 only from the user's private data directory. Team workspaces use the existing project configuration.
 
-``pull`` only brings a backup home, verified, into ``.auto-pm/backups/continuity/``; it prints the ``restore-backup`` command and never
+``pull`` only brings a backup home, verified, into ``.auto-pm/backups/continuity/``; it prints the ``verify-backup`` command for that file and never
 replaces the live ledger itself.
 """
 

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.infrastructure import lease_wallet
-from auto_pm.infrastructure.continuity_backup import ContinuityBackupService
+from auto_pm.infrastructure.continuity_backup import ContinuityBackupError, ContinuityBackupService, verify_backup_file
 from auto_pm.infrastructure.continuity_store import (
     ContinuityStore,
     ContinuityStoreBindingError,
@@ -45,7 +45,7 @@ class PersonalLedgerTests(unittest.TestCase):
         root.mkdir(parents=True)
         subprocess.run(["git", "init", "-q", str(root)], check=True)
 
-    def test_reopen_isolated_clone_backup_and_restore(self):
+    def test_reopen_isolated_clone_backup_and_refuse_restore(self):
         self.assertIsNone(personal_state_root(self.project))
         self.assertFalse(self.user_a.exists())
         private = register_personal_workspace(self.project)
@@ -68,7 +68,9 @@ class PersonalLedgerTests(unittest.TestCase):
         self.addCleanup(service.close_read_snapshot)
         backup, report = service.backup()
         self.assertTrue(backup.is_relative_to(private))
-        self.assertEqual(service.restore(backup).report.head_event_hash, report.head_event_hash)
+        with self.assertRaisesRegex(ContinuityBackupError, "无法安全原地恢复"):
+            service.restore(backup)
+        self.assertEqual(verify_backup_file(backup).head_event_hash, report.head_event_hash)
         clone = self.base / "乙" / "同名工程"
         subprocess.run(["git", "clone", "-q", str(self.project), str(clone)], check=True, capture_output=True)
         self.assertNotEqual(private, register_personal_workspace(clone))

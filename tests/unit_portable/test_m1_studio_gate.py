@@ -97,7 +97,7 @@ def test_held_state_blocks_business_and_preserves_existing_work(studio, paused):
         handoffs.start_request(request["request_id"], executor_id="synthetic")
     with pytest.raises(PmClosureError, match=mode):
         PmClosureService(root).complete_closure("CLOSURE-ONE", idempotency_key="test-close")
-    with pytest.raises(ContinuityBackupError, match=mode):
+    with pytest.raises(ContinuityBackupError, match="无法安全原地恢复"):
         ContinuityBackupService(root).restore(root / "test-input.txt")
     with pytest.raises(StateBackupError, match=mode):
         StateBackupService(root).pull()

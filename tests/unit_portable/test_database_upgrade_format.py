@@ -121,12 +121,12 @@ def test_backup_export_allowed_for_known_format_but_restore_refused_under_higher
     edit(ledger.db_path, "PRAGMA user_version=5000000")
     newer, report = service.backup()
     assert report.ok and verify_backup_file(newer).head_event_hash == report.head_event_hash
-    with pytest.raises(ContinuityBackupError, match="较新"):
+    with pytest.raises(ContinuityBackupError, match="无法安全原地恢复"):
         service.restore(usable)
     with closing(sqlite3.connect(ledger.db_path)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (5000000,)
     edit(ledger.db_path, f"PRAGMA user_version={MIN_WRITER}")
-    with pytest.raises(ContinuityBackupError, match="较新"):
+    with pytest.raises(ContinuityBackupError, match="无法安全原地恢复"):
         service.restore(newer)
     with closing(sqlite3.connect(ledger.db_path)) as db:
         assert db.execute("PRAGMA user_version").fetchone() == (MIN_WRITER,)
