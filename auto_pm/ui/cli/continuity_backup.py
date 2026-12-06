@@ -8,6 +8,7 @@ from pathlib import Path
 import click
 
 from auto_pm.app_context import AppContext
+from auto_pm.application.core.paths import WorkspacePaths
 from auto_pm.infrastructure.continuity_backup import (
     IN_PLACE_RESTORE_UNAVAILABLE,
     ContinuityBackupService,
@@ -16,7 +17,8 @@ from auto_pm.infrastructure.continuity_backup import (
     verify_backup_file,
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
-from auto_pm.ui.cli.caller_path import CallerPath
+from auto_pm.infrastructure.isolated_backup import inspect_backup_copy
+from auto_pm.ui.cli.caller_path import CallerPath, anchor_to_caller
 
 
 def _service(ctx: click.Context) -> ContinuityBackupService:
@@ -105,6 +107,31 @@ def restore_backup_command(backup_file: Path, yes: bool, approval_evidence_ref: 
     raise click.ClickException(IN_PLACE_RESTORE_UNAVAILABLE)
 
 
+@click.command(name="inspect-backup-copy")
+@click.argument("backup_file")
+@click.option("--sha256", required=True, help="封存时记录的文件 SHA-256。")
+@click.option("--output-dir", required=True, help="工程外尚不存在的新目录。")
+@click.option("--json", "as_json", is_flag=True, help="输出结构化核验结果。")
+@click.pass_context
+def inspect_copy_command(ctx: click.Context, backup_file: str, sha256: str, output_dir: str, as_json: bool) -> None:
+    """在独立目录复制并核验指定的封存备份。"""
+    root = ctx.find_root()
+    paths = WorkspacePaths.resolve(root.params.get("workspace") or "", root.params.get("control_root") or "")
+    source = Path(anchor_to_caller(backup_file))
+    target = Path(anchor_to_caller(output_dir))
+    try:
+        report = inspect_backup_copy(source, target, sha256, workspace=paths.workspace_root,
+                                     control_root=paths.control_root)
+    except ContinuityStoreError as error:
+        raise click.ClickException(str(error)) from error
+    limits = "来源未知，是否为原工程最新备份未知。给定摘要只核对所选文件内容。"
+    if as_json:
+        click.echo(json.dumps({**report.as_dict(), "source_file": str(source.absolute()),
+                               "origin": "unknown", "freshness": "unknown", "message": limits}, ensure_ascii=False))
+    else:
+        click.echo(f"独立副本：{report.path}\n{_summary(report)}，事件链核验通过。\nSHA-256：{report.sha256}\n{limits}")
+
+
 @click.command(name="list-backups")
 @click.pass_context
 def list_backups_command(ctx: click.Context) -> None:
@@ -127,4 +154,4 @@ def list_backups_command(ctx: click.Context) -> None:
         click.echo(f"{_shown(service, path)}{detail}")
 
 
-BACKUP_COMMANDS = (backup_command, verify_backup_command, restore_backup_command, list_backups_command)
+BACKUP_COMMANDS = (backup_command, verify_backup_command, restore_backup_command, inspect_copy_command, list_backups_command)
