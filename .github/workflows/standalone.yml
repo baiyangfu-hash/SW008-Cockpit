@@ -82,7 +82,7 @@ jobs:
       - name: Verify the same wheel outside the source tree
         run: |
           mkdir "$RUNNER_TEMP/linux-ledger"
-          cp tests/unit_portable/{test_r13_restore_refusal,test_r13_isolated_backup,test_m1_studio_gate,test_database_upgrade_format,test_personal_workspace}.py "$RUNNER_TEMP/linux-ledger/"
+          cp tests/unit_portable/{test_h02_preview,test_r13_restore_refusal,test_r13_isolated_backup,test_m1_studio_gate,test_database_upgrade_format,test_personal_workspace}.py "$RUNNER_TEMP/linux-ledger/"
           cd "$RUNNER_TEMP/linux-ledger"
           sha256sum "$RUNNER_TEMP"/input/*.whl > wheel.sha256
           python -m venv "$RUNNER_TEMP/ledger-venv"

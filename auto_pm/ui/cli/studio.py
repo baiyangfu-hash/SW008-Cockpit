@@ -86,3 +86,27 @@ for name, description in (
     ("end-maintenance", "本人确认结束条件，复核账本和钩子后回到暂停。"),
 ):
     studio_group.add_command(_simple_owner_command(name, description))
+
+
+@studio_group.command("preview-hooks")
+@click.option("--project", required=True, help="当前维修记录中的工程号")
+@click.pass_context
+def preview_hooks_command(ctx, project):
+    """只读查看原工程本次维修的钩子范围。"""
+    import sqlite3
+    from pathlib import Path
+
+    from auto_pm.application.core.hook_repair_preview import preview_hooks
+
+    options = ctx.find_root().params
+    workspace = Path(options.get("workspace") or ".").absolute()
+    control = Path(options.get("control_root") or workspace).absolute()
+    try:
+        report = preview_hooks(workspace, control, project)
+    except (OSError, RuntimeError, ValueError, sqlite3.Error, TypeError, KeyError, AttributeError) as error:
+        # An unreadable legacy record can contain private paths, proof fields or malformed values.
+        reason = str(error) if isinstance(error, StudioStateError) else "现场或旧记录无法安全核实，保留原件。"
+        raise click.ClickException(reason) from error
+    click.echo(json.dumps(report, ensure_ascii=False))
+    if report["classification"] == "incomplete":
+        ctx.exit(1)
