@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.hook_repair_guidance import capture_hook_launcher, hook_repair_refusal
 from auto_pm.application.core.lease_handover_service import agent_markers
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
@@ -168,34 +169,36 @@ def _record(conn, action: str, state: dict, **details) -> None:
 
 
 @contextmanager
-def _operation(root, operation: str, allowed: tuple[str, ...]):
+def _operation(root, operation: str, allowed: tuple[str, ...], *, hook_project: Path | None = None):
     authority = _authority_root(root)
     if authority is None:
         yield
         return
     slot = _slot(authority)
-    if not hasattr(_guard, "modes"):
-        _guard.modes = {}
+    if not hasattr(_guard, "states"):
+        _guard.states = {}
 
     # Nested business calls preserve the physical outer lock and still apply the narrower rule.
-    def check(mode):
+    def check(state):
+        mode = state["mode"]
         if mode not in allowed:
-            raise StudioStateError(
-                f"工作室当前为 {mode}，不能执行 {operation}；在办任务保留原断点。"
-            )
+            reason = f"工作室当前为 {mode}，不能执行 {operation}；在办任务保留原断点。"
+            if hook_project is not None:
+                reason = hook_repair_refusal(hook_project, reason, state["maintenance"])
+            raise StudioStateError(reason)
 
-    if slot in _guard.modes:
-        check(_guard.modes[slot])
+    if slot in _guard.states:
+        check(_guard.states[slot])
         yield
         return
     with journal(slot) as conn:
-        mode = _state(conn, slot)["mode"]
-        check(mode)
-        _guard.modes[slot] = mode
+        state = _state(conn, slot)
+        check(state)
+        _guard.states[slot] = state
         try:
             yield
         finally:
-            del _guard.modes[slot]
+            del _guard.states[slot]
 
 
 def business_operation(workspace_root: str | Path, operation: str):
@@ -214,7 +217,7 @@ def hook_configuration_operation(workspace_root: str | Path, project: str | Path
         authority = target_authority or authority
     # Closing the desktop normally pauses it. Offline upgrades still need to relocate
     # hooks in that state. A pending repair retains MAINTENANCE in the journal.
-    return _operation(authority or root, "普通钩子配置，请从原工作室接续本人维修", ("ACTIVE", "PAUSED"))
+    return _operation(authority or root, "普通钩子配置，请从原工作室接续本人维修", ("ACTIVE", "PAUSED"), hook_project=target)
 
 
 def draft_operation(workspace_root: str | Path, operation: str):
@@ -524,6 +527,10 @@ def transition(
                     if target == "ledger"
                     else None,
                 }
+                if target == "hooks":
+                    receipt = capture_hook_launcher(project)
+                    if receipt is not None:
+                        state["maintenance"]["hook_launcher"] = receipt
                 state["mode"] = "MAINTENANCE"
             else:
                 if not repair:
@@ -535,7 +542,8 @@ def transition(
                     audit["health"] = {"pending": "已暂停；保留原维修证据，尚未通过恢复核验。"}
                 elif action in ("repair-hook", "disable-hook"):
                     if held:
-                        raise StudioStateError("维修已暂停，请以原目标重新进入维修。")
+                        reason = "维修已暂停，请以原目标重新进入维修。"
+                        raise StudioStateError(hook_repair_refusal(project, reason, repair))
                     if repair["target"] != "hooks":
                         raise StudioStateError("钩子超出本次维修范围。")
                     from auto_pm.application.core.project_service import ProjectService
@@ -544,9 +552,8 @@ def transition(
                     if before["policy"] != "local" or (
                         before["pre-commit"] != "missing" and not before["professional"]
                     ):
-                        raise StudioStateError(
-                            "仅可修复本产品的项目提交钩子，保留团队和第三方配置。"
-                        )
+                        reason = "仅可修复本产品的项目提交钩子，保留团队和第三方配置。"
+                        raise StudioStateError(hook_repair_refusal(project, reason, repair))
                     service = ProjectService(str(root))
                     result = (service._install_professional_hook(str(project)) if action == "repair-hook"
                               else service._uninstall_professional_hook(str(project)))

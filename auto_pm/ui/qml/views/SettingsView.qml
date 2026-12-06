@@ -161,6 +161,7 @@ Rectangle {
 
     Text {
         id: resultBanner
+        objectName: "settingsResultBanner"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: navBar.bottom
@@ -168,6 +169,7 @@ Rectangle {
         anchors.rightMargin: Theme.spacingMd
         visible: resultMessage !== ""
         text: resultMessage
+        textFormat: Text.PlainText
         font.pixelSize: Theme.fontSizeSm
         color: Theme.textPrimary
         wrapMode: Text.Wrap
@@ -433,13 +435,13 @@ Rectangle {
                         visible: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "")
 
                         Text {
-                            text: "门禁激活状态:"
+                            text: "专业钩子安装状态:"
                             font.pixelSize: Theme.fontSizeSm
                             color: Theme.textSecondary
                         }
 
                         Text {
-                            text: root.isGitHooksInstalled ? "🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)" : "🟡 未激活 (未装配 Git 提交门禁)"
+                            text: root.isGitHooksInstalled ? "已识别专业 pre-commit" : "未识别专业 pre-commit"
                             font.pixelSize: Theme.fontSizeSm
                             font.bold: true
                             color: root.isGitHooksInstalled ? Theme.success : Theme.warning
@@ -453,6 +455,7 @@ Rectangle {
 
                         PrimaryButton {
                             text: "安装门禁"
+                            objectName: "installProfessionalHookButton"
                             enabled: !root.isGitHooksInstalled
                             onClicked: {
                                 var res = workbenchBridge.installHooks(mainWindow.currentProjectId)
