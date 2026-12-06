@@ -641,6 +641,51 @@ def test_complete_previous_workspace_hooks_wait_for_owner_review(workspace, monk
     assert [p.read_bytes() for p in paths] == [s.replace(old.encode(), new.encode()) for s in before]
 
 
+_HOOK_SETTINGS_PROBE = """
+import json, sys
+from pathlib import Path
+from PySide6.QtCore import QMetaObject, QObject, QUrl
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtWidgets import QApplication
+import auto_pm
+from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.workbench_facade import WorkbenchFacade
+from auto_pm.ui.qml.bridges.system_bridge import SystemBridge
+from auto_pm.ui.qml.bridges.workbench_bridge import WorkbenchBridge
+app = QApplication([])
+bridge = WorkbenchBridge(WorkbenchFacade(ProjectService(sys.argv[1])))
+system = SystemBridge()
+engine = QQmlApplicationEngine()
+for key, value in (("workbenchBridge", bridge), ("systemBridge", system)):
+    engine.rootContext().setContextProperty(key, value)
+engine.load(QUrl.fromLocalFile(str(Path(auto_pm.__file__).parent / "ui/qml/views/SettingsView.qml")))
+view, = engine.rootObjects()
+assert view.setProperty("currentProjectId", sys.argv[2])
+button = view.findChild(QObject, "installProfessionalHookButton")
+assert button and button.property("enabled")
+assert QMetaObject.invokeMethod(button, "clicked")
+app.processEvents()
+banner = view.findChild(QObject, "settingsResultBanner")
+message = banner.property("text")
+assert message and banner.property("visible")
+assert QMetaObject.invokeMethod(view, "loadData")
+assert banner.property("text") == message
+if len(sys.argv) > 3:
+    assert view.setProperty("currentProjectId", sys.argv[3])
+    app.processEvents()
+    assert not banner.property("text") and not banner.property("visible")
+    assert QMetaObject.invokeMethod(button, "clicked")
+    app.processEvents()
+    second = banner.property("text")
+    assert banner.property("visible") and "未修复" in second
+    assert ("工程：" + sys.argv[4]) in second.splitlines()[0]
+    assert second != message
+    assert view.setProperty("currentProjectId", sys.argv[2])
+    assert not banner.property("text")
+print(json.dumps(message))
+"""
+
+
 def test_h04_guidance_after_launcher_retirement(workspace, tmp_path):
     """Two installations read one maintenance record, including after its evidence goes stale."""
     import sys
@@ -676,33 +721,7 @@ transition(sys.argv[1], project_id=sys.argv[2], action="enter-maintenance", pin=
     assert original_history[-1]["state"]["maintenance"]["hook_launcher"]["argv"][0] == old_python.as_posix()
     hooks = root / ".git/hooks"
     paths = [tracked, hooks / "pre-commit", hooks / "commit-msg", root / ".git/config"]
-    gui_probe = """
-import json, sys
-from pathlib import Path
-from PySide6.QtCore import QMetaObject, QObject, QUrl
-from PySide6.QtQml import QQmlApplicationEngine, QQmlPropertyMap
-from PySide6.QtWidgets import QApplication
-import auto_pm
-from auto_pm.application.core.project_service import ProjectService
-from auto_pm.application.workbench_facade import WorkbenchFacade
-from auto_pm.ui.qml.bridges.system_bridge import SystemBridge
-from auto_pm.ui.qml.bridges.workbench_bridge import WorkbenchBridge
-app = QApplication([])
-bridge = WorkbenchBridge(WorkbenchFacade(ProjectService(sys.argv[1])))
-system = SystemBridge()
-window = QQmlPropertyMap()
-window.insert("currentProjectId", sys.argv[2])
-engine = QQmlApplicationEngine()
-for key, value in (("workbenchBridge", bridge), ("systemBridge", system), ("mainWindow", window)):
-    engine.rootContext().setContextProperty(key, value)
-engine.load(QUrl.fromLocalFile(str(Path(auto_pm.__file__).parent / "ui/qml/views/SettingsView.qml")))
-view, = engine.rootObjects()
-button = view.findChild(QObject, "installProfessionalHookButton")
-assert button and button.property("enabled")
-assert QMetaObject.invokeMethod(button, "clicked")
-app.processEvents()
-print(json.dumps(view.findChild(QObject, "settingsResultBanner").property("text")))
-"""
+
 
     def snapshot():
         return [(p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in paths]
@@ -710,7 +729,7 @@ print(json.dumps(view.findChild(QObject, "settingsResultBanner").property("text"
     def check(expected):
         before = snapshot()
         process = subprocess.run(
-            [sys.executable, "-I", "-X", "utf8", "-c", gui_probe, str(root), identifier],
+            [sys.executable, "-I", "-X", "utf8", "-c", _HOOK_SETTINGS_PROBE, str(root), identifier],
             env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
             cwd=root, text=True, encoding="utf-8", capture_output=True, timeout=60,
         )
@@ -738,3 +757,26 @@ print(json.dumps(view.findChild(QObject, "settingsResultBanner").property("text"
     with paths[2].open("ab") as stream:
         stream.write(b"\n# Synthetic team modification\n")
     check("状态未知")
+
+
+def test_h04_guidance_stays_with_selected_project(workspace):
+    import sys
+
+    from auto_pm.application.core.local_project_registration import register_local_folder
+
+    root, first_id = workspace
+    second = root / "Second project"
+    second.mkdir()
+    second_id = register_local_folder(root, second).project_id
+    enter(workspace, "hooks")
+    history = studio_history(root)
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", _HOOK_SETTINGS_PROBE,
+         str(root), first_id, second_id, str(second)],
+        cwd=root, env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    first = json.loads(result.stdout.strip().splitlines()[-1])
+    assert first.splitlines()[0] == f"未修复。工程：{root}"
+    assert studio_history(root) == history and studio_mode(root) == "MAINTENANCE"
