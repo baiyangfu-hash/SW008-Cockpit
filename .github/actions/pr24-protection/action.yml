@@ -1,0 +1,38 @@
+name: Check the frozen protection set
+description: Install and check the original PR 24 artifact on a disposable Windows VM.
+inputs:
+  mode:
+    description: freeze, workspace, or workflow
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        path: frozen
+        ref: 961c823662b9cca95b1bb49ace89ff22193ff0af
+        persist-credentials: false
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+    - uses: actions/download-artifact@v4
+      with:
+        run-id: 47620721605
+        artifact-ids: 15976081603
+        github-token: ${{ github.token }}
+        path: ${{ runner.temp }}/input
+    - uses: actions/download-artifact@v4
+      if: inputs.mode != 'freeze'
+      with:
+        name: pr24-freeze
+        path: ${{ runner.temp }}/plan
+    - shell: pwsh
+      env:
+        PROTECTION_MODE: ${{ inputs.mode }}
+      run: python -I -X utf8 tests/ci_pr24/check.py $env:PROTECTION_MODE
+    - uses: actions/upload-artifact@v4
+      if: always()
+      with:
+        name: pr24-${{ inputs.mode }}
+        path: ${{ runner.temp }}/pr24-shards/evidence/
+        if-no-files-found: error

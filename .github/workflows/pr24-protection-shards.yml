@@ -1,0 +1,61 @@
+name: PR24 frozen Windows protection groups
+on:
+  push:
+    branches: [codex/pr24-protection-shards]
+permissions:
+  contents: read
+  actions: read
+env:
+  PYTHONUTF8: '1'
+  PYTHONDONTWRITEBYTECODE: '1'
+jobs:
+  freeze:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pr24-protection
+        with:
+          mode: freeze
+  check:
+    needs: freeze
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [workspace, workflow]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/pr24-protection
+        with:
+          mode: ${{ matrix.group }}
+  summary:
+    needs: [freeze, check]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pr24-*
+          path: receipts
+      - name: Verify all group results, identities and the shared wall-clock limit
+        env:
+          FREEZE_RESULT: ${{ needs.freeze.result }}
+          GROUP_RESULT: ${{ needs.check.result }}
+        run: |
+          test "$FREEZE_RESULT" = success
+          test "$GROUP_RESULT" = success
+          python3 -I tests/ci_pr24/check.py summary receipts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pr24-summary
+          path: receipts/pr24-summary/
+          if-no-files-found: error
