@@ -63,8 +63,12 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
         _check_source(source, original)
         flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         with os.fdopen(os.open(source, flags), "rb") as reader:
-            if _identity(os.fstat(reader.fileno())) != _identity(original):
+            # On Windows 3.12 path stat and fstat may report different meanings
+            # for ctime. Match object IDs across APIs, compare snapshots within each.
+            opened = os.fstat(reader.fileno())
+            if not os.path.samestat(opened, original) or not stat.S_ISREG(opened.st_mode):
                 raise ContinuityBackupError("打开时源文件发生变化。")
+            _check_source(source, original)
             header = reader.read(20)
             if header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
                 raise ContinuityBackupError("需要封存的独立 SQLite 备份，文件头损坏或仍采用 WAL 格式。")
@@ -102,6 +106,8 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
                 if hashlib.file_digest(reader, "sha256").hexdigest() != report.sha256:
                     raise ContinuityBackupError("复读源文件时摘要发生变化。")
                 _check_source(source, original)
+                if _identity(os.fstat(reader.fileno())) != _identity(opened):
+                    raise ContinuityBackupError("核验期间已打开的源文件发生变化。")
                 if (not os.path.samestat(_checked(target).stat(), directory)
                         or not os.path.samestat(sealed, created)
                         or _identity(_checked(staging).stat()) != _identity(sealed)):

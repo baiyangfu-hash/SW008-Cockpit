@@ -153,6 +153,13 @@ def test_refuses_without_overwriting(sample, tmp_path, reason, request):
     digest = "0" * 64 if reason == "wrong-digest" else report.sha256 if reason == "only-wal" else sha(source)
     done = cli(*options(root, source, dest, digest), cwd=tmp_path)
     assert done.returncode == 1 and done.stderr and "Traceback" not in done.stderr, done
+    expected = {
+        "active": "活动账本", "sidecars": "SQLite 旁文件", "only-wal": "sealed.db",
+        "linked-parent": "symlink/junction", "bad-header": "文件头", "broken-chain": "链断裂",
+        "wrong-digest": "SHA-256 不符", "existing": "目标已存在", "source-as-dir": "目标已存在",
+        "hardlink": "拒绝链接", "inside-project": "数据区之外", "private-data": "数据区之外",
+    }
+    assert expected[reason] in done.stderr
     if reason == "existing":
         assert (dest / "receipt").read_bytes() == b"keep" and len(list(dest.iterdir())) == 1
     elif reason != "source-as-dir":
