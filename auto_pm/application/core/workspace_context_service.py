@@ -560,7 +560,8 @@ class WorkspaceContextService:
             candidate = project_path / name
             if candidate.is_file():
                 return candidate
-        sessions = sorted(project_path.glob("PM_SESSION_*.md"))
+        sessions = [path for path in project_path.glob("PM_SESSION_*.md")
+                    if ProjectScanner.is_pm_session_anchor(path.name) and path.is_file()]
         if len(sessions) == 1:
             return sessions[0]
         raise WorkspaceContextError(f"项目缺少唯一可验证锚点: {self._relative(project_path)}")

@@ -521,6 +521,11 @@ class ProjectScanner:
 
         return _search_dir(project_path, 1)
 
+    @classmethod
+    def is_pm_session_anchor(cls, name: str) -> bool:
+        """An archive names its source session but cannot identify a second project."""
+        return name.startswith(cls.PM_SESSION_PREFIX) and name.endswith(".md") and "_archive_" not in name.casefold()
+
     def read_pm_session(self, project_path: str) -> ProjectInfo | None:
         """从 PM_SESSION_*.md 的文件名提取项目编号（只作识别锚点）
 
@@ -533,7 +538,7 @@ class ProjectScanner:
             return None
 
         for entry in entries:
-            if entry.startswith(self.PM_SESSION_PREFIX) and entry.endswith(".md"):
+            if self.is_pm_session_anchor(entry) and os.path.isfile(os.path.join(project_path, entry)):
                 # PM_SESSION_DJ-2099-901.md -> DJ-2099-901
                 project_id = entry[len(self.PM_SESSION_PREFIX) : -len(".md")]
                 return ProjectInfo(
@@ -572,7 +577,7 @@ class ProjectScanner:
                 mtime = max(mtime, os.path.getmtime(path))
         try:
             for entry in os.listdir(project_path):
-                if entry.startswith("PM_SESSION_") and entry.endswith(".md"):
+                if ProjectScanner.is_pm_session_anchor(entry):
                     path = os.path.join(project_path, entry)
                     mtime = max(mtime, os.path.getmtime(path))
         except OSError:

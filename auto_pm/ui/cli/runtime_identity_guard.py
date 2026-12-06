@@ -18,6 +18,7 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextService,
 )
 from auto_pm.domain.change.change_service import ChangeService
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_safe_workspace_path
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.ui.cli.guard_refusal import GuardClickRefusal
 
@@ -87,6 +88,40 @@ def check_workspace_runtime(ctx: click.Context, *, read_only: bool = False) -> N
             _warn(ctx, f"警告：工作区运行身份无法核对：{reason}")
         else:
             raise GuardClickRefusal("G-IDENTITY-WRITE", f"工作区运行身份未通过，已拒绝写入：{reason}")
+
+
+def check_selected_workspace(ctx: click.Context, workspace: Path) -> None:
+    """Check the same root the command will actually read and update."""
+    app = ctx.find_root().obj
+    if workspace.resolve() != Path(app.control_root).resolve():
+        raise click.ClickException("所选工作空间与原控制根不一致，请从原工程重新打开。")
+    check_workspace_runtime(ctx)
+
+
+def checked_workspace_file(ctx: click.Context, path: Path, *, writable: bool = False) -> Path:
+    root = Path(ctx.find_root().obj.control_root).resolve()
+    try:
+        file = require_safe_workspace_path(root, path.absolute(), label="工程操作目标")
+        if any(part.casefold() in {".git", ".auto-pm", "sys-2026-001_workspacegovernance"}
+               for part in file.relative_to(root).parts):
+            raise click.ClickException("所选文件属于工作室管理目录。")
+        if writable and file.exists() and (not file.is_file() or file.stat().st_nlink != 1):
+            raise click.ClickException("请选择工程内的独立普通文件。")
+        return file
+    except (ControlRootGuardError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+
+
+def project_for_target(ctx: click.Context, path: Path) -> str:
+    app = ctx.find_root().obj
+    try:
+        subject = WorkspaceContextService(str(app.control_root), execution_root=app.workspace_root).resolve(
+            start_path=path.parent)
+    except WorkspaceContextError as error:
+        raise click.ClickException(str(error)) from error
+    if subject.conflicts:
+        raise GuardClickRefusal("G-IDENTITY-WRITE", "目标工程身份冲突：" + "；".join(subject.conflicts))
+    return subject.subject_project_id
 
 
 def warn_runtime_identity(ctx: click.Context, project_id: str | Callable[[], str]) -> None:
