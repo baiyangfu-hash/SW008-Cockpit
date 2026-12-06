@@ -131,6 +131,9 @@ def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
     registry.write_text(json.dumps({"schema_version": "workspace-registry.v1", "projects": [
         {"project_id": "SW-2026-008", "project_root": project.name, "development_root": project.name}
     ]}), encoding="utf-8")
+    ledger = project / "04_监控/01_变更管理/02_变更记录/01_版本变更台账.md"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("# Synthetic change ledger\n", encoding="utf-8")
     git("add", ".")
     git("commit", "-qm", "Synthetic registry")
     cli(old)
