@@ -140,3 +140,44 @@ def test_pr_preview_from_real_station_and_synthetic_scope_judge(ordinary):
     git(station, "commit", "-qm", "CHG-SCPT-2099-911 Synthetic extra")
     invoke(ordinary, *args, refusal="越界检查不通过")
     assert git(bare, "show-ref").stdout == refs_before
+
+
+def test_team_session_reuses_default_archive_without_crossing_projects(root):
+    from auto_pm.application.core.pm_session_service import ARCHIVE_DIR_NAME, ARCHIVE_DIR_PARENT
+
+    add_team_projects(root, PID, OTHER)
+    left, right = (root / f"{pid}_Synthetic" for pid in (PID, OTHER))
+    source = left / f"PM_SESSION_{PID}.md"
+    source.write_text("## 5. Plans\nFirst note\n## 6. Work\nSecond note\n", encoding="utf-8")
+    archive = left / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME / f"PM_SESSION_{PID}_archive_auto.md"
+    cmd = ("pm-session", "archive", "--project-id", PID, "--section")
+    invoke(root, *cmd, "5")
+    first = archive.read_bytes()
+    assert b"First note" in first
+    invoke(root, *cmd, "6")
+    assert first.rstrip() in archive.read_bytes() and b"Second note" in archive.read_bytes()
+    assert b"Second note" not in source.read_bytes()
+
+    foreign = right / ARCHIVE_DIR_PARENT / ARCHIVE_DIR_NAME / f"PM_SESSION_{OTHER}_archive_auto.md"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_text("# Existing team archive\n", encoding="utf-8")
+    source.write_text("## 5. Plans\nThird note\n", encoding="utf-8")
+    backup = source.with_suffix(".md.bak_archive")
+    watched = (source, backup, archive, foreign)
+    before = [path.read_bytes() for path in watched]
+    invoke(root, *cmd, "5", "--archive-file", foreign, refusal="归属")
+    assert [path.read_bytes() for path in watched] == before
+
+
+def test_existing_versioned_archive_beside_legacy_session_is_not_a_project(root):
+    add_team_projects(root, PID)
+    project = root / f"{PID}_Synthetic"
+    (project / ".copier-answers.yml").unlink()
+    source = project / f"PM_SESSION_{PID}.md"
+    source.write_text("## 6. Work\nNew note\n", encoding="utf-8")
+    old = project / f"PM_SESSION_{PID}_archive_V0.6.0.md"
+    old.write_text("# Historical archive\nPrevious note\n", encoding="utf-8")
+    invoke(root, "pm-session", "archive", "--project-root", project, "--section", "6", "--archive-file", old)
+    text = old.read_text(encoding="utf-8")
+    assert text.startswith("# Historical archive\nPrevious note\n") and text.count("New note") == 1
+    assert "New note" not in source.read_text(encoding="utf-8")
