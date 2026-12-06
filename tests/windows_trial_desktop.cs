@@ -135,7 +135,7 @@ internal static class TrialDesktop
         Press(handle, Named(dialog, "打开工程"));
     }
 
-    static void Snapshot(IntPtr handle, string prefix)
+    internal static void Snapshot(IntPtr handle, string prefix)
     {
         Rect box;
         if (!GetWindowRect(handle, out box)) throw new Exception("Cannot measure native window");

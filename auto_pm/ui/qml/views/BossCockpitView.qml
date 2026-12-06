@@ -380,6 +380,9 @@ Item {
                     Layout.fillWidth: true
                     Text {
                         objectName: "savedPlanningDraftRow"
+                        Accessible.role: Accessible.StaticText
+                        Accessible.name: text
+                        Accessible.ignored: false
                         Layout.fillWidth: true
                         color: Theme.textPrimary
                         font.pixelSize: Theme.fontSizeSm
