@@ -1,0 +1,37 @@
+name: R1.3 isolated file protection capability
+on:
+  push:
+    branches: [codex/r13-lock-capability]
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Observe only disposable SQLite fixtures
+        shell: pwsh
+        run: |
+          $env:CAPABILITY_OUTPUT = Join-Path $env:RUNNER_TEMP evidence
+          Copy-Item diagnostics/r13/test_capability.py $env:RUNNER_TEMP
+          Set-Location $env:RUNNER_TEMP
+          python -m pip install pytest
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -m pytest -q --noconftest test_capability.py --junitxml="$env:CAPABILITY_OUTPUT/junit.xml"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: capability-${{ matrix.os }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
