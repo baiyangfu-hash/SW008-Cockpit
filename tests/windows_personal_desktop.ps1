@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Bundle,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [string]$RowProbe
 )
 $ErrorActionPreference = 'Stop'
 $Bundle = (Get-Item -LiteralPath $Bundle).FullName
@@ -124,6 +125,18 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
             if ($LASTEXITCODE -ne 0) { throw "Could not capture reopened GUI: $stage" }
         }
         $requestId = Read-Drafts $root $Goal
+        if ($RowProbe -and $Reopen) {
+            $prefix = Join-Path $Evidence $stage
+            $projectsJson = & $bundledPython -I -B -X utf8 -m auto_pm -w $root project list --json
+            if ($LASTEXITCODE) { throw 'Cannot identify the row probe project' }
+            $entries = @(($projectsJson -join "`n") | ConvertFrom-Json)
+            if ($entries.Count -ne 1 -or -not $entries[0].project_id) { throw 'Ambiguous row probe project' }
+            @{ project_id=$entries[0].project_id; project_path=$root; request_id=$requestId;
+               goal=$Goal; pid=$gui.Id; exe_sha256=(Get-FileHash -LiteralPath $exe).Hash } |
+                ConvertTo-Json | Set-Content -Encoding utf8 "$prefix-cli.json"
+            & $RowProbe $gui.Id $prefix
+            if ($LASTEXITCODE) { throw "Row probe failed at $stage" }
+        }
         $beforeStatus = & $bundledPython -I -B -X utf8 -m auto_pm -w $root studio status
         if ($LASTEXITCODE -ne 0) { throw "Unable to read studio state for $stage" }
         $beforeClose = $beforeStatus -join "`n" | ConvertFrom-Json

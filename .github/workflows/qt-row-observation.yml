@@ -1,0 +1,51 @@
+name: Fixed Windows EXE row observation
+on:
+  push:
+    branches: [codex/qt-row-evidence]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  observe:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 47691710933
+          github-token: ${{ github.token }}
+          artifact-ids: 16005893797
+          merge-multiple: true
+          path: ${{ runner.temp }}/fixed-kit
+      - name: Observe the archived candidate in independent project profiles
+        shell: pwsh
+        run: |
+          $kit = Join-Path $env:RUNNER_TEMP 'fixed-kit/SW008-Cockpit-Windows-x64.zip'
+          if ((Get-FileHash $kit).Hash -ne '3817d3efd04aa43689466fe4f3d373e450090997bf10e51e1e0c9b102cb03cd0') { throw 'Candidate ZIP mismatch' }
+          $target = Join-Path $env:RUNNER_TEMP 'fixed'
+          python -I -m zipfile -e $kit $target
+          if ($LASTEXITCODE) { throw 'Extraction failed' }
+          $bundle = Join-Path $target 'SW008-Cockpit-Trial'
+          if ((Get-FileHash "$bundle/SW008-Cockpit-Trial.exe").Hash -ne '37085752e7c7caf43e36b65dcf6ef436849739f1ac9f6187e806e0d2f2d1eb7a') { throw 'Candidate EXE mismatch' }
+          $fx = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319"
+          $refs = @('UIAutomationClient','UIAutomationTypes','WindowsBase') | ForEach-Object { "/reference:$fx/WPF/$_.dll" }
+          $probe = Join-Path $env:RUNNER_TEMP 'RowProbe.exe'
+          & "$fx/csc.exe" /nologo /codepage:65001 "/out:$probe" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll @refs tests/desktop_row_probe/RowProbe.cs
+          if ($LASTEXITCODE) { throw 'Observer compilation failed' }
+          ./tests/windows_personal_desktop.ps1 -Bundle $bundle -Evidence "$env:RUNNER_TEMP/rows" -RowProbe $probe
+      - name: Compare visible rows to independent CLI identities
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python -I -X utf8 tests/desktop_row_probe/evaluate.py "$env:RUNNER_TEMP/rows"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fixed-exe-qt-rows
+          path: ${{ runner.temp }}/rows
+          if-no-files-found: error
