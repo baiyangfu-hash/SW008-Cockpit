@@ -1,0 +1,32 @@
+name: R1 candidate protection timing
+on:
+  push:
+    branches: [codex/r1-windows-protection-diagnostic]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  original-wheel:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 47611846050
+          artifact-ids: 15972750103
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/input
+      - name: Check original wheel and run only the timed-out group
+        run: python -I tests/r1_protection_diagnostic.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r1-protection-diagnostic
+          path: ${{ runner.temp }}/protection-diagnostic/evidence/
+          if-no-files-found: error
