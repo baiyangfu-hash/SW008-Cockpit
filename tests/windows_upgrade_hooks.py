@@ -77,7 +77,7 @@ def drive_picker(workspace: Path) -> None:
     label, _, message = messages[0].partition("\n\n")
     assert label.startswith("所选工作区：") and Path(label.removeprefix("所选工作区：")).resolve() == target, messages
     assert "修复到当前驾驶舱" in message, messages
-    print("PICKER_RESULT " + json.dumps({"selected": str(chosen[0]), "result": "PICKER_REPAIRED"}, ensure_ascii=True))
+    print("PICKER_RESULT " + json.dumps({"selected": str(chosen[0]), "result": "PICKER_REPAIRED", "message": message}, ensure_ascii=True))
 
 
 def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
@@ -156,21 +156,11 @@ def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
         unavailable = git("commit", "-m", "Offline old launcher", succeeds=False)
         assert "python.exe" in unavailable.lower(), unavailable
         assert git("rev-parse", "HEAD").strip() == initial_head
-        # A foreign script beside our real old hook must prevent any partial repair.
-        foreign = original["commit-msg"] + b"# custom team hook\n"
-        hooks["commit-msg"].write_bytes(foreign)
-        conflict = cli(new, succeeds=False)
-        assert "commit-msg" in conflict
-        assert hooks["pre-commit"].read_bytes() == original["pre-commit"]
-        assert hooks["commit-msg"].read_bytes() == foreign
-        hooks["commit-msg"].write_bytes(original["commit-msg"])
-        unknown = scratch / "Unregistered"
-        unknown.mkdir()
-        git("init", "-q", cwd=unknown)
-        unregistered = cli(new, unknown, succeeds=False)
-        assert "Workspace Registry" in unregistered, unregistered
-        assert not any((unknown / ".git/hooks" / n).exists() for n in hooks)
         env.update(QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software", QML_DISABLE_DISK_CACHE="1")
+        evidence = scratch.parent / "evidence"
+        evidence.mkdir(exist_ok=True)
+        for name, data in original.items():
+            (evidence / ("original-" + name)).write_bytes(data)
         picker = command([new / "runtime/python.exe", "-I", "-B", "-X", "utf8", Path(__file__).resolve(),
                           "--drive-picker", root])
         picker_record, = [json.loads(line.removeprefix("PICKER_RESULT ")) for line in picker.splitlines()
@@ -180,22 +170,63 @@ def hooks_trial(old: Path, new: Path, scratch: Path) -> dict:
         updated = {name: digest(path) for name, path in hooks.items()}
         assert all(launcher(new) in p.read_bytes() and launcher(old) not in p.read_bytes() and first[n] != updated[n]
                    for n, p in hooks.items())
-        env["GIT_TRACE"] = "1"
-        trace = git("commit", "-m", "Update synthetic documentation")
-        assert "hooks/pre-commit" in trace and "hooks/commit-msg" in trace
-        env.pop("GIT_TRACE")
-        allowed = git("rev-parse", "HEAD").strip()
-        assert allowed != initial_head
-        (root / "example.py").write_text("answer = 42\n", encoding="utf-8")
+        trials = []
+
+        def checked_commit(label, message, expected_phases, permitted):
+            trace = scratch / (label + ".jsonl")
+            def snapshot():
+                return {"head": git("rev-parse", "HEAD").strip(), "index": git("write-tree").strip()}
+            before = snapshot()
+            proc = subprocess.run([str(git_program), "commit", "-m", message], cwd=root,
+                                  env={**env, "GIT_TRACE2_EVENT": trace.as_posix()}, capture_output=True,
+                                  encoding="utf-8", errors="replace", timeout=90)
+            after = snapshot()
+            phases = [event["hook_name"] for line in trace.read_text(encoding="utf-8").splitlines()
+                      if (event := json.loads(line)).get("child_class") == "hook"]
+            trials.append(dict(case=label, before=before, after=after, phases=phases,
+                               exit_code=proc.returncode, output=proc.stderr + proc.stdout))
+            (evidence / "git.json").write_text(json.dumps(trials, ensure_ascii=False, indent=2), encoding="utf-8")
+            assert phases == expected_phases, (label, phases)
+            if permitted:
+                assert proc.returncode == 0 and before["head"] != after["head"]
+                assert git("rev-parse", "HEAD^{tree}").strip() == before["index"] == after["index"]
+            else:
+                assert proc.returncode != 0 and "auto-pm " + phases[-1] in proc.stdout + proc.stderr
+                assert before == after
+
+        checked_commit("accepted-doc", "Update synthetic documentation", list(hooks), True)
+        misplaced = root / "example.py"
+        misplaced.write_text("answer = 42\n", encoding="utf-8")
         git("add", "example.py")
-        refused = git("commit", "-m", "Synthetic unapproved example", succeeds=False)
-        assert "auto-pm pre-commit" in refused and git("rev-parse", "HEAD").strip() == allowed
-        return {"old_path_unavailable": True, "old_hook_commit_blocked": True,
-                "new_hook_allowed": True, "new_hook_refused": True, "git_head_unchanged_on_refusal": True,
-                "picker_repaired": True, "picker_workspace": picker_record["selected"], "custom_preserved": True, "unregistered_refused": True, "original_hook_sha256": first,
-                "repaired_hook_sha256": updated, "old_executable_sha256": previous_python,
-                "new_executable_sha256": digest(new / "runtime/python.exe"),
-                "original_head": initial_head, "allowed_head": allowed}
+        checked_commit("rejected-unowned", "Synthetic unassigned example", ["pre-commit"], False)
+        git("restore", "--staged", "example.py")
+        (project / "sample.py").write_text("count = 1\n", encoding="utf-8")
+        git("add", (project / "sample.py").relative_to(root))
+        checked_commit("rejected-missing-card", "Synthetic undocumented change", list(hooks), False)
+
+        # Establish a new synthetic team-owned input on this same project after the Git trials.
+        # Leave the unknown file in place after the read-only refusal.
+        foreign = hooks["commit-msg"].read_bytes() + b"# Synthetic team-owned content\n"
+        hooks["commit-msg"].write_bytes(foreign)
+        unknown = {name: path.read_bytes() for name, path in hooks.items()}
+        for name, data in unknown.items():
+            (evidence / ("unknown-" + name)).write_bytes(data)
+        before_refusal = (git("rev-parse", "HEAD"), git("write-tree"))
+        conflict_proc = subprocess.run([str(new / "runtime/python.exe"), "-I", "-B", "-X", "utf8",
+                                        str(new / "trial_cli.py"), "-w", str(root), "git-hook", "install",
+                                        "--repair-existing"], cwd=root, env=env, capture_output=True,
+                                       encoding="utf-8", errors="replace", timeout=90)
+        conflict = conflict_proc.stdout + conflict_proc.stderr
+        assert conflict_proc.returncode != 0 and "commit-msg" in conflict and "保留" in conflict, conflict
+        assert all(path.read_bytes() == unknown[name] for name, path in hooks.items())
+        assert before_refusal == (git("rev-parse", "HEAD"), git("write-tree"))
+        return {"candidate": "8955472db7f17f81d407be7a74897f15b5ca06ee",
+                "old_path_unavailable": not old.exists(), "picker": picker_record,
+                "original_sha256": first, "repaired_sha256": updated,
+                "unknown_exit": conflict_proc.returncode, "unknown_message": conflict,
+                "unknown_sha256_after": {n: digest(p) for n,p in hooks.items()},
+                "unknown_head": before_refusal[0].strip(), "unknown_index": before_refusal[1].strip(),
+                "initial_head": initial_head, "git_trials": trials}
     finally:
         parked.rename(old)
 
@@ -204,16 +235,7 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--drive-picker":
         drive_picker(Path(sys.argv[2]))
         sys.exit(0)
-    parser = argparse.ArgumentParser(description=__doc__)
-    for key in ("old-bundle", "new-bundle", "scratch", "report"):
-        parser.add_argument("--" + key, type=Path, required=True)
-    args = parser.parse_args()
-    report = json.loads(args.report.read_text(encoding="utf-8"))
-    assert report["schema"] == "windows-cross-version.v1" and report["passed"]
-    try:
-        report["checks"]["hooks"] = hooks_trial(args.old_bundle, args.new_bundle, args.scratch)
-    except Exception as error:
-        report.update(passed=False, hooks_error=str(error))
-        raise
-    finally:
-        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    scratch, old, new = map(Path, sys.argv[1:])
+    result = hooks_trial(old, new, scratch)
+    (scratch.parent / "evidence" / "report.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")

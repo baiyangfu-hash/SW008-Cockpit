@@ -1,0 +1,50 @@
+name: R1.4 manual hook disposition
+on:
+  push:
+    branches: [codex/r14-manual-hook-evidence]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: 15983304786
+          run-id: 47638616364
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/candidate
+          merge-multiple: true
+      - name: Verify both packages and exercise the installed workflow
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $old = Join-Path $env:RUNNER_TEMP old
+          $new = Join-Path $env:RUNNER_TEMP new
+          $zip = Join-Path $env:RUNNER_TEMP 'candidate/SW008-Cockpit-Windows-x64.zip'
+          if ((Get-FileHash $zip).Hash -ne '9077b3f70ec4bd71962aa486a68d66917d6b601970d40b101938b9e5fcb226c2') { throw 'Candidate mismatch' }
+          python -I tests/upgrade_package.py baseline $old
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash "$old/SW008-Cockpit-Windows-x64.zip").Hash -ne 'f65253be18c804711ce30b96205bd88b1c479ebda4f653307bdefeb995684311') { throw 'Previous package mismatch' }
+          python -I -m zipfile -e $zip $new
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Remove-Item Env:GH_TOKEN
+          python -I tests/windows_upgrade_hooks.py "$env:RUNNER_TEMP/manual-trial" "$old/SW008-Cockpit-Trial" "$new/SW008-Cockpit-Trial"
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: manual-hook-receipts
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: error
