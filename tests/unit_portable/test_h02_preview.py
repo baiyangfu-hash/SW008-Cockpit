@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import shlex
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 
@@ -53,7 +55,7 @@ def inventory(base):
     ("mixed", "preserve"), ("team", "preserve"), ("wrong-root", "原工作室控制根"),
     ("missing-record", "缺少当前维修记录"), ("missing-directory", "原工作室控制根"),
     ("old-record", "incomplete"), ("closed-history", "缺少当前维修记录"),
-    ("wal-present", "旁文件"), ("missing-hooks-directory", "preserve"), ("live-team-config", "preserve"),
+    ("wal-present", "旁文件"), ("wal-header-only", "维修日志格式或写入状态无法核实"), ("missing-hooks-directory", "preserve"), ("live-team-config", "preserve"),
     ("held", "workspace_pair"), ("wrong-project", "工程或目标"), ("configuration-changed", "incomplete"),
 ])
 def test_readonly_hook_preview(tmp_path, monkeypatch, record_property, case, expected):
@@ -101,6 +103,14 @@ def test_readonly_hook_preview(tmp_path, monkeypatch, record_property, case, exp
             if case == "held":
                 repair["awaiting_recovery"] = True
                 append(conn, dict(action="abandon-maintenance", state=state))
+    wal_header = None
+    if case == "wal-header-only":
+        db = root / ".auto-pm/studio-state.sqlite"
+        with closing(sqlite3.connect(db)) as setup:
+            assert setup.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        siblings = [Path(str(db) + suffix) for suffix in ("-wal", "-shm", "-journal")]
+        wal_header = db.read_bytes()[18:20].hex()
+        assert wal_header == "0202" and not any(path.exists() for path in siblings)
     if case == "wal-present":
         (root / ".auto-pm/studio-state.sqlite-wal").write_bytes(b"synthetic side file to preserve")
     if case == "missing-hooks-directory":
@@ -123,6 +133,10 @@ def test_readonly_hook_preview(tmp_path, monkeypatch, record_property, case, exp
     detail, audit = got.stderr.rsplit("OBSERVED ", 1)
     observations = json.loads(audit)
     assert "Traceback" not in detail and all(e[0] != "subprocess.Popen" or e[1] == "stat" for e in observations), detail
+    if wal_header:
+        assert not any(event == "sqlite3.connect" for event, _ in observations)
+        assert not any(path.exists() for path in siblings)
+        assert db.read_bytes()[18:20].hex() == wal_header
     assert before == after
     assert "fixture-private" not in got.stdout + detail and "synthetic-private-reference" not in got.stdout + detail
     output = json.loads(got.stdout) if got.stdout.strip() else None
@@ -135,4 +149,4 @@ def test_readonly_hook_preview(tmp_path, monkeypatch, record_property, case, exp
     else:
         assert got.returncode == 1 and expected in detail, detail
     record_property("observation", json.dumps(dict(case=case, output=output, stderr=detail, exit=got.returncode,
-                    calls=observations, before=before, after=after), ensure_ascii=False))
+                    calls=observations, wal_header=wal_header, before=before, after=after), ensure_ascii=False))
