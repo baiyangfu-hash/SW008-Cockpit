@@ -128,7 +128,10 @@ class _CliGroup(click.Group):
         name, command, remaining = super().resolve_command(ctx, args)
         # Click resolves the group before invoking its parent callback. The disabled
         # command needs only Click's argument parsing, even on a first-ever launch.
-        if command is continuity_group and remaining[:1] == ["restore-backup"]:
+        # This group has no value options. Click accepts an option terminator
+        # between the group and its subcommand (continuity -- restore-backup).
+        subcommand = remaining[1:2] if remaining[:1] == ["--"] else remaining[:1]
+        if command is continuity_group and subcommand == ["restore-backup"]:
             ctx.meta["skip_app_context"] = True
         return name, command, remaining
 

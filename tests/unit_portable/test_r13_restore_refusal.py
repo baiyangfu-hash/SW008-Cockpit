@@ -10,6 +10,7 @@ import sys
 import sysconfig
 from pathlib import Path
 
+from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.infrastructure.continuity_backup import ContinuityBackupError, ContinuityBackupService
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.state_backup import CONFIG_RELATIVE, PROJECT_RELATIVE, REMOTE_SUBDIR
@@ -110,7 +111,8 @@ def refuse(base, case):
             env["AUTO_PM_AGENT"] = "codex"
         flags = ["--yes", "--approval-evidence-ref", "user-confirmation:synthetic"] if agent else []
         before = inventory(base)
-        result = command(*console(), "--control-root", root, "continuity", "restore-backup", backup,
+        separator = ["--"] if agent else []
+        result = command(*console(), "--control-root", root, "continuity", *separator, "restore-backup", backup,
                          *flags, cwd=base, check=False, env=env)
         after = inventory(base)
         assert result.returncode == 1 and "无法安全原地恢复" in result.stderr, result
@@ -160,7 +162,12 @@ def retrieved_copy(base):
     command("git", "init", "-q", cwd=seed)
     service = ContinuityBackupService(seed)
     service.initialize("2099-01-01T00:00:00+00:00", "synthetic")
+    draft = PlanningDraft.from_intent(PmIntent(request_id="REQ-SYNTHETIC-RESTORE",
+                                             subject_project_id="SW-2099-001", objective="Synthetic record",
+                                             acceptance_criteria=("Verify downloaded copy",)))
+    service.create_planning_draft(draft)
     path, report = service.backup()
+    assert report.events > 0 and report.head_event_hash
     service.close_read_snapshot()
     data = path.read_bytes()
     packed = gzip.compress(data)

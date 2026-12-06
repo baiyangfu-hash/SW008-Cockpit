@@ -122,6 +122,14 @@ jobs:
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
         run: python3 -I tests/readback_windows_personal.py "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Retain the downloaded portable ledger-boundary receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-ledger-boundary
+          path: |
+            ${{ runner.temp }}/kit/acceptance/restore-boundary.json
+            ${{ runner.temp }}/kit/provenance.json
+          if-no-files-found: error
       - name: Check the cross-version record against the independently downloaded release candidate
         if: inputs.verify_upgrade
         env:
