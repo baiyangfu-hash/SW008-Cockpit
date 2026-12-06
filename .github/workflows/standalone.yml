@@ -30,7 +30,72 @@ concurrency:
   group: standalone-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  protection-input:
+    if: ${{ !((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    outputs:
+      revision: ${{ steps.build.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build once and freeze the complete installed protection collection
+        id: build
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP protection-input
+          python -m pip install --disable-pip-version-check build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m build --wheel --outdir $path .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -X utf8 tests/protection/gate.py freeze $path $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/protection-input
+          if-no-files-found: error
+          overwrite: true
+  protection:
+    needs: protection-input
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [workspace, workflow]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.protection-input.outputs.revision }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/protection-input
+      - name: Run the assigned installed protection cases
+        shell: pwsh
+        run: python -I -X utf8 tests/protection/gate.py ${{ matrix.group }} "$env:RUNNER_TEMP/protection-input" "$env:RUNNER_TEMP/receipt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protection-${{ matrix.group }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          overwrite: true
   windows-installed-wheel:
+    needs: [protection-input, protection]
+    if: ${{ always() && !cancelled() }}
     # The same check must fail if a title asks to reuse artifacts after product changes.
     runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) && 'ubuntu-latest' || 'windows-latest' }}
     permissions:
@@ -70,14 +135,26 @@ jobs:
         if: runner.os == 'Windows'
         with:
           python-version: "3.12"
-      - name: Build only this repository's wheel
+      - uses: actions/download-artifact@v4
         if: runner.os == 'Windows'
+        with:
+          pattern: protection-*
+          path: ${{ runner.temp }}/receipts
+      - name: Bind protection evidence to this run before installed acceptance
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROTECTION_RESULT: ${{ needs.protection.result }}
+          INPUT_RESULT: ${{ needs.protection-input.result }}
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m build --wheel --outdir "$env:RUNNER_TEMP/product-wheel" .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($env:PROTECTION_RESULT -ne 'success' -or $env:INPUT_RESULT -ne 'success') { throw 'Required protection job failed or missing' }
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?per_page=100" > "$env:RUNNER_TEMP/receipts/jobs.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/product-wheel" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/receipts/protection-input/*.whl" "$env:RUNNER_TEMP/product-wheel"
+          python -I -m unittest discover -s tests/protection -p test_receipts.py
+          exit $LASTEXITCODE
       - name: Install outside source and verify CLI, QML, workspace reads, uninstall
         if: runner.os == 'Windows'
         shell: pwsh
@@ -88,7 +165,7 @@ jobs:
           if (Test-Path -LiteralPath "requirements/windows-py312.txt") {
             $constraintArgs = @("--constraints", (Resolve-Path -LiteralPath "requirements/windows-py312.txt").Path)
           }
-          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" @constraintArgs
+          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" --protection-receipts "$env:RUNNER_TEMP/receipts" @constraintArgs
           exit $LASTEXITCODE
       - name: Preserve diagnostic evidence
         id: accepted-wheel

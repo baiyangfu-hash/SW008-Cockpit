@@ -26,6 +26,11 @@ M2_SUITES = (
     "test_project_spec_snapshot", "test_spec_coverage_report",
 )
 
+PROTECTION_MODULES = (
+    *(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES,
+    "test_r1_worktree", "test_r1_vartable_export", "test_r1_entrypoints_final",
+)
+
 RUN_REQUIRED_TESTS = """
 import sys
 from pathlib import Path
@@ -183,6 +188,7 @@ def main() -> int:
     parser.add_argument("--wheel", required=True)
     parser.add_argument("--report-dir", required=True)
     parser.add_argument("--constraints", help="Optional audited pip constraints; does not install its contents")
+    parser.add_argument("--protection-receipts", type=Path, help="Verify the Windows groups from this CI run")
     args = parser.parse_args()
     wheel, reports = Path(args.wheel).resolve(), Path(args.report_dir).resolve()
     assert wheel.is_file(), f"Missing wheel: {wheel}"
@@ -289,18 +295,23 @@ def main() -> int:
                     str(plain_folder_probe), str(reports / "plain-draft-checks.xml"),
                 ], 120)
                 # Keep the protection tests outside the checkout so all product imports come from the wheel.
-                protection_tests = trial / "project-data-tests"
-                protection_tests.mkdir()
-                modules = [*(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES, "test_r1_worktree", "test_r1_vartable_export", "test_r1_entrypoints_final"]
-                for module in modules:
-                    test_file = f"{module}.py"
-                    (protection_tests / test_file).write_bytes(
-                        (source / "tests/unit_portable" / test_file).read_bytes()
-                    )
-                stage("08-project-data-protection", [
-                    str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
-                    str(protection_tests), str(reports / "project-data-checks.xml"),
-                ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
+                if args.protection_receipts:
+                    stage("08-project-data-protection", [
+                        str(python), "-I", "-X", "utf8", str(source / "tests/protection/gate.py"), "verify",
+                        str(args.protection_receipts.resolve()), str(wheel), str(reports),
+                    ])
+                else:
+                    protection_tests = trial / "project-data-tests"
+                    protection_tests.mkdir()
+                    for module in PROTECTION_MODULES:
+                        test_file = f"{module}.py"
+                        (protection_tests / test_file).write_bytes(
+                            (source / "tests/unit_portable" / test_file).read_bytes()
+                        )
+                    stage("08-project-data-protection", [
+                        str(python), "-I", "-X", "utf8", "-c", RUN_REQUIRED_TESTS,
+                        str(protection_tests), str(reports / "project-data-checks.xml"),
+                    ], 720)  # The installed suite now includes full Git worktrees and real Qt journeys on Windows.
                 release_suite = trial / "release-checks"
                 for relative in (
                     "scripts/promote_release.py", "tests/test_release_promotion.py",
