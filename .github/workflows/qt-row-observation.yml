@@ -36,7 +36,8 @@ jobs:
           $fx = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319"
           $refs = @('UIAutomationClient','UIAutomationTypes','WindowsBase') | ForEach-Object { "/reference:$fx/WPF/$_.dll" }
           $probe = Join-Path $env:RUNNER_TEMP 'RowProbe.exe'
-          & "$fx/csc.exe" /nologo /codepage:65001 "/out:$probe" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll @refs tests/desktop_row_probe/RowProbe.cs
+          $source = (Get-Item -LiteralPath 'tests/desktop_row_probe/RowProbe.cs').FullName
+          & "$fx/csc.exe" /nologo /codepage:65001 "/out:$probe" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll @refs $source
           if ($LASTEXITCODE) { throw 'Observer compilation failed' }
           ./tests/windows_personal_desktop.ps1 -Bundle $bundle -Evidence "$env:RUNNER_TEMP/rows" -RowProbe $probe
       - name: Compare visible rows to independent CLI identities
