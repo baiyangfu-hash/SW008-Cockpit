@@ -425,7 +425,7 @@ Rectangle {
                     }
 
                     Text {
-                        text: root.currentProjectId !== "" ? 
+                        text: root.currentProjectId !== "" ?
                               "当前活跃项目: " + root.currentProjectId :
                               "⚠️ 未选择活跃项目 (请先返回项目列表，点击一个项目进入工作台)"
                         font.pixelSize: Theme.fontSizeSm

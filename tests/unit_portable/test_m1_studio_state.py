@@ -762,12 +762,13 @@ transition(sys.argv[1], project_id=sys.argv[2], action="enter-maintenance", pin=
 def test_h04_guidance_stays_with_selected_project(workspace):
     import sys
 
-    from auto_pm.application.core.local_project_registration import register_local_folder
-
     root, first_id = workspace
-    second = root / "Second project"
+    second_id = "SW-2099-902"
+    second = root / f"{second_id}_Second"
     second.mkdir()
-    second_id = register_local_folder(root, second).project_id
+    (second / ".copier-answers.yml").write_text(json.dumps({
+        "project_id": second_id, "project_name": "Second", "stack": "python",
+    }), encoding="utf-8")
     enter(workspace, "hooks")
     history = studio_history(root)
     result = subprocess.run(
