@@ -68,6 +68,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Installed sharing checks failed' }
           $null = ($result -join "`n") | ConvertFrom-Json -ErrorAction Stop
           $result | Set-Content -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/delivery/acceptance/sharing.json"
+          & $python -I -B -X utf8 tests/unit_portable/test_r13_restore_refusal.py "$scratch/restore-boundary" "$env:RUNNER_TEMP/delivery/acceptance/restore-boundary.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Portable ledger restore boundary failed' }
           $desk = & $python -I -B -X utf8 tests/installed_desk_launcher.py $scratch
           if ($LASTEXITCODE -ne 0) { throw 'Portable Agent desk authentication failed' }
           $desk | Set-Content -Encoding utf8 -LiteralPath "$env:RUNNER_TEMP/delivery/acceptance/agent-desk.json"
@@ -120,6 +122,14 @@ jobs:
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
         run: python3 -I tests/readback_windows_personal.py "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
+      - name: Retain the downloaded portable ledger-boundary receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: portable-ledger-boundary
+          path: |
+            ${{ runner.temp }}/kit/acceptance/restore-boundary.json
+            ${{ runner.temp }}/kit/provenance.json
+          if-no-files-found: error
       - name: Check the cross-version record against the independently downloaded release candidate
         if: inputs.verify_upgrade
         env:

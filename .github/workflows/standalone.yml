@@ -63,6 +63,40 @@ jobs:
           path: ${{ runner.temp }}/protection-input
           if-no-files-found: error
           overwrite: true
+  linux-ledger-boundary:
+    needs: protection-input
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.protection-input.outputs.revision }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/input
+      - name: Verify the same wheel outside the source tree
+        run: |
+          mkdir "$RUNNER_TEMP/linux-ledger"
+          cp tests/unit_portable/{test_r13_restore_refusal,test_m1_studio_gate,test_database_upgrade_format,test_personal_workspace}.py "$RUNNER_TEMP/linux-ledger/"
+          cd "$RUNNER_TEMP/linux-ledger"
+          sha256sum "$RUNNER_TEMP"/input/*.whl > wheel.sha256
+          python -m venv "$RUNNER_TEMP/ledger-venv"
+          source "$RUNNER_TEMP/ledger-venv/bin/activate"
+          python -m pip install "$RUNNER_TEMP"/input/*.whl 'pytest>=8,<10'
+          python -I -m pytest --import-mode=importlib -q --junitxml=results.xml .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-ledger-boundary
+          path: |
+            ${{ runner.temp }}/linux-ledger/results.xml
+            ${{ runner.temp }}/linux-ledger/wheel.sha256
+          if-no-files-found: error
   protection:
     needs: protection-input
     runs-on: windows-latest

@@ -1,4 +1,4 @@
-"""Online backup, verification and restore of the Continuity ledger (``.auto-pm/continuity.db``).
+"""Online backup and verification of the Continuity ledger (``.auto-pm/continuity.db``).
 
 Why the SQLite backup API on top of the store's strict read snapshot, and not a plain file copy:
 
@@ -17,9 +17,7 @@ Every backup is verified before it is published: full ``integrity_check``, schem
 to this tool, and the whole event hash chain recomputed with the store's own formula. A manifest
 next to each file records its SHA-256 so later byte tampering is reported as well.
 
-Nothing here changes the store's schema, its hash chain or how it writes; restore only swaps
-whole files, and it never deletes the ledger it replaces: those files are moved, untouched, into
-the backup directory.
+In-place restore is unavailable: no supported layout guarantees exclusive ownership through a file-set switch.
 """
 
 from __future__ import annotations
@@ -28,10 +26,8 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
-from collections.abc import Iterator
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,9 +42,6 @@ from auto_pm.infrastructure.control_root_guard import (
     is_link_like,
     require_safe_workspace_path,
 )
-from auto_pm.infrastructure.sqlite_compat import require_writer
-from auto_pm.infrastructure.studio_guard import studio_action
-from auto_pm.infrastructure.studio_journal import set_current_backup
 
 BACKUP_RELATIVE_DIR = Path(".auto-pm") / "backups" / "continuity"
 MANIFEST_SCHEMA = "continuity-backup.v1"
@@ -73,6 +66,12 @@ def _self_numbered_event_id(event_type: str, idempotency_key: str, payload: obje
         return f"EVT-{hashlib.sha256(idempotency_key.encode()).hexdigest()[:16].upper()}"
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return f"RISK-{digest[:16].upper()}"
+
+
+IN_PLACE_RESTORE_UNAVAILABLE = (
+    "当前版本无法安全原地恢复账本。要检查已下载的副本，请指定文件，例如 auto-pm "
+    'continuity verify-backup "备份文件的完整路径" --json。'
+)
 
 
 class ContinuityBackupError(ContinuityStoreError):
@@ -270,7 +269,7 @@ def verify_backup_file(path: str | Path) -> LedgerReport:
 
 
 class ContinuityBackupService(ContinuityStore):
-    """Back up, verify and restore this workspace's ledger; only reads the live file except during restore."""
+    """Back up and verify this workspace's ledger."""
 
     def __init__(self, workspace_root: str | Path, backup_dir: str | Path | None = None) -> None:
         super().__init__(workspace_root)
@@ -391,98 +390,6 @@ class ContinuityBackupService(ContinuityStore):
             return inspect_connection(conn, self.db_path, "", self.db_path.stat().st_size)
 
     # ---------------------------------------------------------------- restore
-    @studio_action(lambda self: self.workspace_root, ContinuityBackupError)
     def restore(self, backup: str | Path, *, now: datetime | None = None) -> RestoreResult:
-        """Replace the live ledger with a verified backup; the replaced files are moved aside, never deleted."""
-
-        self._require_control_root()
-        source = Path(backup).resolve()
-        report = verify_backup_file(source)
-        if not report.ok:
-            raise ContinuityBackupError("备份未通过校验，拒绝恢复：" + "；".join(report.findings))
-        db_path = self._validated_db_path()
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp = (now or self._utc_now()).astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
-        staged = db_path.with_name(f"{db_path.name}.restoring")
-        staged.unlink(missing_ok=True)
-        shutil.copyfile(source, staged)
-        _fsync(staged)
-        if _sha256(staged) != report.sha256:
-            staged.unlink(missing_ok=True)
-            raise ContinuityBackupError("备份复制到账本目录时内容发生变化，已放弃恢复")
-        replaced_dir: Path | None = None
-        try:
-            with closing(sqlite3.connect(staged.as_uri() + "?mode=ro&immutable=1", uri=True)) as copy:
-                require_writer(copy, ContinuityBackupError)
-            with self._exclusive_quiesce(db_path):
-                set_current_backup(db_path.parent, "")
-                replaced_dir = self._move_aside(db_path, stamp)
-                os.replace(staged, db_path)
-        finally:
-            staged.unlink(missing_ok=True)
-        restored = self.verify_live()
-        if not restored.ok or (restored.events, restored.head_event_hash) != (
-            report.events,
-            report.head_event_hash,
-        ):
-            raise ContinuityBackupError(
-                "恢复后复查与备份不一致；原账本保存在 "
-                f"{replaced_dir or '（原来就没有账本）'}：" + "；".join(restored.findings)
-            )
-        self._mark_ledger_established()
-        return RestoreResult(source, restored, replaced_dir)
-
-    @staticmethod
-    @contextmanager
-    def _exclusive_quiesce(db_path: Path) -> Iterator[None]:
-        """Refuse while any other connection has the ledger open; fold the WAL so the moved file is whole.
-
-        EXCLUSIVE locking mode set before the first access makes SQLite take the file lock itself
-        instead of the shared-memory index, so it is refused by every other open connection, even
-        an idle one, on Windows and POSIX alike.
-        """
-
-        if not db_path.exists():
-            yield
-            return
-        try:
-            with closing(sqlite3.connect(db_path, timeout=0.5, isolation_level=None)) as conn:
-                conn.execute("PRAGMA locking_mode=EXCLUSIVE")
-                conn.execute("BEGIN EXCLUSIVE")
-                require_writer(conn, ContinuityBackupError)
-                versions = ContinuityStore._schema_versions(conn)
-                if len(versions) > 1 or not versions.issubset(_KNOWN_SCHEMA_VERSIONS):
-                    raise ContinuityBackupError("原账本格式较新，请使用兼容版本核对并恢复。")
-                conn.execute("COMMIT")
-                busy, _log, _done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                if int(busy) != 0:
-                    raise ContinuityBackupError("账本正在被其他程序使用（驾驶舱开着？），请先关掉再恢复")
-        except sqlite3.OperationalError as error:
-            raise ContinuityBackupError(
-                f"账本正在被其他程序使用（驾驶舱开着？），请先关掉再恢复：{error}"
-            ) from error
-        yield
-
-    def _move_aside(self, db_path: Path, stamp: str) -> Path | None:
-        present = [path for path in (db_path, *(Path(f"{db_path}{s}") for s in _SIDECAR_SUFFIXES)) if path.exists()]
-        if not present:
-            return None
-        target = self.backup_dir / f"replaced-{stamp}"
-        serial = 2
-        while target.exists():
-            target = self.backup_dir / f"replaced-{stamp}-{serial}"
-            serial += 1
-        target.mkdir(parents=True)
-        moved: list[tuple[Path, Path]] = []
-        try:
-            for path in present:
-                destination = target / path.name
-                os.replace(path, destination)
-                moved.append((path, destination))
-        except OSError as error:
-            for original, destination in reversed(moved):
-                os.replace(destination, original)
-            raise ContinuityBackupError(
-                f"无法移开现有账本（Windows 上通常是驾驶舱还开着）：{error}"
-            ) from error
-        return target
+        """Compatibility entry point. No supported layout guarantees a safe in-place switch."""
+        raise ContinuityBackupError(IN_PLACE_RESTORE_UNAVAILABLE)
