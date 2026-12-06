@@ -91,7 +91,7 @@ def execute(mode, root):
         cmd.append(str(root / "plan/manifest.json"))
     started = time.time()
     monotonic = time.monotonic()
-    timing = dict(host=platform.node(), setup_start=start, start=started, setup_seconds=started-started)
+    timing = dict(host=platform.node(), runner=os.environ["RUNNER_NAME"], setup_start=start, start=started, setup_seconds=started-start)
     try:
         with (evidence / "pytest.log").open("wb") as log:
             subprocess.run(cmd, cwd=caller, env=env, stdout=log, stderr=subprocess.STDOUT, check=True, timeout=720)
@@ -142,7 +142,17 @@ def verify(root):
         assert reported == expected
         actual.extend(reported)
     assert Counter(actual) == Counter(ids)
-    assert len({v["host"] for v in timings.values()}) == len(GROUPS)
+    # Hosted workers can share a hostname. Bind each receipt to the Actions job
+    # and distinct runner allocated to this attempt by GitHub.
+    jobs = read(root / "actions-jobs.json")["jobs"]
+    runner_ids = []
+    for name in GROUPS:
+        job, = [j for j in jobs if j["name"] == f"check ({name})"]
+        assert job["conclusion"] == "success" and "windows-latest" in job["labels"]
+        assert job["runner_name"] == timings[name]["runner"] and job["runner_id"] > 0
+        runner_ids.append(job["runner_id"])
+        timings[name].update(runner_id=job["runner_id"], job_id=job["id"])
+    assert len(set(runner_ids)) == len(GROUPS)
     span = max(t["end"] for t in timings.values()) - min(t["start"] for t in timings.values())
     assert 0 < span <= 720, f"Combined protection wall clock exceeded: {span}"
     out = root / "pr24-summary"

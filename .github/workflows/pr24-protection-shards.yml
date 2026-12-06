@@ -48,11 +48,13 @@ jobs:
           path: receipts
       - name: Verify all group results, identities and the shared wall-clock limit
         env:
+          GH_TOKEN: ${{ github.token }}
           FREEZE_RESULT: ${{ needs.freeze.result }}
           GROUP_RESULT: ${{ needs.check.result }}
         run: |
           test "$FREEZE_RESULT" = success
           test "$GROUP_RESULT" = success
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" > receipts/actions-jobs.json
           python3 -I tests/ci_pr24/check.py summary receipts
       - uses: actions/upload-artifact@v4
         with:
