@@ -1,0 +1,94 @@
+name: I04 fixed candidate observation
+on:
+  push:
+    branches: [codex/i04-candidate-evidence]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  personal:
+    runs-on: windows-latest
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15998131180'
+          run-id: '47672286218'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/kit
+          merge-multiple: true
+      - name: Observe the original portable desktop and its CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = [IO.Directory]::CreateDirectory("$env:RUNNER_TEMP/receipt").FullName
+          $zip = "$env:RUNNER_TEMP/kit/SW008-Cockpit-Windows-x64.zip"
+          $proof = Get-Content "$env:RUNNER_TEMP/kit/provenance.json" -Raw | ConvertFrom-Json
+          if ($proof.product_commit -cne '042a3b411d8b15b3df80ac610f157cac8b8c8361' -or
+              $proof.wheel_sha256 -cne 'd1e214ae39f3fc09aeff485214a974a76256bdef9853352ad44dcf6f7dec196d' -or
+              (Get-FileHash $zip).Hash -ne '20f6beec7be8e5731d6866ccaa71d05a5d1dd766df2cb19cc80d5047508ca9b8') { throw 'Candidate binding mismatch' }
+          Copy-Item "$env:RUNNER_TEMP/kit/provenance.json" $dir
+          if (@('AUTO_PM_AGENT','CLAUDECODE','CLAUDE_CODE_ENTRYPOINT','CODEX_SANDBOX','CODEX_SANDBOX_NETWORK_DISABLED','CODEX_THREAD_ID','AI_AGENT') | Where-Object { [Environment]::GetEnvironmentVariable($_) }) { throw 'Synthetic runner is already marked as an agent' }
+          python -I -m zipfile -e $zip "$env:RUNNER_TEMP/unpacked"
+          if ($LASTEXITCODE) { throw 'Could not extract original kit' }
+          ./tests/i04/desktop.ps1 -Bundle "$env:RUNNER_TEMP/unpacked/SW008-Cockpit-Trial" -Evidence $dir
+      - if: always()
+        shell: pwsh
+        env:
+          OBSERVATION_STATUS: ${{ job.status }}
+        run: |
+          $dir = [IO.Directory]::CreateDirectory("$env:RUNNER_TEMP/receipt").FullName
+          python -I tests/i04/report.py $dir personal
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: i04-personal-windows
+          path: ${{ runner.temp }}/receipt/
+  governed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15997047897'
+          run-id: '47672286218'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/input/new
+          merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: '15826943710'
+          run-id: '47307751781'
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/input/old
+          merge-multiple: true
+      - name: Inspect distinct installed runtime and pointer using the actual CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipt"
+          python -m venv "$RUNNER_TEMP/fixture-venv"
+          source "$RUNNER_TEMP/fixture-venv/bin/activate"
+          pip install --disable-pip-version-check "$RUNNER_TEMP"/input/new/*.whl
+          python -B tests/i04/governed.py "$RUNNER_TEMP/i04" "$RUNNER_TEMP/input" "$RUNNER_TEMP/receipt/governed.json"
+      - if: always()
+        env:
+          OBSERVATION_STATUS: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/receipt"
+          python -I tests/i04/report.py "$RUNNER_TEMP/receipt" governed
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: i04-governed-linux
+          path: ${{ runner.temp }}/receipt/
