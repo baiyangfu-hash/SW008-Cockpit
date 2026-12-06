@@ -35,7 +35,10 @@ Rectangle {
 
     // ── 内部状态 ────────────────────────────────────────
     property string currentProjectId: ""
-    onCurrentProjectIdChanged: if (visible) loadData()
+    onCurrentProjectIdChanged: {
+        resultMessage = ""
+        loadData()
+    }
     property var settingsData: ({})
     property var pmSessionData: ({})
     property string errorMessage: ""
@@ -61,8 +64,8 @@ Rectangle {
             pmSessionData = {"error": "未启用 PM_SESSION 服务"}
         }
         // 加载门禁安装状态
-        if (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "") {
-            isGitHooksInstalled = workbenchBridge.isHooksInstalled(mainWindow.currentProjectId)
+        if (root.currentProjectId !== "") {
+            isGitHooksInstalled = workbenchBridge.isHooksInstalled(root.currentProjectId)
         } else {
             isGitHooksInstalled = false
         }
@@ -161,6 +164,7 @@ Rectangle {
 
     Text {
         id: resultBanner
+        objectName: "settingsResultBanner"
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: navBar.bottom
@@ -168,6 +172,7 @@ Rectangle {
         anchors.rightMargin: Theme.spacingMd
         visible: resultMessage !== ""
         text: resultMessage
+        textFormat: Text.PlainText
         font.pixelSize: Theme.fontSizeSm
         color: Theme.textPrimary
         wrapMode: Text.Wrap
@@ -420,8 +425,8 @@ Rectangle {
                     }
 
                     Text {
-                        text: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "") ? 
-                              "当前活跃项目: " + mainWindow.currentProjectId :
+                        text: root.currentProjectId !== "" ?
+                              "当前活跃项目: " + root.currentProjectId :
                               "⚠️ 未选择活跃项目 (请先返回项目列表，点击一个项目进入工作台)"
                         font.pixelSize: Theme.fontSizeSm
                         color: Theme.textPrimary
@@ -430,16 +435,16 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Theme.spacingSm
-                        visible: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "")
+                        visible: root.currentProjectId !== ""
 
                         Text {
-                            text: "门禁激活状态:"
+                            text: "专业钩子安装状态:"
                             font.pixelSize: Theme.fontSizeSm
                             color: Theme.textSecondary
                         }
 
                         Text {
-                            text: root.isGitHooksInstalled ? "🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)" : "🟡 未激活 (未装配 Git 提交门禁)"
+                            text: root.isGitHooksInstalled ? "已识别专业 pre-commit" : "未识别专业 pre-commit"
                             font.pixelSize: Theme.fontSizeSm
                             font.bold: true
                             color: root.isGitHooksInstalled ? Theme.success : Theme.warning
@@ -449,13 +454,14 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Theme.spacingSm
-                        visible: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "")
+                        visible: root.currentProjectId !== ""
 
                         PrimaryButton {
                             text: "安装门禁"
+                            objectName: "installProfessionalHookButton"
                             enabled: !root.isGitHooksInstalled
                             onClicked: {
-                                var res = workbenchBridge.installHooks(mainWindow.currentProjectId)
+                                var res = workbenchBridge.installHooks(root.currentProjectId)
                                 resultMessage = res.message
                                 loadData()
                             }
@@ -466,7 +472,7 @@ Rectangle {
                             type: "danger"
                             enabled: root.isGitHooksInstalled
                             onClicked: {
-                                var res = workbenchBridge.uninstallHooks(mainWindow.currentProjectId)
+                                var res = workbenchBridge.uninstallHooks(root.currentProjectId)
                                 resultMessage = res.message
                                 loadData()
                             }
@@ -474,13 +480,6 @@ Rectangle {
 
                         Item { Layout.fillWidth: true }
                     }
-                }
-            }
-
-            Connections {
-                target: (typeof mainWindow !== "undefined") ? mainWindow : null
-                function onCurrentProjectIdChanged() {
-                    loadData()
                 }
             }
 

@@ -639,3 +639,145 @@ def test_complete_previous_workspace_hooks_wait_for_owner_review(workspace, monk
     result = workspace_cli(root, "git-hook", "install", "--repair-existing")
     assert result.exit_code == 0, result.output
     assert [p.read_bytes() for p in paths] == [s.replace(old.encode(), new.encode()) for s in before]
+
+
+_HOOK_SETTINGS_PROBE = """
+import json, sys
+from pathlib import Path
+from PySide6.QtCore import QMetaObject, QObject, QUrl
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtWidgets import QApplication
+import auto_pm
+from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.workbench_facade import WorkbenchFacade
+from auto_pm.ui.qml.bridges.system_bridge import SystemBridge
+from auto_pm.ui.qml.bridges.workbench_bridge import WorkbenchBridge
+app = QApplication([])
+bridge = WorkbenchBridge(WorkbenchFacade(ProjectService(sys.argv[1])))
+system = SystemBridge()
+engine = QQmlApplicationEngine()
+for key, value in (("workbenchBridge", bridge), ("systemBridge", system)):
+    engine.rootContext().setContextProperty(key, value)
+engine.load(QUrl.fromLocalFile(str(Path(auto_pm.__file__).parent / "ui/qml/views/SettingsView.qml")))
+view, = engine.rootObjects()
+assert view.setProperty("currentProjectId", sys.argv[2])
+button = view.findChild(QObject, "installProfessionalHookButton")
+assert button and button.property("enabled")
+assert QMetaObject.invokeMethod(button, "clicked")
+app.processEvents()
+banner = view.findChild(QObject, "settingsResultBanner")
+message = banner.property("text")
+assert message and banner.property("visible")
+assert QMetaObject.invokeMethod(view, "loadData")
+assert banner.property("text") == message
+if len(sys.argv) > 3:
+    assert view.setProperty("currentProjectId", sys.argv[3])
+    app.processEvents()
+    assert not banner.property("text") and not banner.property("visible")
+    assert QMetaObject.invokeMethod(button, "clicked")
+    app.processEvents()
+    second = banner.property("text")
+    assert banner.property("visible") and "未修复" in second
+    assert ("工程：" + sys.argv[4]) in second.splitlines()[0]
+    assert second != message
+    assert view.setProperty("currentProjectId", sys.argv[2])
+    assert not banner.property("text")
+print(json.dumps(message))
+"""
+
+
+def test_h04_guidance_after_launcher_retirement(workspace, tmp_path):
+    """Two installations read one maintenance record, including after its evidence goes stale."""
+    import sys
+    import venv
+    from pathlib import Path
+
+    from test_m1_hooks import git as git_result
+    from test_m1_hooks import workspace_cli
+
+    root, identifier = workspace
+    old = tmp_path / "old cockpit"
+    venv.EnvBuilder(with_pip=False, symlinks=False).create(old)
+    old_python = old / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    site_dir, = old.glob("**/site-packages")
+    # Share this installed wheel and its dependencies, but use a disposable real interpreter.
+    dirs = [p for p in sys.path if Path(p).name in ("site-packages", "dist-packages")]
+    (site_dir / "installed-wheel.pth").write_text("\n".join(dirs) + "\n", encoding="utf-8")
+    cmd = [str(old_python), "-I", "-X", "utf8", "-m", "auto_pm.ui.cli", "-w", str(root)]
+    subprocess.run([*cmd, "git-hook", "install"], cwd=root, check=True, timeout=60)
+    tracked = root / "sample.py"
+    tracked.write_bytes(b"answer = 42\n")
+    git(root, "add", "sample.py")
+    guard = git_result(root, "commit", "-m", "Synthetic undocumented change", check=False)
+    assert guard.returncode and "auto-pm pre-commit" in guard.stderr
+    setup = """
+import sys
+from auto_pm.application.core.studio_state_service import transition
+transition(sys.argv[1], project_id=sys.argv[2], action="enter-maintenance", pin=sys.argv[3],
+           reason="Synthetic recovery", condition="Owner reviews original hooks", target="hooks")
+"""
+    subprocess.run([str(old_python), "-I", "-c", setup, str(root), identifier, PIN], cwd=root, check=True)
+    original_history = studio_history(root)
+    assert original_history[-1]["state"]["maintenance"]["hook_launcher"]["argv"][0] == old_python.as_posix()
+    hooks = root / ".git/hooks"
+    paths = [tracked, hooks / "pre-commit", hooks / "commit-msg", root / ".git/config"]
+
+
+    def snapshot():
+        return [(p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in paths]
+
+    def check(expected):
+        before = snapshot()
+        process = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", "-c", _HOOK_SETTINGS_PROBE, str(root), identifier],
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+            cwd=root, text=True, encoding="utf-8", capture_output=True, timeout=60,
+        )
+        assert process.returncode == 0, process.stderr
+        gui_message = json.loads(process.stdout.strip().splitlines()[-1])
+        cli = workspace_cli(root, "git-hook", "install", "--repair-existing")
+        assert cli.exit_code != 0 and gui_message in cli.output, (gui_message, cli.output)
+        with pytest.raises(StudioStateError) as caught:
+            action(workspace, "repair-hook")
+        for message in (gui_message, str(caught.value)):
+            for field in ("未修复", str(root), "pre-commit", "commit-msg", "拒绝原因", "工程负责人", expected):
+                assert field in message
+            assert "上次检查通过" not in message
+        assert snapshot() == before and studio_mode(root) == "MAINTENANCE"
+        assert studio_history(root) == original_history
+
+    check("状态未知")
+    old_python.rename(old_python.with_name("retired-python"))
+    check("受信启动器缺失")
+    check("受信启动器缺失")
+    config = paths[-1].read_bytes()
+    git(root, "config", "user.name", "Another synthetic team")
+    check("状态未知")
+    paths[-1].write_bytes(config)
+    with paths[2].open("ab") as stream:
+        stream.write(b"\n# Synthetic team modification\n")
+    check("状态未知")
+
+
+def test_h04_guidance_stays_with_selected_project(workspace):
+    import sys
+
+    root, first_id = workspace
+    second_id = "SW-2099-902"
+    second = root / f"{second_id}_Second"
+    second.mkdir()
+    (second / ".copier-answers.yml").write_text(json.dumps({
+        "project_id": second_id, "project_name": "Second", "stack": "python",
+    }), encoding="utf-8")
+    enter(workspace, "hooks")
+    history = studio_history(root)
+    result = subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-c", _HOOK_SETTINGS_PROBE,
+         str(root), first_id, second_id, str(second)],
+        cwd=root, env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+        capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    first = json.loads(result.stdout.strip().splitlines()[-1])
+    assert first.splitlines()[0] == f"未修复。工程：{root}"
+    assert studio_history(root) == history and studio_mode(root) == "MAINTENANCE"
