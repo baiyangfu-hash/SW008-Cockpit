@@ -57,6 +57,7 @@ from auto_pm.core.constants import (
     get_equipment_type_label,
     get_project_type_label,
     get_template_name,
+    is_siemens_plc_vendor,
 )
 from auto_pm.core.project_service import ProjectService
 from auto_pm.core.template_service import TemplateService
@@ -449,7 +450,13 @@ def cmd_create(
 
     # 根据技术栈选择模板（M3-Iter7: 统一从 core.constants 读取；H-2: 支持 mode 参数）
     tpl_svc = TemplateService(app_ctx.templates_dir)
-    template_name = get_template_name(stack, mode, available=tpl_svc.list_templates())
+    available_templates = tpl_svc.list_templates()
+    template_name = get_template_name(
+        stack,
+        mode,
+        available=available_templates,
+        plc_vendor=plc_vendor or "",
+    )
 
     # 默认项目存放目录：优先使用工作区下的分类目录，废除写死在 auto-pm 源码包的逻辑
     try:
@@ -506,6 +513,16 @@ def cmd_create(
 
         if not load_spec_registry(app_ctx.workspace_root):
             click.echo("PLC 工程创建需要可读且含版本记录的规范登记表。可用 spec vault show 查看当前来源，或用 spec vault set 选择已有库。")
+            ctx.exit(1)
+        if (
+            plc_vendor
+            and not is_siemens_plc_vendor(plc_vendor)
+            and template_name not in available_templates
+        ):
+            console.print(
+                f"[red]错误: 内置起步模板 plc-starter 仅提供 Siemens SCL 样例，不支持品牌 {plc_vendor}；"
+                f"未找到可用模板 {template_name}，请先安装对应品牌的专标模板。[/red]"
+            )
             ctx.exit(1)
 
     # 调用 Copier 模板

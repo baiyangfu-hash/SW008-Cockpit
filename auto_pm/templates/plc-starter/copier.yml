@@ -38,6 +38,10 @@ plc_vendor:
   type: str
   default: Siemens
   when: false
+  validator: >-
+    {% if (plc_vendor | lower) not in ['siemens', '西门子'] %}
+    plc-starter 仅包含 Siemens SCL 样例，不支持品牌 {{ plc_vendor }}
+    {% endif %}
 plc_model:
   type: str
   default: S7-1500

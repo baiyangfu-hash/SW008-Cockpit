@@ -76,7 +76,11 @@ def test_bundled_plc_scl_templates_generate_clean_tia_compatible_modules(tmp_pat
     udt_text = udt_file.read_text(encoding="utf-8")
     assert "{ S7_Optimized_Block := 'TRUE' }" in fb_text
     assert "io_stStation : ST_1001_Station1;" in fb_text
-    assert "CASE s_iStep OF" in fb_text and "ELSE // 安全防死锁分支" in fb_text
+    assert "离线生成起步样例" in fb_text and "离线生成起步样例" in udt_text
+    assert "dCycleMs" in udt_text and "s_dStepTimer := s_dStepTimer + t_dCycleMs;" in fb_text
+    assert "s_dStepTimer + 10" not in fb_text
+    assert "CASE s_iStep OF" in fb_text and "ELSE // 防死锁兜底分支" in fb_text
+    assert fb_text.index("END_CASE;") < fb_text.index("io_stStation.stActuators.bMotorFwd   := FALSE;")
     assert "TYPE ST_1001_Station1 :" in udt_text
 
     linter = SclLinter()
@@ -157,10 +161,17 @@ def test_bundled_plc_starter_respects_spec_vault_guard_and_generates_valid_asset
     assert listed.exit_code == 0, listed.output
     assert "plc-starter" in listed.output and "python-starter" in listed.output
 
-    # Specialist modes and `plc init` must not silently treat plc-starter as plc-standard-project.
+    # Specialist modes, non-Siemens vendors, and `plc init` must not silently fall back to Siemens plc-starter.
     assert get_template_name("plc", "shared-library", available=["plc-starter"]) == "plc-shared-library"
     assert get_template_name("plc", "test-suite", available=["plc-starter"]) == "plc-test-suite"
-    assert get_template_name("plc", "standard-project", available=["plc-starter"]) == "plc-starter"
+    assert (
+        get_template_name("plc", "standard-project", available=["plc-starter"], plc_vendor="Mitsubishi")
+        == "plc-standard-project"
+    )
+    assert (
+        get_template_name("plc", "standard-project", available=["plc-starter"], plc_vendor="Siemens")
+        == "plc-starter"
+    )
     specialist = runner.invoke(
         cli, ["-w", str(isolated_env), "plc", "init", "DJ-2099-942", "--name", "Specialist"]
     )
@@ -176,7 +187,7 @@ def test_bundled_plc_starter_respects_spec_vault_guard_and_generates_valid_asset
     assert "规范登记表" in blocked.output and "spec vault show" in blocked.output
     assert list(isolated_env.iterdir()) == []
 
-    # Configure a read-only synthetic external spec vault and verify end-to-end creation.
+    # Configure a read-only synthetic external spec vault and verify vendor guard + Siemens creation.
     vault = tmp_path / "synthetic-spec-vault"
     vault.mkdir()
     (vault / "905_scl.md").write_text("---\nversion: 1.0.0\n---\n# Synthetic SCL Spec\n", encoding="utf-8")
@@ -198,6 +209,28 @@ def test_bundled_plc_starter_respects_spec_vault_guard_and_generates_valid_asset
     )
     set_vault = runner.invoke(cli, ["-w", str(isolated_env), "spec", "vault", "set", str(vault)])
     assert set_vault.exit_code == 0, set_vault.output
+
+    # Negative check: non-Siemens vendor must NOT silently receive Siemens SCL plc-starter assets.
+    non_siemens = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(isolated_env),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--id",
+            "DJ-2099-944",
+            "--name",
+            "MitsuLine",
+            "--plc-vendor",
+            "Mitsubishi",
+        ],
+    )
+    assert non_siemens.exit_code != 0
+    assert "Mitsubishi" in non_siemens.output and "Siemens" in non_siemens.output
+    assert list(isolated_env.iterdir()) == []
 
     created = runner.invoke(
         cli,
@@ -238,7 +271,12 @@ def test_bundled_plc_starter_respects_spec_vault_guard_and_generates_valid_asset
     parse_payload = json.loads(parsed.output)
     assert parse_payload["success"] is True and parse_payload["entry_count"] == 4
 
-    # Starter SCL files pass SclLinter with 0 errors and 0 warnings.
+    # Starter SCL files pass SclLinter with 0 errors and 0 warnings, and ship no dangling .scltest.
+    assert list(project_path.rglob("*.scltest")) == []
+    for generated_file in project_path.rglob("*"):
+        if generated_file.is_file():
+            assert "GlobalVars_" not in generated_file.read_text(encoding="utf-8")
+
     linter = SclLinter()
     scl_files = sorted((project_path / "02_PLC程序" / "PLC_ST").rglob("*.scl"))
     assert len(scl_files) == 2
@@ -277,4 +315,4 @@ def test_plc_and_hmi_templates_are_sanitized_and_bom_free() -> None:
             text = raw.decode("utf-8")
             for token in forbidden:
                 assert token not in text, f"Forbidden legacy/private token {token!r} found in {path}"
-    assert checked == 14
+    assert checked == 13
