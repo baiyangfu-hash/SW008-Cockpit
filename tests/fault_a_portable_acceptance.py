@@ -157,6 +157,11 @@ def _probe_external_https(proxy_url: str, urls: tuple[str, ...]) -> dict[str, An
     return {"ok": False, "error": last_err}
 
 
+def _write_lf(path: Path, text: str) -> None:
+    """Write UTF-8 text with strict LF endings (no BOM, no CRLF) so `git diff --check` stays clean on Windows."""
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+
+
 def _git(repo: Path, git_exe: str, *args: str) -> subprocess.CompletedProcess[str]:
     env = {
         k: v
@@ -252,37 +257,40 @@ def main() -> int:
     workspace = work_root / "synthetic-fault-a-workspace"
     workspace.mkdir(parents=True, exist_ok=True)
     _git(workspace, str(bundle_git_exe), "init", "-q", "-b", "main")
+    _git(workspace, str(bundle_git_exe), "config", "core.autocrlf", "false")
     _git(workspace, str(bundle_git_exe), "config", "user.name", "Synthetic Owner")
     _git(workspace, str(bundle_git_exe), "config", "user.email", "owner@example.invalid")
-    (workspace / ".gitignore").write_text(".auto-pm/\n", encoding="ascii")
+    _write_lf(workspace / ".gitignore", ".auto-pm/\n")
 
     proj_dir = workspace / pid
     proj_dir.mkdir(parents=True, exist_ok=True)
-    (proj_dir / ".copier-answers.yml").write_text(
+    _write_lf(
+        proj_dir / ".copier-answers.yml",
         json.dumps(
             {"project_id": pid, "project_name": "合成故障A验收工程", "stack": "python", "business_line": "SW"},
             ensure_ascii=False,
-        ),
-        encoding="utf-8",
+        )
+        + "\n",
     )
-    (proj_dir / "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0.1.0"\n', encoding="utf-8")
-    (proj_dir / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
-    (proj_dir / "test_app.py").write_text(
+    _write_lf(proj_dir / "pyproject.toml", '[project]\nname = "demo"\nversion = "0.1.0"\n')
+    _write_lf(proj_dir / "app.py", "VALUE = 1\n")
+    _write_lf(
+        proj_dir / "test_app.py",
         "from app import VALUE\n\n\ndef test_value() -> None:\n    assert VALUE == 2\n",
-        encoding="utf-8",
     )
     ApprovalProofService(workspace).write_working_keys([make_key("SyntheticOwner", pin, n=1024)])
     reg = workspace / "SYS-2026-001_WorkspaceGovernance" / "workspace_registry.json"
     reg.parent.mkdir(parents=True, exist_ok=True)
-    reg.write_text(
+    _write_lf(
+        reg,
         json.dumps(
             {
                 "schema_version": "workspace-registry.v1",
                 "projects": [{"project_id": pid, "project_root": pid, "development_root": pid}],
             },
             ensure_ascii=False,
-        ),
-        encoding="utf-8",
+        )
+        + "\n",
     )
     _git(workspace, str(bundle_git_exe), "add", ".")
     _git(workspace, str(bundle_git_exe), "commit", "-qm", "init synthetic fault-a workspace")
@@ -291,9 +299,10 @@ def main() -> int:
     # Bind synthetic read-only spec vault.
     vault = work_root / "synthetic-spec-vault"
     vault.mkdir(parents=True, exist_ok=True)
-    (vault / "PY-101.md").write_text("---\nspec_id: PY-101\nversion: '1.0'\n---\n# Synthetic Python Spec\n", encoding="utf-8")
-    (vault / "PLC-101.md").write_text("---\nspec_id: PLC-101\nversion: '1.0'\n---\n# Synthetic PLC Spec\n", encoding="utf-8")
-    (vault / "spec_registry.json").write_text(
+    _write_lf(vault / "PY-101.md", "---\nspec_id: PY-101\nversion: '1.0'\n---\n# Synthetic Python Spec\n")
+    _write_lf(vault / "PLC-101.md", "---\nspec_id: PLC-101\nversion: '1.0'\n---\n# Synthetic PLC Spec\n")
+    _write_lf(
+        vault / "spec_registry.json",
         json.dumps(
             {
                 "schema_version": "spec-registry.v1",
@@ -303,8 +312,8 @@ def main() -> int:
                 },
             },
             ensure_ascii=False,
-        ),
-        encoding="utf-8",
+        )
+        + "\n",
     )
     bind_spec_vault(vault)
 
@@ -504,7 +513,7 @@ def main() -> int:
             assert claimed.returncode == 0, claimed.stdout + claimed.stderr
             claimed_json = json.loads(claimed.stdout)
             station_path = Path(claimed_json["workstation"])
-            (station_path / pid / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+            _write_lf(station_path / pid / "app.py", "VALUE = 2\n")
 
             submitted = run_bundle_cli(
                 ["-w", str(workspace), "agent", "desk", "submit", "--project-id", pid, "--request-id", req_id],
