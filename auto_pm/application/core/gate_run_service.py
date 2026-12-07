@@ -36,6 +36,7 @@ from auto_pm.application.core.gate_env_preflight import (
     preflight_problems,
 )
 from auto_pm.infrastructure import memory_preflight
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths
 
 SCHEMA = "gate-run.v1"
 SUMMARY_FILE = "gate_summary.json"
@@ -174,6 +175,7 @@ def child_environment(base: Mapping[str, str] | None = None) -> dict[str, str]:
         if key.upper() in ENV_ALLOW and not key.upper().startswith("AUTO_PM_")
     }
     env.update(ENV_FORCED)
+    enable_windows_git_longpaths(env)
     env.setdefault("QT_QPA_PLATFORM", "offscreen")
     return env
 

@@ -25,6 +25,7 @@ from typing import Any
 from auto_pm.application.core.gate_run_service import GROUPS
 from auto_pm.application.core.release_consistency import check_release_consistency
 from auto_pm.contracts.user_evidence import is_user_confirmation
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.ledger_binding import LedgerBindingError, read_ledger_binding
 from auto_pm.infrastructure.process_probe import windows_command_lines
 
@@ -551,8 +552,14 @@ def _check_deploy_conflicts(root: Path, report: Preflight) -> None:
     if binding is not None:
         report.add("无残留发布冲突", FAIL, "当前外置账本仅支持读取，暂不能记录发布操作")
         return
-    db = root / ".auto-pm" / "continuity.db"
-    if not db.is_file():
+    try:
+        store = ContinuityStore(root)
+        exists = store.ledger_exists()
+        db = store.db_path
+    except ContinuityStoreError as error:
+        report.add("无残留发布冲突", UNVERIFIED, str(error))
+        return
+    if not exists:
         report.add("无残留发布冲突", PASS, "本机账本未初始化（无残留发布任务）")
         return
     slug = re.sub(r"[^A-Za-z0-9]+", "-", report.release_id).strip("-").upper() if report.release_id else ""

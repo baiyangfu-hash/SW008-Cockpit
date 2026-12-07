@@ -26,7 +26,8 @@ from rich.console import Console
 from rich.table import Table
 
 from auto_pm.app_context import AppContext
-from auto_pm.change.change_service import ChangeService, missing_process_scope
+from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.change.change_service import ChangeService, missing_process_scope, process_scope_dirs
 from auto_pm.change.constants import (
     ALL_STATUSES,
     APPROVING_STATUSES,
@@ -37,6 +38,8 @@ from auto_pm.change.constants import (
     URGENCY_LEVELS,
 )
 from auto_pm.change.track_classifier import ChangeTrack, ChangeTrackClassifier
+from auto_pm.infrastructure.personal_planning import change_ledger_directory
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.models import ChangeRequest
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval, require_approval_pin
 from auto_pm.ui.cli.caller_path import CallerPath
@@ -306,9 +309,18 @@ def _display_section_10(cr: ChangeRequest) -> None:
 
 
 @click.group(name="change")
+@click.option("--shared", is_flag=True, help="在个人工作区明确选择工程内已有的共享变更单。")
 @click.pass_context
-def change_group(ctx: click.Context) -> None:
-    """变更管理 - 变更单创建/查询/状态流转"""
+def change_group(ctx: click.Context, shared: bool) -> None:
+    """变更管理。个人工作区新建和办理的变更默认保存在本机，团队工作区仍使用工程变更台账。"""
+    ctx.meta["shared_changes"] = shared
+
+
+def _changes(ctx: click.Context) -> ChangeService:
+    workspace = Path(ctx.obj.workspace_root)
+    if ctx.meta.get("shared_changes"):
+        return ChangeService(str(workspace))
+    return planning_changes(workspace)
 
 
 @change_group.command(name="list")
@@ -329,8 +341,7 @@ def cmd_list(
     默认紧凑模式：关键短列（编号/领域/性质/范围/状态/申请人/日期）不换行，
     标题列单行省略号截断。--full 模式下标题列自动换行完整显示。
     """
-    app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
     summaries = svc.list_change_requests(project_id, status=status, domain=domain)
 
     if not summaries:
@@ -370,14 +381,27 @@ def cmd_list(
     console.print(table)
 
 
+def _print_track(cr: ChangeRequest, listed: list[str], workspace: str | Path) -> None:
+    # §5 also has two automatically included workflow directories. They do not
+    # establish which project files the submitter intends to change.
+    automatic = process_scope_dirs(cr.file_path, workspace) if cr.file_path else []
+    affected = [path for path in listed if path not in automatic]
+    track = ChangeTrackClassifier.classify(cr.domain, cr.business_nature, cr.impact_scope, affected)
+    if not affected:
+        console.print("  推荐通道: Full Track（尚未列明受影响文件）")
+    elif track == ChangeTrack.QUICK:
+        console.print("  推荐通道: Quick Track（局部改动）")
+    else:
+        console.print("  推荐通道: Full Track（按完整流程审查）")
+
+
 @change_group.command(name="show")
 @click.argument("change_number")
 @click.option("--pid", default=None, help="项目编号（跨项目单号冲突时必填，TD-A04 修复）")
 @click.pass_context
 def cmd_show(ctx: click.Context, change_number: str, pid: str | None) -> None:
     """查看变更单详情"""
-    app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
     cr = svc.get_change_request(change_number, project_id=pid)
 
     if cr is None:
@@ -406,6 +430,8 @@ def cmd_show(ctx: click.Context, change_number: str, pid: str | None) -> None:
         console.print("[cyan]参考依据:[/cyan]")
         console.print(cr.references)
 
+    _print_track(cr, svc.read_change_files(cr.change_number, project_id=cr.project_id) or [], ctx.obj.workspace_root)
+
     # M3.5-6: 渲染 §6/§8/§9/§10 章节内容（仅当存在实质内容时显示）
     _display_section_6(cr)
     _display_section_8(cr)
@@ -428,6 +454,11 @@ def cmd_show(ctx: click.Context, change_number: str, pid: str | None) -> None:
 @click.option("--references", "references", default="", help="参考依据")
 @click.option("--planned-date", default=None, help="预计实施日期（YYYY-MM-DD，默认今天）")
 @click.option("--urgency", type=click.Choice(_URGENCY_CHOICES), default="normal", help="紧急程度")
+@click.option("--file", "files", multiple=True, help="本次涉及的仓库相对路径，可重复；写入变更单 §5 并用于分级")
+@click.option(
+    "--files-from", type=CallerPath(exists=True, dir_okay=False, path_type=Path),
+    help="从 UTF-8 文件读取本次涉及的路径，一行一条，可与 --file 合用",
+)
 @click.pass_context
 def cmd_create(
     ctx: click.Context,
@@ -441,11 +472,19 @@ def cmd_create(
     references: str,
     planned_date: str | None,
     urgency: str,
+    files: tuple[str, ...],
+    files_from: Path | None,
 ) -> None:
     """创建变更单（生成 CHG-*.md 文件并更新台帐）"""
     require_runtime_identity(ctx, project_id)
     app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    personal = personal_state_root(app_ctx.workspace_root) is not None
+    if personal and ctx.meta.get("shared_changes"):
+        raise click.ClickException("个人工作区的新建变更默认保存在本机。请使用 change create，--shared 用于办理已有共享变更。")
+    svc = _changes(ctx)
+
+    if files_from is not None:
+        files = (*files, *_read_files_from(ctx, files_from))
 
     try:
         cr = svc.create_change_request(
@@ -459,26 +498,21 @@ def cmd_create(
             references=references,
             planned_date=planned_date,
             urgency=urgency,
-        )
-        track = ChangeTrackClassifier.classify(
-            domain=domain,
-            nature=business_nature,
-            scope=impact_scope,
+            files=files,
         )
         console.print(f"[green]变更单创建成功: {cr.change_number}[/green]")
-        if track == ChangeTrack.QUICK:
-            console.print("  [cyan]通道: Quick Track (轻量通道) ⚡ - 局部改动，推荐简化审批[/cyan]")
-        else:
-            console.print("  [blue]通道: Full Track (完整通道) 🛡️ - 架构/全局改动，需走完整 12 态门禁流转[/blue]")
+        if personal:
+            console.print("  保存位置: 本机个人变更台账")
+        listed = svc.read_change_files(cr.change_number, project_id=project_id) or []
+        _print_track(cr, listed, app_ctx.workspace_root)
         console.print(f"  领域: {domain} ({DOMAINS[domain]})")
         console.print(f"  性质: {business_nature} ({BUSINESS_NATURES[business_nature]})")
         console.print(f"  范围: {','.join(impact_scope)}")
         console.print(f"  状态: {STATUS_LABELS.get(cr.status, cr.status)}")
         if cr.file_path:
             console.print(f"  文件: {cr.file_path}")
-        listed = svc.read_change_files(cr.change_number, project_id=project_id) or []
         if listed:
-            console.print(f"  §5 涉及文件 自动补齐流程目录（流程预检）: {', '.join(listed)}")
+            console.print(f"  §5 涉及文件（含适用流程目录）: {', '.join(listed)}")
     except ValueError as e:
         console.print(f"[red]创建失败: {e}[/red]")
         ctx.exit(1)
@@ -511,7 +545,7 @@ def cmd_verify(
 
     \b
     --ledger-check: 对账门禁，检测台账与 CHG 文件的一致性
-      退出码 0 = 对账无差异，且所有变更单都已在 HEAD 提交里（门禁通过）
+      退出码 0 = 对账无差异，共享变更单另需在 HEAD 提交里（门禁通过）
       退出码 1 = 项目不存在
       退出码 2 = 有差异（门禁失败，需用 ledger reconcile --fix 修复），或有变更单未提交（先提交再验证）
     --section5-dry-run: 只读扫描存量变更单 §5.1 机读路径清单，不修改文件、不阻断（退出码 0）
@@ -529,9 +563,13 @@ def cmd_verify(
         console.print(f"[red]错误: 项目不存在: {project_id}[/red]")
         ctx.exit(1)
 
+    directory = change_ledger_directory(
+        app_ctx.workspace_root, project_id, project_path, shared=bool(ctx.meta.get("shared_changes"))
+    )
+    console.print(f"  台账目录: {directory}", markup=False)
     if section5_dry_run:
-        change_svc = ChangeService(app_ctx.workspace_root)
-        dry_report = change_svc.dry_run_section5_paths(project_id, project_path=str(project_path))
+        change_svc = _changes(ctx)
+        dry_report = change_svc.dry_run_section5_paths(project_id, project_path=str(directory))
         counts = dry_report["counts"]
         console.print()
         console.print(f"[bold cyan]═══ 变更单 §5.1 机读路径存量干跑（只读）: {project_id} ═══[/bold cyan]")
@@ -554,17 +592,16 @@ def cmd_verify(
     from auto_pm.change.ledger_reconciler import LedgerReconciler
 
     reconciler = LedgerReconciler()
-    diff = reconciler.reconcile(project_path)
+    diff = reconciler.reconcile(str(directory))
 
     console.print()
     console.print(f"[bold cyan]═══ 变更单对账门禁: {project_id} ═══[/bold cyan]")
     console.print(f"  [cyan]结果:[/cyan] {diff.summary()}")
 
-    from auto_pm.ui.cli.ledger import exit_with_tracking, print_chg_tracking_warning
+    from auto_pm.ui.cli.ledger import exit_with_tracking
 
     if diff.is_clean:
         console.print("[green]✅ 门禁通过: 台账与变更单文件一致[/green]")
-        exit_with_tracking(ctx, 0, project_path, verbose=verbose, block=True)
     else:
         console.print("[red]❌ 门禁失败: 检测到差异[/red]")
         if diff.missing_in_ledger:
@@ -573,9 +610,13 @@ def cmd_verify(
             console.print(f"  [yellow]台账孤儿 {len(diff.orphan_in_ledger)} 条: {', '.join(diff.orphan_in_ledger)}[/yellow]")
         if diff.status_mismatches:
             console.print(f"  [red]状态不一致 {len(diff.status_mismatches)} 条[/red]")
-        console.print("[dim]提示: 运行 `auto-pm ledger reconcile <PID> --fix` 自动修复缺失行和状态不一致[/dim]")
-        print_chg_tracking_warning(project_path, verbose=verbose, block=True)
-        ctx.exit(2)
+        target = " --shared" if ctx.meta.get("shared_changes") else ""
+        console.print(f"[dim]提示: 运行 `auto-pm ledger reconcile {project_id}{target} --fix` 自动修复缺失行和状态不一致[/dim]")
+
+    code = 0 if diff.is_clean else 2
+    if directory != Path(project_path):
+        ctx.exit(code)
+    exit_with_tracking(ctx, code, directory, verbose=verbose, block=True)
 
 
 @change_group.command(name="transition")
@@ -629,8 +670,8 @@ def cmd_transition(
         # evidence and the deploy bookkeeping brings the user's switch consent; an agent session with neither is refused here.
         refuse_agent_approval(f"把变更单 {change_number} 推到完成", approval_evidence_ref)
     # After the approval PIN (audit 72): a PIN refusal comes first, as it always did; no write happens before this check.
-    require_runtime_identity_for_change(ctx, change_number, pid)
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
+    require_runtime_identity_for_change(ctx, change_number, pid, change_service=svc)
 
     try:
         cr = svc.transition_status(
@@ -744,9 +785,9 @@ def cmd_edit(
     constraint_impacts/domain_impacts 两个 dict 字段因 CLI 输入繁琐，
     留给 GUI EditChangeDialog 编辑（见 spec.md M3.5-8 说明）。
     """
-    require_runtime_identity_for_change(ctx, change_number, pid)
     app_ctx: AppContext = ctx.obj
-    svc = ChangeService(app_ctx.workspace_root)
+    svc = _changes(ctx)
+    require_runtime_identity_for_change(ctx, change_number, pid, change_service=svc)
 
     # 收集实际要更新的字段（跳过 None）
     updates: dict[str, Any] = {}
@@ -815,6 +856,7 @@ def cmd_edit(
             auto_added = [path for path in after_files if path not in updates["files"]]
             console.print(f"  §5 涉及文件 改前: {', '.join(before_files) or '（空）'}")
             console.print(f"  §5 涉及文件 改后: {', '.join(after_files)}")
+            _print_track(cr, after_files, app_ctx.workspace_root)
             if auto_added:
                 console.print(f"  [cyan]自动补齐流程目录（流程预检）: {', '.join(auto_added)}[/cyan]")
             if status_before and cr.status != status_before:  # D-154: the approval no longer covers the new list

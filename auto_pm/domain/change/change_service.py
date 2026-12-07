@@ -41,7 +41,7 @@ from auto_pm.change.document_contract import CLOSURE_REQUIRED_SECTIONS
 from auto_pm.change.file_locator import ChangeFileLocator
 from auto_pm.change.guard_checker import TransitionGuardChecker
 from auto_pm.change.markdown_editor import ChangeMarkdownEditor
-from auto_pm.change.parser import ChgParser
+from auto_pm.change.parser import ChgParser, validate_section5_path_entry
 from auto_pm.change.path_resolver import (
     find_ledger_file,
     get_or_create_ledger_file,
@@ -51,6 +51,7 @@ from auto_pm.core.paths import PG_MONITORING_DIR
 from auto_pm.db.connection import DatabaseManager
 from auto_pm.db.repository import ChangeRequestRepository, ProjectRepository
 from auto_pm.domain.change.status_journal import record_transition
+from auto_pm.infrastructure.studio_guard import studio_action
 from auto_pm.models import ApprovalRecord
 from auto_pm.models.change import ImpactAnalysis
 from auto_pm.models.project import ProjectRecord
@@ -185,7 +186,14 @@ class ChangeService:
     # update_change_request 禁止修改的字段（受保护）
     _PROTECTED_FIELDS: set[str] = {"change_number", "project_id", "status"}
 
-    def __init__(self, workspace_root: str, db: DatabaseManager | None = None, journal_root: str | None = None) -> None:
+    def __init__(
+        self,
+        workspace_root: str,
+        db: DatabaseManager | None = None,
+        journal_root: str | None = None,
+        *,
+        locator: ChangeFileLocator | None = None,
+    ) -> None:
         self.workspace_root = workspace_root
         # 流转记录（status_journal）写到哪个根：默认就是工作区根——驾驶舱命令只在控制根运行，提交钩子读的也是控制根。
         # 与 DB 缓存无关：命令行、pm 命令、SDK 都不带 DB，审批历史表写不进去，提交钩子靠这份记录核对 §3.4 状态行。
@@ -204,7 +212,7 @@ class ChangeService:
             ProjectRepository(db) if db else None
         )
         # M3-Iter2: 组合职责单一的辅助类
-        self._locator = ChangeFileLocator(workspace_root, self._parser)
+        self._locator = locator or ChangeFileLocator(workspace_root, self._parser)
         self._editor = ChangeMarkdownEditor()
         self._guard = TransitionGuardChecker()
 
@@ -250,6 +258,7 @@ class ChangeService:
             current = os.path.dirname(current)
         return None
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def create_change_request(
         self,
         project_id: str,
@@ -263,6 +272,8 @@ class ChangeService:
         planned_date: str | None = None,
         urgency: str = "normal",
         change_number: str | None = None,
+        *,
+        files: tuple[str, ...] = (),
     ) -> ChangeRequest:
         """创建变更单
 
@@ -284,6 +295,14 @@ class ChangeService:
         validate_business_nature(business_nature)
         validate_impact_scope(impact_scope)
         validate_urgency(urgency)
+
+        affected: list[str] = []
+        for path in files:
+            normal, error = validate_section5_path_entry(path)
+            if error or normal is None:
+                raise ValueError(f"涉及文件路径不符合 §5 规则：{error}")
+            if normal not in affected:
+                affected.append(normal)
 
         # P04 may reserve a durable identifier before filesystem creation so a
         # failed write can retry without allocating another CHG.
@@ -345,15 +364,12 @@ class ChangeService:
 
         # 渲染并保存
         content = self._get_generator().render(cr)
+        # Include both the intended artifacts and the process directories before the first write.
+        listed = [*affected, *missing_process_scope(affected, file_path, self.workspace_root)]
+        if listed:
+            content = self._editor.update_files(content, listed)
         write_file(file_path, content)
         cr.file_path = file_path
-        # CHG-SCPT-2026-753: a formal order's §5.1 covers its own project's process directories from the start; later
-        # approval freezes §5.1 (D-154) while the workflow still writes the card and the handoff journal there.
-        process_dirs = process_scope_dirs(file_path, self.workspace_root)
-        if process_dirs:
-            filled = self._editor.update_field(content, "files", process_dirs)
-            if filled != content:
-                write_file(file_path, filled)
         log.info("变更单文件已保存: %s", file_path)
 
         # 更新台帐
@@ -650,6 +666,34 @@ class ChangeService:
                     errors.append(f"[{check_id}] {r.message}: {r.details}")
         return errors
 
+    def _require_approval_scope(self, change_number: str, file_path: str, content: str) -> None:
+        # CHG-SCPT-2026-753: formal approvals must cover their implementation card and handoff journal.
+        missing = missing_process_scope(self._editor.read_files(content) or [], file_path, self.workspace_root)
+        if missing:
+            raise TransitionGuardError(
+                f"变更单 {change_number} 的 §5.1 涉及文件/交付物未覆盖流程产物目录：{'、'.join(missing)}。"
+                "正式单的实施卡与交接记录必然写进这些目录，不列进批准范围会在合并时被拦；"
+                "先用 change edit --file 补列这两条目录（change edit 会自动补齐），再批准"
+            )
+
+    def check_planning_approval_steps(
+        self, change: ChangeRequest, steps: tuple[str, ...], *, approver: str, comment: str
+    ) -> None:
+        """Check each review step before reserving a Decision or modifying the change document."""
+        path = self._locator.find_change_file(change.change_number, project_id=change.project_id, require_unique=True)
+        if not path:
+            raise TransitionGuardError("范围卡的变更单文件不存在")
+        content, _ = read_file_snapshot(path)
+        if not content:
+            raise TransitionGuardError("范围卡的变更单文件无法读取")
+        self._require_approval_scope(change.change_number, path, content)
+        current: str = change.status
+        for target in steps:
+            validate_status_transition(current, target)
+            self._guard.check(change, target, approver, comment)
+            current = target
+
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def transition_status(
         self,
         change_number: str,
@@ -696,16 +740,7 @@ class ChangeService:
             raise
 
         if new_status in _APPROVED_STATUSES:
-            # CHG-SCPT-2026-753: approving freezes §5.1 (D-154) and the merge whitelist reads it, but the formal route
-            # must still write the implementation card and the handoff journal into the project's process directories.
-            # Refuse here (before any write) instead of letting the merge discover the gap after the audit.
-            missing = missing_process_scope(self._editor.read_files(content) or [], file_path, self.workspace_root)
-            if missing:
-                raise TransitionGuardError(
-                    f"变更单 {change_number} 的 §5.1 涉及文件/交付物未覆盖流程产物目录：{'、'.join(missing)}。"
-                    "正式单的实施卡与交接记录必然写进这些目录，不列进批准范围会在合并时被拦；"
-                    "先用 change edit --file 补列这两条目录（change edit 会自动补齐），再批准"
-                )
+            self._require_approval_scope(change_number, file_path, content)
 
         today = datetime.date.today().isoformat()
 
@@ -942,6 +977,7 @@ class ChangeService:
         )
         return sorted(changes, key=lambda c: c.change_number)
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def update_change_request(
         self,
         change_number: str,
@@ -1108,6 +1144,7 @@ class ChangeService:
 
         return updated
 
+    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
     def delete_change_request(
         self, change_number: str, project_id: str | None = None
     ) -> bool:

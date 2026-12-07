@@ -34,6 +34,7 @@ from auto_pm.application.core.agent_worktree_service import (
     caller_alias,
     session_id,
 )
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 SCHEMA = "presence.v1"
 PRESENCE_DIR = "presence"
@@ -63,7 +64,7 @@ class Presence:
 
 
 def _folder(control_root: str | Path) -> Path:
-    return Path(control_root) / ".auto-pm" / PRESENCE_DIR
+    return runtime_data_root(control_root) / PRESENCE_DIR
 
 
 def _key(alias: str, pid: int) -> str:
@@ -88,7 +89,7 @@ def _where(control_root: Path, cwd: Path) -> str:
     try:
         resolved = cwd.resolve()
         root = control_root.resolve()
-        stations = (root / ".auto-pm" / "worktrees").resolve()
+        stations = (runtime_data_root(root) / "worktrees").resolve()
     except OSError:
         return "other"
     if resolved == stations or stations in resolved.parents:

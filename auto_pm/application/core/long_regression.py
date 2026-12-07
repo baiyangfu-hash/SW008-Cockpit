@@ -43,6 +43,7 @@ from auto_pm.contracts.acceptance_command import (
 from auto_pm.contracts.plan_checklist import AcceptanceCheck
 from auto_pm.infrastructure.executable_lookup import find_on_path
 from auto_pm.infrastructure.long_run_core import LongRunError, LongRunMissingError, read_json_file
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 __all__ = ["LONG_CASES", "LongVerdict", "classify", "find_evidence", "run_checks", "start_command"]
 
@@ -322,7 +323,7 @@ def find_evidence(
 ) -> tuple[dict[str, object] | None, str]:
     """(the acceptable ``long-run`` status for this command, "") or (None, why the closest record was refused / that there is none)."""
 
-    base = Path(control_root).joinpath(*RUN_ROOT)
+    base = runtime_data_root(control_root) / "long-run"
     head = _git(worktree, "rev-parse", "HEAD")
     status_text = _git(worktree, "status", "--porcelain", "--untracked-files=no")
     dirty = None if status_text is None else bool(status_text)

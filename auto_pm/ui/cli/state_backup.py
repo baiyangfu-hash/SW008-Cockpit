@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import sys
 from pathlib import Path
 
 import click
@@ -57,7 +58,7 @@ def push_command(ctx: click.Context, dry_run: bool) -> None:
 @click.option("--name", default=None, help="备份目录名或文件名前缀（不填取最新）。")
 @click.pass_context
 def pull_command(ctx: click.Context, name: str | None) -> None:
-    """Bring a backup home (verified); prints the restore command and never replaces the live ledger."""
+    """Bring a backup home (verified); show how to verify the exact downloaded file."""
 
     service = _service(ctx)
     try:
@@ -65,12 +66,14 @@ def pull_command(ctx: click.Context, name: str | None) -> None:
     except StateBackupError as error:
         raise click.ClickException(str(error)) from error
     backup = result.path.resolve()
-    click.echo(f"已取回并校验：{backup}（{result.report.events} 条事件，链完整）")
+    click.echo(f"已取回并校验脱敏备份副本：{backup}（{result.report.events} 条事件，链完整）")
     shell = "PowerShell" if os.name == "nt" else "终端"
-    click.echo(f"要恢复这份备份，请先关闭驾驶舱，再在{shell}中运行：")
+    click.echo(f"在{shell}中复核这份下载副本的文件和事件链：")
+    prefix = "& " if os.name == "nt" else ""
     click.echo(
-        f"  python main.py --control-root {_path_argument(service.workspace_root)} "
-        f"continuity restore-backup {_path_argument(backup)}"
+        f"  {prefix}{_path_argument(Path(sys.executable))} -I -B -m auto_pm.ui.cli "
+        f"--control-root {_path_argument(service.workspace_root)} "
+        f"continuity verify-backup {_path_argument(backup)} --json"
     )
 
 

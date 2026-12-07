@@ -180,6 +180,10 @@ def _sibling(module_name: str, loaded_as: str) -> ModuleType:
     return module
 
 
+# The worker can also be launched as a plain script outside the installed package.
+_without_credentials = _sibling("job_environment", "long_run_job_environment").without_credentials
+
+
 def _preflight_module() -> ModuleType:
     return _sibling("memory_preflight", "long_run_memory_preflight")
 
@@ -315,7 +319,7 @@ if sys.platform == "win32":
 
     def kill_tree(root: int) -> None:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(root)], capture_output=True, check=False, timeout=30)  # noqa: S603, S607
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(root)], env=_without_credentials(os.environ), capture_output=True, check=False, timeout=30)  # noqa: S603, S607
 
     def keep_awake(on: bool) -> None:
         """Ask Windows not to sleep (the call is per thread: the guard repeats it from its own loop)."""
@@ -406,16 +410,17 @@ def launch_detached(argv: list[str], log: Path, cwd: Path) -> int:
     """Start ``argv`` detached from the caller (no console, own process group, own session); its output goes to ``log``.  Returns the pid."""
 
     last: OSError | None = None
+    environment = _without_credentials(os.environ)
     with log.open("ab", buffering=0) as handle:
         for flags in detach_flags():
             try:
                 if sys.platform == "win32":
                     child = subprocess.Popen(  # noqa: S603
-                        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True
+                        argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, creationflags=flags, close_fds=True
                     )
                 else:
                     child = subprocess.Popen(  # noqa: S603
-                        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True
+                        argv, cwd=cwd, env=environment, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True
                     )
                 return child.pid
             except OSError as error:
@@ -452,8 +457,9 @@ def worker_main(run_dir: Path) -> int:
     argv = [str(item) for item in spec["argv"]]
     flags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
     # No lease credential reaches the job (the same rule as the acceptance runner); the spec adds the variables the caller asked for.
-    environment = {key: value for key, value in os.environ.items() if "LEASE" not in key.upper()}
-    environment.update({str(key): str(value) for key, value in dict(spec.get("env") or {}).items()})
+    # Recheck saved overrides too: a spec created by an older version can still contain credentials.
+    overrides = {str(key): str(value) for key, value in dict(spec.get("env") or {}).items()}
+    environment = _without_credentials({**os.environ, **overrides})
     stripped = sorted(name for name in environment if name.upper() in STRIPPED_ENV)
     for name in stripped:
         del environment[name]
@@ -683,7 +689,9 @@ def _abandon(run_dir: Path, reason: str, pids: list[int]) -> None:
 def run_directory(control_root: str | Path, name: str) -> Path:
     if NAME_RE.fullmatch(name) is None:
         raise LongRunError("任务名只能用字母、数字、点、下划线、连字符，且不超过 64 个字符")
-    return Path(control_root).resolve() / RUN_ROOT / name
+    from auto_pm.infrastructure.personal_workspace import runtime_data_root
+
+    return runtime_data_root(control_root) / "long-run" / name
 
 
 def _git_head(cwd: Path) -> str:
@@ -691,7 +699,7 @@ def _git_head(cwd: Path) -> str:
     if git is None:
         return ""
     try:
-        done = subprocess.run([git, "-C", str(cwd), "rev-parse", "HEAD"], capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS)  # noqa: S603
+        done = subprocess.run([git, "-C", str(cwd), "rev-parse", "HEAD"], env=_without_credentials(os.environ), capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS)  # noqa: S603
     except subprocess.TimeoutExpired:
         return ""
     if done.returncode != 0:
@@ -710,7 +718,7 @@ def _git_dirty(cwd: Path) -> bool | None:
         return None
     try:
         done = subprocess.run(  # noqa: S603
-            [git, "-C", str(cwd), "status", "--porcelain", "--untracked-files=no"], capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS
+            [git, "-C", str(cwd), "status", "--porcelain", "--untracked-files=no"], env=_without_credentials(os.environ), capture_output=True, check=False, timeout=GIT_TIMEOUT_SECONDS
         )
     except subprocess.TimeoutExpired:
         return None
@@ -779,7 +787,7 @@ def start(
         "timeout_minutes": timeout_minutes,
         "log": str(run_dir / "run.log"),
     }
-    spec = {"argv": list(argv), "cwd": str(working), "timeout_seconds": timeout_minutes * 60, "guard_poll_seconds": poll_seconds, "env": dict(env or {})}
+    spec = {"argv": list(argv), "cwd": str(working), "timeout_seconds": timeout_minutes * 60, "guard_poll_seconds": poll_seconds, "env": _without_credentials(env or {})}
     _write_json(run_dir / "spec.json", spec)
     _write_json(run_dir / "status.json", status)
     # The guard first: a job must never run unprotected.  If the worker cannot start afterwards, the guard is taken down with it.

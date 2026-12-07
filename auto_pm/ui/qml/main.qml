@@ -20,6 +20,7 @@
 
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import "theme"
 import "views"
@@ -45,41 +46,75 @@ ApplicationWindow {
     // ── 文件监听工具栏状态
     property bool watcherToolbarExpanded: true
     property bool watcherEnabled: false
+    property string studioHoldReason: ""
     property bool syncInProgress: false
     property string watcherStatusText: "就绪"
 
     // ── 全局导航函数（保留 V1.0.0 接口）
     function selectProjectContext(projectId, projectName) {
+        dialogLayer.closePmSessionArchive()
+        var detail = workbenchBridge.getProjectById(projectId)
+        if (!detail || detail.project_id !== projectId) {
+            mainWindow.currentProjectId = ""
+            mainWindow.currentProjectName = ""
+            mainWindow.currentPage = "projectList"
+            projectIdentityDialog.open()
+            return false
+        }
         mainWindow.currentProjectId = projectId
         mainWindow.currentProjectName = projectName
-        if (typeof workbenchBridge !== "undefined" && workbenchBridge !== null) {
-            var detail = workbenchBridge.getProjectById(projectId)
-            if (detail) {
-                mainWindow.currentProjectPhase = detail.phase || "developing"
-                mainWindow.currentProjectStack = detail.stack || "python"
-            } else {
-                mainWindow.currentProjectPhase = "developing"
-                mainWindow.currentProjectStack = "python"
-            }
-        }
+        mainWindow.currentProjectPhase = detail.phase || "developing"
+        mainWindow.currentProjectStack = detail.stack || "python"
         mainWindow.currentPage = "workspace"
         workspaceView.setProject(projectId, projectName)
+        return true
+    }
+
+    Controls.Dialog {
+        id: projectIdentityDialog
+        objectName: "projectIdentityDialog"
+        anchors.centerIn: parent
+        modal: true
+        title: "无法确定工程"
+        standardButtons: Controls.Dialog.Ok
+        Label { text: "项目编号缺失或对应多个工程，请通过设置打开准确的工程目录。" }
+    }
+
+    Controls.Dialog {
+        id: pmInitializationFailure
+        objectName: "pmInitializationFailure"
+        property string problem: ""
+        anchors.centerIn: parent
+        modal: true
+        title: "工程管理初始化未完成"
+        standardButtons: Controls.Dialog.Ok
+        Label { text: pmInitializationFailure.problem; wrapMode: Text.Wrap; width: 380 }
     }
 
     function switchToProjectTab(projectId, projectName, tabIndex) {
-        selectProjectContext(projectId, projectName)
-        mainWindow.currentPage = "workspace"
-        workspaceView.switchTab(tabIndex)
+        if (selectProjectContext(projectId, projectName))
+            workspaceView.switchTab(tabIndex)
     }
 
     function navigateToPage(pageKey) {
         mainWindow.currentPage = pageKey
         if (pageKey === "platformDashboard") platformDashboardView.loadData()
         else if (pageKey === "changeCenter") changeCenterView.loadChanges()
-        else if (pageKey === "specCenter") { specCenterView.loadOverview(); specCenterView.loadEntries(); }
+        else if (pageKey === "specCenter") specBridge.refreshVault()
         else if (pageKey === "reportCenter") reportView.loadData()
         else if (pageKey === "templateManage") templateView.loadData()
         else if (pageKey === "settings") settingsView.loadData()
+    }
+
+    function applyWorkspaceChange(result) {
+        settingsView.resultMessage = result ? result.message : "工作空间切换失败：未知错误"
+        if (result && result.runtime_reloaded) {
+            dialogLayer.closePmSessionArchive()
+            mainWindow.currentProjectId = ""
+            mainWindow.currentProjectName = ""
+            projectModel.setProjects(workbenchBridge.listProjects())
+            settingsView.loadData()
+        }
     }
 
     // ── 背景光晕
@@ -102,7 +137,7 @@ ApplicationWindow {
         id: appHeader
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
         appVersion: "V1.1.0"
-        workspaceRoot: typeof workspace_root !== "undefined" ? workspace_root : ""
+        workspaceRoot: settingsView.settingsData.workspace_root || ""
         onRefreshRequested: {
             if (typeof workbenchBridge !== "undefined" && workbenchBridge !== null) {
                 workbenchBridge.refreshProjects()
@@ -181,6 +216,7 @@ ApplicationWindow {
             WorkspaceView {
                 id: workspaceView
                 onBackToProjectList: mainWindow.currentPage = "projectList"
+                onRequestInitializePm: dialogLayer.openPmInitializeConfirm(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 onRequestEditProject: dialogLayer.openEditProject(workspaceView.currentProjectId, workspaceView.currentProjectName, workspaceView.currentProjectDetail)
                 onRequestDeleteProject: dialogLayer.openDeleteProject(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 onRequestApplyTemplate: dialogLayer.openApplyTemplate(workspaceView.currentProjectId, workspaceView.currentProjectName)
@@ -221,9 +257,11 @@ ApplicationWindow {
             SettingsView {
                 id: settingsView
                 onBackToProjectList: mainWindow.currentPage = "projectList"
-                onRequestArchivePmSession: dialogLayer.openPmSessionArchive()
+                currentProjectId: mainWindow.currentProjectId
+                onRequestArchivePmSession: dialogLayer.openPmSessionArchive(mainWindow.currentProjectId)
                 onRequestShowAbout: dialogLayer.openAbout()
                 onRequestShowGlobalSettings: dialogLayer.openGlobalSettings(settingsView.settingsData.workspace_root || "")
+                onRequestChangeWorkspaceFolder: (folder) => mainWindow.applyWorkspaceChange(workbenchBridge.saveWorkspaceFolder(folder))
             }
 
             // 7. 平台驾驶舱大盘页
@@ -303,7 +341,8 @@ ApplicationWindow {
                     projectModel.setProjects(workbenchBridge.listProjects())
                     workspaceView.setProject(workspaceView.currentProjectId, workspaceView.currentProjectName)
                 } else {
-                    console.warn("[QML main] 初始化项目 PM 失败: " + (result ? result.message : ""))
+                    pmInitializationFailure.problem = (result && result.message) || "请核对工程状态后重试。"
+                    pmInitializationFailure.open()
                 }
             }
         }
@@ -311,20 +350,7 @@ ApplicationWindow {
         onSpecIndexGenerated:     { console.log("[QML main] 规范索引生成完成"); specCenterView.loadEntries() }
         onSpecReportGenerated:    console.log("[QML main] 规范报告生成完成")
         onSpecFrontmatterChecked: console.log("[QML main] 规范 Frontmatter 检查完成")
-        onGlobalSettingsSaved: (wsRoot) => {
-            console.log("[QML main] 全局配置保存成功, workspaceRoot: " + wsRoot)
-            var res = workbenchBridge.saveWorkspaceRoot(wsRoot)
-            if (res && res.config_saved) {
-                settingsView.resultMessage = res.message || "配置已保存"
-                settingsView.loadData()
-                if (res.runtime_reloaded) {
-                    workbenchBridge.refreshProjects()
-                    projectModel.setProjects(workbenchBridge.listProjects())
-                }
-            } else {
-                settingsView.resultMessage = "保存失败: " + (res ? res.message : "未知错误")
-            }
-        }
+        onGlobalSettingsSaved: (wsRoot) => mainWindow.applyWorkspaceChange(workbenchBridge.saveWorkspaceRoot(wsRoot))
     }
 
     // ── 状态栏
@@ -358,16 +384,17 @@ ApplicationWindow {
             spacing: Theme.spacingSm
             PrimaryButton {
                 text: syncInProgress ? "⏳ 同步中" : "🔄 同步"; type: "ghost"
-                Layout.preferredHeight: 32; enabled: !syncInProgress; visible: watcherToolbarExpanded
+                Layout.preferredHeight: 32; enabled: !syncInProgress && !mainWindow.studioHoldReason; visible: watcherToolbarExpanded
                 onClicked: { if (typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null) fileWatcherBridge.syncNow() }
             }
             Switch {
                 checked: mainWindow.watcherEnabled; Layout.preferredHeight: 32; visible: watcherToolbarExpanded
+                enabled: !mainWindow.studioHoldReason
                 onToggled: { if (typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null) fileWatcherBridge.toggleWatcher(checked) }
             }
             Text { text: "监听"; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeXs; visible: watcherToolbarExpanded }
             Text {
-                text: watcherStatusText; color: syncInProgress ? Theme.primary : Theme.textSecondary
+                text: mainWindow.studioHoldReason || watcherStatusText; color: syncInProgress ? Theme.primary : Theme.textSecondary
                 font.pixelSize: Theme.fontSizeXs; Layout.fillWidth: true; elide: Text.ElideRight; visible: watcherToolbarExpanded
             }
             PrimaryButton {
@@ -382,6 +409,8 @@ ApplicationWindow {
     Connections {
         target: typeof fileWatcherBridge !== "undefined" && fileWatcherBridge !== null ? fileWatcherBridge : null
         function onWatcherToggled(enabled) { mainWindow.watcherEnabled = enabled }
+        function onStudioHoldChanged(reason) { mainWindow.studioHoldReason = reason }
+        function onSyncSettled() { mainWindow.syncInProgress = false }
         function onSyncStarted() { mainWindow.syncInProgress = true; mainWindow.watcherStatusText = "同步中..." }
         function onSyncFinished(projects, changes, ms) {
             mainWindow.syncInProgress = false

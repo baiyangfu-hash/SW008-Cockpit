@@ -18,6 +18,7 @@ import yaml
 
 from auto_pm.constraint.guard import FileGuard
 from auto_pm.constraint.models import Workflow, WorkflowRun, WorkflowStep
+from auto_pm.infrastructure.personal_planning import planning_record_path
 from auto_pm.logging.audit import audit_log
 
 _COMMAND_TIMEOUT_SECONDS = 300.0
@@ -36,13 +37,13 @@ def _quoted_for_shell(value: str) -> str:
 class WorkflowEngine:
     """工作流引擎"""
 
-    def __init__(self, workspace_root: Path, guard: FileGuard | None = None) -> None:
+    def __init__(self, workspace_root: Path, guard: FileGuard | None = None, *, execution_root: Path | None = None) -> None:
         self._workspace_root = Path(workspace_root)
+        self._execution_root = execution_root or self._workspace_root
         self._guard = guard or FileGuard(workspace_root)
-        # 数据目录跟随工作空间（与 FileGuard 一致），测试传 tmp_path 自动隔离
-        self._data_dir = self._workspace_root / ".auto-pm" / "constraint"
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._runs_file = self._data_dir / "workflow_runs.json"
+        self._runs_file = planning_record_path(
+            self._workspace_root, ".auto-pm", "constraint", "workflow_runs.json"
+        )
 
     def find_workflows_dir(self) -> Path:
         pkg_dir = Path(__file__).resolve().parent / "definitions" / "workflows"
@@ -145,24 +146,17 @@ class WorkflowEngine:
     ) -> None:
         action = step.action
 
-        if action == "guard":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
+        if action in {"guard", "verify", "check_encoding"}:
+            target = file_path or (Path(params["file"]) if params and params.get("file") else None)
+            if target is None or not target.is_file():
+                raise RuntimeError(f"{action} 需要一个存在的目标文件")
+            if action == "guard":
                 self._guard.take_snapshot(target)
-
-        elif action == "verify":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
-                res = self._guard.verify_snapshot(target)
-                if not res.get("verified", False):
+            elif action == "verify":
+                if not self._guard.verify_snapshot(target).get("verified", False):
                     raise RuntimeError(f"文件快照验证失败: {target}")
-
-        elif action == "check_encoding":
-            target = file_path or (Path(params["file"]) if params and "file" in params else None)
-            if target:
-                res = self._guard.check_encoding(target)
-                if not res["is_healthy"]:
-                    raise RuntimeError(f"编码检查失败: {target}")
+            elif not self._guard.check_encoding(target)["is_healthy"]:
+                raise RuntimeError(f"编码检查失败: {target}")
 
         elif action == "run_cmd":
             cmd = step.command
@@ -173,7 +167,7 @@ class WorkflowEngine:
                     completed = subprocess.run(
                         cmd,
                         shell=True,
-                        cwd=str(self._workspace_root),
+                        cwd=str(self._execution_root),
                         capture_output=True,
                         timeout=_COMMAND_TIMEOUT_SECONDS,
                     )
@@ -200,6 +194,7 @@ class WorkflowEngine:
             "steps_completed": run_record.steps_completed,
             "step_logs": run_record.step_logs,
         })
+        self._runs_file.parent.mkdir(parents=True, exist_ok=True)
         self._runs_file.write_text(
             json.dumps(runs, ensure_ascii=False, indent=2), encoding="utf-8"
         )

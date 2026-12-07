@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import date
@@ -250,10 +251,23 @@ class LedgerReconciler:
         if not _CHANGE_NUMBER_RE.fullmatch(change_number):
             raise ValueError(f"非法变更编号: {change_number}")
         before = self._for_change(self.reconcile(project_path), change_number)
-        if before.is_clean:
-            return before
-        self.auto_fix(project_path, before)
-        return self._for_change(self.reconcile(project_path), change_number)
+        if not before.is_clean:
+            self.auto_fix(project_path, before)
+            remaining = self._for_change(self.reconcile(project_path), change_number)
+            if not remaining.is_clean:
+                return remaining
+        # A project without a readable CHG or without an actual index row can have
+        # zero reported differences. Such a comparison is not evidence of projection.
+        matching = [
+            path for path in scan_change_files(project_path)
+            if os.path.basename(path) == change_number + ".md"
+        ]
+        if len(matching) != 1 or self._parser.parse(matching[0]).change_number != change_number:
+            raise ValueError(f"目标项目缺少可核对的唯一变更单：{change_number}")
+        ledger = find_ledger_file(project_path)
+        if not ledger or change_number not in self._parse_ledger_status_map(ledger):
+            return ReconcileDiff(missing_in_ledger=[change_number])
+        return ReconcileDiff()
 
     @staticmethod
     def _for_change(diff: ReconcileDiff, change_number: str) -> ReconcileDiff:

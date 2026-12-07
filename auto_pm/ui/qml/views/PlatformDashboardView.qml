@@ -71,9 +71,9 @@ Rectangle {
     function _testSubtitle(): string {
         var total = _snapshot.test_total || 0
         if (total > 0) {
-            return total + " 个测试用例"
+            return "通过 " + _snapshot.test_passed + " · 失败 " + _snapshot.test_failed + " · 跳过 " + _snapshot.test_skipped
         }
-        return "暂无测试数据"
+        return "无可核验的测试结果"
     }
 
     function _activeChangeValue(): string {
@@ -174,7 +174,7 @@ Rectangle {
             // 卡片 3：自动化测试通过率
             KpiCard {
                 title: "自动化测试通过率"
-                value: (root._snapshot.test_pass_rate || 0).toFixed(1) + "%"
+                value: root._snapshot.test_total > 0 ? (root._snapshot.test_pass_rate || 0).toFixed(1) + "%" : "—"
                 subtitle: root._testSubtitle()
                 iconText: (root._snapshot.test_pass_rate || 0) >= 95 ? "✓" : "⚠"
                 iconColor: (root._snapshot.test_pass_rate || 0) >= 95 ? Theme.success :

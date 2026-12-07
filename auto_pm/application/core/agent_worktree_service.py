@@ -25,20 +25,24 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
+from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.contracts.intake import NOTE_ACTOR_NO_MARKER, NOTE_ACTOR_UNKNOWN
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     clean_git_environment,
+    managed_worktree_path,
     require_control_root,
-    require_safe_workspace_path,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug, worktree_add_args
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
+from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
 # WS-001 station and branch prefix table: the five agents built in.  Any other AI is registered by the user on this machine
 # (CHG-SCPT-2026-712, the board's "登记新 AI" button or ``main.py agent register <名字>``) and lives in the ledger table
@@ -133,8 +137,7 @@ RUN_PLAN_NAME = re.compile(r"^run-plan-[0-9a-f]{16}$")
 TERMINAL_RUN_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 MAIN_REF = "refs/remotes/origin/main"
 LOCAL_MAIN_REF = "refs/heads/main"
-_GITHUB_MODE_PATH = Path(".auto-pm") / "reports" / "local_merge" / "github_mode.json"
-_GITHUB_MODE_OFF = "关"
+_FETCH_TIMEOUT_SECONDS = 10.0
 _STATIONS_LOCK_SECONDS = 60.0  # 等别的对话开/收工位的最长时间
 # WS-001 / problem pool item 33 rule 4: at most this many directories under ``.auto-pm/worktrees`` at one time.
 # Counted by directory, not by roster: the unregistered shells and ``m3-*`` leftovers are exactly what piles up.
@@ -291,7 +294,7 @@ def ensure_session_id(control_root: str | Path) -> None:
     if fixed:
         os.environ["AUTO_PM_SESSION_ID"] = fixed
         return
-    folder = Path(control_root) / ".auto-pm" / "session-ids"
+    folder = runtime_data_root(control_root) / "session-ids"
     parent = os.getppid()
     path = folder / f"{parent}.txt"
     marker = _process_start_marker(parent)
@@ -385,6 +388,11 @@ def caller_agent() -> str:
     ``AI_AGENT`` (D-75) counts as a marker: ``claude-code_…`` is ``claude``, an unrecognised value is "?".
     """
 
+    return _caller_agent_from_roster(AGENT_ROSTER)
+
+
+def _caller_agent_from_roster(roster: Collection[str]) -> str:
+    """Resolve markers against the exact roster visible to the current operation."""
     found: set[str] = set()
     marker = os.environ.get("AUTO_PM_AGENT", "").strip()
     if marker:
@@ -397,11 +405,11 @@ def caller_agent() -> str:
     if generic:
         # AI_AGENT is the generic convention (Claude Code sets e.g. ``claude-code_2-1-317_agent``).  A value that starts with a
         # roster name is that agent; any other non-empty value is an agent we cannot name, so it is refused ("?"), not let through.
-        named = [name for name in sorted(AGENT_ROSTER) if re.match(rf"{re.escape(name)}(?![a-z0-9])", generic)]
+        named = [name for name in sorted(roster) if re.match(rf"{re.escape(name)}(?![a-z0-9])", generic)]
         found.add(named[0] if named else _UNKNOWN_CALLER)
     if not found:
         return ""
-    if len(found) > 1 or not found <= set(AGENT_ROSTER):
+    if len(found) > 1 or not found <= set(roster):
         return _UNKNOWN_CALLER
     return found.pop()
 
@@ -440,6 +448,7 @@ class Station:
     )
     broken: str = ""  # why this directory is no longer a usable work tree (empty: it is one)
     idle_seconds: int | None = None  # since the last commit / branch switch / opening; None: could not be read
+    fetch_warning: str = ""  # non-empty when default auto fetch degraded to a verifiable local baseline
 
     @property
     def agent(self) -> str:
@@ -503,7 +512,7 @@ def _ledger_run_state(root: Path) -> RunStateLookup:
 
         store = ContinuityStore(root)
         try:
-            if not store.db_path.is_file():
+            if not store.ledger_exists():
                 return None
             run = store.find_run(run_id)
             return None if run is None else str(run.state.value)
@@ -529,7 +538,7 @@ def _ledger_lease_probe(root: Path) -> LeaseProbe:
         from auto_pm.infrastructure.continuity_store import ContinuityStore
 
         store = ContinuityStore(root)
-        if not store.db_path.is_file():
+        if not store.ledger_exists():
             return ""
         wanted = _same_path_key(station)
         now = datetime.now(UTC)
@@ -580,7 +589,7 @@ class AgentWorktreeService:
             raise AgentWorktreeError(
                 f"工位命令只能在控制根执行（本机唯一那份仓库克隆的根目录）: {error}"
             ) from error
-        self._stations_dir = self._root / ".auto-pm" / "worktrees"
+        self._stations_dir = managed_worktree_path(self._root)
         # CHG-SCPT-2026-712: the roster of this control root includes the AIs the user registered in its ledger.
         from auto_pm.application.core.agent_registry import use_ledger_roster
 
@@ -607,7 +616,7 @@ class AgentWorktreeService:
         持有进程崩溃或被杀时由系统自动释放；等不到就报错而不是死等。
         """
 
-        lock_path = self._root / ".auto-pm" / "stations.lock"
+        lock_path = runtime_data_root(self._root) / "stations.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + _STATIONS_LOCK_SECONDS
         handle = os.open(lock_path, os.O_RDWR | os.O_CREAT)
@@ -647,6 +656,7 @@ class AgentWorktreeService:
         finally:
             os.close(handle)
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def open(self, agent: str, card: str, *, fetch: bool = True) -> Station:
         with self._stations_lock():
             return self._open_locked(agent, card, fetch=fetch)
@@ -666,11 +676,16 @@ class AgentWorktreeService:
         do_fetch = fetch and not self._github_off()
         self._make_room(fetch=do_fetch)
         self._require_room_for_a_station()
+        fetch_warning = ""
         if do_fetch:
-            fetched = self._git("fetch", "origin", "main")
-            if fetched.returncode != 0:
-                raise AgentWorktreeError(
-                    f"`git fetch origin main` 失败：{_detail(fetched)}；断网时可加 --no-fetch，用本机现有的 main / origin/main"
+            fetched_ok, fetch_detail = self._fetch_bounded("fetch", "origin", "main")
+            if not fetched_ok:
+                if not (self._ref_exists(LOCAL_MAIN_REF) or self._ref_exists(MAIN_REF)):
+                    raise AgentWorktreeError(
+                        f"`git fetch origin main` 失败：{fetch_detail}；且本机既没有 main 也没有 origin/main，无法确认起点"
+                    )
+                fetch_warning = (
+                    f"远端同步失败（{fetch_detail}），已按本机已有可核对基线继续开本地工位（未同步远端、未核验远端门禁）"
                 )
         base_ref = self._open_base_ref()
         if self._git("check-ref-format", "--branch", branch).returncode != 0:
@@ -683,14 +698,17 @@ class AgentWorktreeService:
         self._require_inside(path)
         self._stations_dir.mkdir(parents=True, exist_ok=True)
         self._require_inside(path)
-        added = self._git("worktree", "add", "--no-track", "-b", branch, str(path), base_ref)
+        added = self._git(*worktree_add_args(
+            self._root, path, ("--no-track", "-b", branch), base_ref, error_type=AgentWorktreeError,
+        ))
         if added.returncode != 0:
             raise AgentWorktreeError(f"建工位失败：{_detail(added)}")
         self._record_borrow(agent, branch)
         self._write_holder_note(agent)
-        return self._inspect(
+        station = self._inspect(
             path, registered=True, branch=branch, head=self._out("rev-parse", base_ref)
         )
+        return replace(station, fetch_warning=fetch_warning) if fetch_warning else station
 
     # ── borrowing (D-58) ─────────────────────────────────────────────
 
@@ -742,7 +760,7 @@ class AgentWorktreeService:
 
     @property
     def _notes_dir(self) -> Path:
-        return self._root / ".auto-pm" / "station-holders"
+        return runtime_data_root(self._root) / "station-holders"
 
     def _write_holder_note(self, agent: str) -> None:
         """记下谁开的这个别名工位（会话 ID、进程号、对话标题），兜底回收靠它判断持有者还在不在。只给别名工位记。"""
@@ -793,6 +811,7 @@ class AgentWorktreeService:
             return {}
         return loaded if isinstance(loaded, dict) else {}
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def release(self, agent: str, *, via: str = "release") -> ReleaseResult:
         """对话结束时回收自己的别名工位：先把工位里的一切（含未提交、未跟踪的文件）存成救援引用，再收目录。
 
@@ -824,7 +843,7 @@ class AgentWorktreeService:
         """追加一行回收记录；写不进去只丢记录，不能让回收本身失败或留下半截。"""
 
         line = {"at": datetime.now(UTC).isoformat(), **record}
-        folder = self._root / ".auto-pm" / "logs"
+        folder = runtime_data_root(self._root) / "logs"
         try:
             folder.mkdir(parents=True, exist_ok=True)
             with (folder / "station-reclaim.jsonl").open("a", encoding="utf-8") as handle:
@@ -869,17 +888,22 @@ class AgentWorktreeService:
     def _save_rescue_ref(self, path: Path, agent: str) -> str:
         """工位里有任何没进分支的东西（改动、未跟踪文件）就存成救援引用并返回引用名；干净则返回空串。"""
 
-        status = self._git("status", "--porcelain=v1", "--untracked-files=all", cwd=path)
+        status = self._git(
+            "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all", "--ignored=traditional", cwd=path
+        )
         if status.returncode != 0:
             raise AgentWorktreeError(f"回收前读不出工位状态：{_detail(status)}；不回收")
-        if not status.stdout.strip():
+        entries = [entry for entry in status.stdout.split("\0") if entry]
+        if any(entry.startswith("!! ") and not _is_tool_cache(entry[3:]) for entry in entries):
+            raise StationRefusedError("工位含被 Git 忽略的非缓存文件，救援快照无法保存。请先移存这些文件再回收。")
+        if not any(not entry.startswith("!! ") for entry in entries):
             return ""
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         ref = f"refs/rescue/{agent}/{stamp}"
-        temp_index = self._root / ".auto-pm" / "tmp" / f"rescue-{agent}-{stamp}.index"
+        temp_index = runtime_data_root(self._root) / "tmp" / f"rescue-{agent}-{stamp}.index"
         temp_index.parent.mkdir(parents=True, exist_ok=True)
         env = {
-            **os.environ,
+            **clean_git_environment(),
             "GIT_INDEX_FILE": str(temp_index),
             "GIT_AUTHOR_NAME": "auto-pm",
             "GIT_AUTHOR_EMAIL": "auto-pm@localhost",
@@ -902,11 +926,19 @@ class AgentWorktreeService:
             return step.stdout.strip()
 
         try:
-            run("read-tree", "HEAD")
+            head = self._out("rev-parse", "HEAD", cwd=path)
+            staged_tree = self._out("write-tree", cwd=path)
+            parents = ["-p", head]
+            if staged_tree != self._out("rev-parse", f"{head}^{{tree}}", cwd=path):
+                # The first parent remains the original branch. The optional second
+                # parent preserves staged-only content even after a subsequent edit.
+                index_commit = run("commit-tree", staged_tree, "-p", head, "-m", f"rescue index {agent} {stamp}")
+                parents.extend(("-p", index_commit))
+            run("read-tree", staged_tree)
             run("add", "-A", "--", ".")
             tree = run("write-tree")
-            commit = run("commit-tree", tree, "-p", "HEAD", "-m", f"rescue {agent} {stamp}")
-            updated = self._git("update-ref", ref, commit)
+            commit = run("commit-tree", tree, *parents, "-m", f"rescue {agent} {stamp}")
+            updated = self._git("update-ref", ref, commit, "")
             if updated.returncode != 0:
                 raise AgentWorktreeError(f"存救援快照失败（update-ref）：{_detail(updated)}；不回收")
         finally:
@@ -914,6 +946,7 @@ class AgentWorktreeService:
                 temp_index.unlink()
         return ref
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def touch_heartbeat(self, agent: str, *, min_interval_seconds: float = 0.0) -> bool:
         """刷新别名工位的心跳（并把持有进程号更新成当前这个对话的）。没有这个工位的记录就什么都不做，返回 False。
 
@@ -1001,7 +1034,8 @@ class AgentWorktreeService:
     def reclaim_stale(self, *, apply: bool = False) -> list[tuple[str, str]]:
         """列出（加 ``apply`` 则回收）持有者已不在的别名工位和孤儿持有者记录；工位回收走 release，所以一样先存救援引用。"""
 
-        with self._stations_lock():
+        admission = studio_write(self._root, "reclaim_stale", StationRefusedError) if apply else contextlib.nullcontext()
+        with admission, self._stations_lock():
             stale = self.stale_aliases()
             orphans = self.orphan_records()
             if apply:
@@ -1061,7 +1095,8 @@ class AgentWorktreeService:
         try:
             candidates = self.stale_aliases()
             if candidates and fetch and not self._github_off():
-                self._fetch_prune()  # "merged into main" must be judged on what GitHub has now
+                if self._fetch_prune():  # "merged into main" must be judged on what GitHub has now
+                    return
         except OSError:
             return
         for name, _reason in candidates:
@@ -1185,6 +1220,7 @@ class AgentWorktreeService:
 
     # ── close ────────────────────────────────────────────────────────
 
+    @studio_action(lambda self: self._root, AgentWorktreeError)
     def close(self, agent: str, *, fetch: bool = True) -> CloseResult:
         with self._stations_lock():
             return self._close_locked(agent, fetch=fetch)
@@ -1324,7 +1360,7 @@ class AgentWorktreeService:
             return report
         # D-74: removal must not interleave with a concurrent ``open``/``release``/``close``; ``_remove_station`` re-reads the
         # station just before deleting, but only under the same lock that those commands take.
-        with self._stations_lock():
+        with studio_write(self._root, "sweep", StationRefusedError), self._stations_lock():
             for item, station in plans:
                 if not item.remove:
                     continue
@@ -1387,6 +1423,11 @@ class AgentWorktreeService:
             return SweepItem(target, station.kind, False, refusal)
         if station.kind == "run-plan":
             run_id = station.name.upper()
+            if station.name.startswith("~"):
+                slug = verified_compact_run_slug(station.name, station.branch)
+                if not RUN_PLAN_NAME.fullmatch(slug):
+                    return SweepItem(target, "run-plan", False, "无法从登记分支确认这个短目录的原 Run，保留")
+                run_id = slug.upper()
             try:
                 state = self._run_state(run_id)
             except Exception as error:  # noqa: BLE001 - a ledger read failure keeps the worktree
@@ -1706,7 +1747,7 @@ class AgentWorktreeService:
         locked: bool = False,
         deep: bool = True,
     ) -> Station:
-        kind = _kind(path.name)
+        kind = _kind(path.name, branch)
         broken = _broken_reason(path)
         if broken:
             # Never run Git inside it: with no ``.git`` of its own, Git walks up and answers for the control root
@@ -1829,20 +1870,34 @@ class AgentWorktreeService:
             if track == "[gone]"
         ]
 
-    def _fetch_prune(self) -> str:
-        fetched = self._git("fetch", "--prune", "origin")
+    def _fetch_bounded(self, *args: str) -> tuple[bool, str]:
+        """Run a short-bounded non-interactive git fetch so an unreachable GitHub remote cannot stall local work."""
+        env = {**clean_git_environment(), "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            fetched = run_git_bounded_text(
+                ["git", "-C", str(self._root), *args],
+                default_timeout=_FETCH_TIMEOUT_SECONDS,
+                error_cls=AgentWorktreeError,
+                where=self._root,
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+        except AgentWorktreeError as error:
+            return False, str(error)
         if fetched.returncode != 0:
-            return f"联网核对失败（{_detail(fetched)}），按本机已知的远程分支判断"
+            return False, _detail(fetched)
+        return True, ""
+
+    def _fetch_prune(self) -> str:
+        ok, detail = self._fetch_bounded("fetch", "--prune", "origin")
+        if not ok:
+            return f"联网核对失败（{detail}），按本机已知的远程分支判断（未核验远端状态）"
         return ""
 
     def _github_off(self) -> bool:
-        """本机 GitHub 档设为“关”时（GH-001，卡 311）不碰网络：open/close/sweep/make-room 自动免 fetch。"""
-        path = self._root / _GITHUB_MODE_PATH
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            return False
-        return isinstance(data, dict) and data.get("mode") == _GITHUB_MODE_OFF
+        """本机 GitHub 档设为“关”或未配置 github.com 远端时不碰网络：自动免 fetch。"""
+        return not github_enabled(self._root)
 
     def _ref_exists(self, ref: str) -> bool:
         return self._git("show-ref", "--verify", "--quiet", ref).returncode == 0
@@ -1892,10 +1947,10 @@ class AgentWorktreeService:
         """A station must really live under the control root: no symlink or junction on the way."""
 
         try:
-            require_safe_workspace_path(self._root, path, label="工位目录")
+            managed_worktree_path(self._root, path)
         except ControlRootGuardError as error:
             raise AgentWorktreeError(
-                f"{error}；工位必须真在控制根的 .auto-pm/worktrees 下"
+                f"{error}；工位必须位于当前工程的受管目录内"
             ) from error
 
     def _prefix(self, agent: str) -> str:
@@ -2090,9 +2145,13 @@ def _posix_alive(pid: int) -> bool:
     return True
 
 
-def _kind(name: str) -> str:
+def _kind(name: str, branch: str = "") -> str:
     if base_agent(name):
         return "agent"
+    if is_compact_run_station(name):
+        original = verified_compact_run_slug(name, branch)
+        # With an unverifiable name the run-plan sweep always preserves the directory.
+        return "run-plan" if not original or RUN_PLAN_NAME.fullmatch(original) else "other"
     if RUN_PLAN_NAME.match(name):
         return "run-plan"
     return "other"
@@ -2136,7 +2195,7 @@ def _long_run_using(root: Path, path: Path) -> str:
     directory.  A record that cannot be read cannot prove anything, so it holds the directory too.
     """
 
-    base = root / ".auto-pm" / "long-run"
+    base = runtime_data_root(root) / "long-run"
     if not base.is_dir():
         return ""
     target = path.resolve()

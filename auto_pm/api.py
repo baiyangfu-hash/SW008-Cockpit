@@ -34,22 +34,11 @@ from auto_pm.contracts.pm_facade import (
     PmIntent,
     PmRunOutcome,
 )
-from auto_pm.domain.change.change_service import ChangeService
-from auto_pm.domain.change.constants import TransitionGuardError
-from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 
 log = logging.getLogger(__name__)
 
 _LEASE_ENVIRONMENT = "AUTO_PM_EXECUTION_LEASE_TOKEN"
-_APPROVED_STATES = frozenset(
-    {"approved", "implementing", "pending_acceptance", "accepting", "completed"}
-)
-_REMAINING_APPROVAL_STEPS = {
-    "draft": ("submitted", "under_review", "approved"),
-    "submitted": ("under_review", "approved"),
-    "under_review": ("approved",),
-}
 _ALREADY_VERIFIED = "该需求已执行并验证，等待验收；请直接确认验收，不要重复执行。"
 
 
@@ -128,6 +117,17 @@ class CockpitClient:
         except (ContinuityStoreError, ValueError) as error:
             raise CockpitApiError(str(error)) from error
 
+    def agent_desk(self, action: str, *, request_id: str) -> dict:
+        """The same authenticated work-order protocol served by agent desk."""
+        from auto_pm.application.core.agent_desk import AgentDeskService
+
+        if action != "orient":
+            self._require_writable()
+        try:
+            return AgentDeskService(self._root).act(action, project_id=self._project_id, request_id=request_id)
+        except (RuntimeError, OSError, ValueError) as error:
+            raise CockpitApiError(str(error)) from error
+
     def plan(
         self,
         *,
@@ -139,6 +139,8 @@ class CockpitClient:
         non_goals: Sequence[str],
         adapter: ExecutionAdapterKind,
         approved_model: str,
+        allowed_providers: Sequence[str] = (),
+        prerequisite_work_ids: Sequence[str] = (),
         declared_dirty_paths: Sequence[str] = (),
         plan_checklist: PlanChecklist | None = None,
         classification: IntakeClassification | None = None,
@@ -165,6 +167,8 @@ class CockpitClient:
                 execution_grant=PlanningExecutionGrant(
                     adapter=adapter,
                     approved_model=approved_model,
+                    allowed_providers=tuple(allowed_providers),
+                    prerequisite_work_ids=tuple(prerequisite_work_ids),
                     declared_dirty_paths=tuple(declared_dirty_paths),
                     plan_checklist=plan_checklist,
                 ),
@@ -192,31 +196,18 @@ class CockpitClient:
         """
 
         self._require_writable()
+        if card.subject_project_id != self._project_id:
+            raise CockpitApiError("范围卡与 SDK 绑定的项目不一致")
         try:
-            # Same validation the Facade applies first: a refused approval must write nothing.
-            approver, approval_evidence_ref = self._facade.resolve_approval(
-                approval_pin=approval_pin,
-                approver=approver,
-                approval_evidence_ref=approval_evidence_ref,
-                purpose="approve-scope",
-                subject=card.plan_hash,
-            )
-            DecisionService.validate_planning_approval(
-                approver, card.plan_hash, approval_evidence_ref
-            )
-            admission_release_ref = self._facade.prove_admission_release(
-                card, admission_release_ref, approval_pin=approval_pin
-            )
-            self._facade.admission_check_for_card(card, admission_release_ref)
-            self._approve_change(card, approver)
             return self._facade.approve_planning_scope_card(
                 card,
                 expected_plan_hash=card.plan_hash,
                 approver=approver,
                 approval_evidence_ref=approval_evidence_ref,
                 approval_pin=approval_pin,
+                admission_release_ref=admission_release_ref,
             )
-        except (PmFacadeError, DecisionError, TransitionGuardError, ValueError) as error:
+        except (PmFacadeError, ValueError) as error:
             raise CockpitApiError(str(error)) from error
 
     def run(
@@ -299,22 +290,6 @@ class CockpitClient:
             WorktreePolicyService(self._root).require_control_root()
         except WorktreePolicyError as error:
             raise CockpitApiError(str(error)) from error
-
-    def _approve_change(self, card: PlanningScopeCard, approver: str) -> None:
-        changes = ChangeService(str(self._root))
-        change = changes.get_change_request(card.change_id, project_id=card.subject_project_id)
-        if change is None:
-            raise CockpitApiError("PlanningScopeCard 绑定的 CHG 不存在")
-        for state in _REMAINING_APPROVAL_STEPS.get(change.status, ()):
-            change = changes.transition_status(
-                card.change_id,
-                state,
-                approver=approver,
-                comment=f"user approved planning scope {card.plan_hash}",
-                project_id=card.subject_project_id,
-            )
-        if change is None or change.status not in _APPROVED_STATES:
-            raise CockpitApiError(f"PlanningScopeCard 绑定的 CHG 不可批准: {change.status if change else '状态流转后读不到 CHG'}")
 
 
 __all__ = ["CockpitApiError", "CockpitClient", "CockpitIdentity"]

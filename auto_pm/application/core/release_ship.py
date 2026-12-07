@@ -28,6 +28,8 @@ from typing import Any, Protocol
 
 from auto_pm.application.core import release_deploy_check as check
 from auto_pm.application.core import release_ops as ops
+from auto_pm.application.core.github_integration import DISABLED
+from auto_pm.application.core.studio_state_service import StudioStateError, business_operation
 
 CANDIDATES_DIR = Path(".auto-pm") / "release-candidates"
 DRILL_SCRIPT = Path(check.PROJECT_DIR) / "scripts" / "release_event_chain_drill.py"
@@ -127,22 +129,28 @@ def _gate(
         }, None
     run_note = target.with_name("gate_verdict.run")
     cached_run = run_note.read_text(encoding="utf-8").strip() if run_note.is_file() else ""
-    if target.is_file() and cached_run != str(run_id):
-        target.unlink()  # a newer gate run of the same commit: the cached verdict belongs to another run
-    if not target.is_file():
-        downloaded = github.download_verdict(run_id, commit, target.parent)
-        if downloaded is None:
-            return {
-                "state": "error",
-                "run_id": run_id,
-                "run_url": url,
-                "verdict_path": "",
-                "verdict_sha256": "",
-                "detail": "运行结束了，但下载不到判决产物",
-            }, None
-        if downloaded != target:
-            shutil.copyfile(downloaded, target)
-        run_note.write_text(str(run_id), encoding="utf-8")
+    if not target.is_file() or cached_run != str(run_id):
+        try:
+            with business_operation(root, "download_release_verdict"):
+                if target.is_file() and cached_run != str(run_id):
+                    target.unlink()  # a newer gate run of the same commit: the cached verdict belongs to another run
+                if not target.is_file():
+                    downloaded = github.download_verdict(run_id, commit, target.parent)
+                    if downloaded is None:
+                        return {
+                            "state": "error",
+                            "run_id": run_id,
+                            "run_url": url,
+                            "verdict_path": "",
+                            "verdict_sha256": "",
+                            "detail": "运行结束了，但下载不到判决产物",
+                        }, None
+                    if downloaded != target:
+                        shutil.copyfile(downloaded, target)
+                    run_note.write_text(str(run_id), encoding="utf-8")
+        except StudioStateError as error:
+            return {"state": "blocked", "run_id": run_id, "run_url": url, "verdict_path": "",
+                    "verdict_sha256": "", "detail": str(error)}, None
     return _verdict_info(target, commit, run_id, url, ""), target
 
 
@@ -204,11 +212,18 @@ def _changes(root: Path, active_release: str, commit: str) -> list[dict[str, Any
     return changes
 
 
+def _configured_release(root: Path) -> str:
+    try:
+        return ops.pointer_release(ops.container_of(root), "active_release.json")
+    except ops.ReleaseOpsError:
+        return ""  # Preflight reports the missing or unreadable configured pointer.
+
+
 def ship(
     root: Path,
     commit_spec: str,
     *,
-    github: GitHubPort,
+    github: GitHubPort | None,
     confirm_ref: str = "",
     approver: str = "",
     deploy: Callable[..., Any] | None = None,
@@ -218,22 +233,23 @@ def ship(
     root = Path(root)
     first = check.preflight(root, commit_spec)  # only to resolve the commit and the release id
     commit, release_id = first.commit, first.release_id
-    active = ops.pointer_release(ops.container_of(root), "active_release.json")
-    gate, verdict_path = (
-        _gate(root, commit, release_id, github)
-        if commit and release_id
-        else (
+    active = _configured_release(root)
+    if github is not None and commit and release_id:
+        gate, verdict_path = _gate(root, commit, release_id, github)
+    else:
+        reason = DISABLED if github is None else "提交认不出"
+        gate, verdict_path = (
             {
-                "state": "missing",
+                "state": "disabled" if github is None else "missing",
                 "run_id": None,
                 "run_url": "",
                 "verdict_path": "",
                 "verdict_sha256": "",
-                "detail": "提交认不出",
+                "detail": reason,
+                "next_step": reason,
             },
             None,
         )
-    )
     audit, signoff_path = (
         _audit(root, release_id)
         if release_id

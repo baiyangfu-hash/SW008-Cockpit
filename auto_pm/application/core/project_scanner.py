@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 
 import yaml
 from pydantic import ValidationError
@@ -68,6 +69,10 @@ def unfindable_project_folder(name: str) -> str:
         hits += [word for word in ("archive", "trash", "backup") if word in folded]
         reason = "带“" + "”“".join(hits) + "”字样" if hits else "是扫描器会跳过的名字"
     return f"项目文件夹名 {name} {reason}，扫描和登记都会跳过它，建出来也找不到；换个名字"
+
+class ProjectIdentityError(ValueError):
+    """Several independent projects would use the same workspace identity."""
+
 
 class ProjectScanner:
     """项目扫描器 - 递归扫描工作空间，识别项目"""
@@ -133,8 +138,7 @@ class ProjectScanner:
         策略：
         1. 按项目根目录分组：同一目录被多来源识别时，保留优先级最高的来源，
            并合并其他来源的非空字段。
-        2. 按 project_id 分组：不同目录但相同 project_id 时（如嵌套子目录被
-           误识别为独立项目），保留来源优先级更高的记录。
+        2. 同编号的嵌套标志保留原来的来源优先级。独立同号目录全部返回，由按编号的入口拒绝歧义。
         """
         # ── 第1步：按项目根目录去重 ──
         by_path: dict[str, list[ProjectInfo]] = {}
@@ -172,30 +176,16 @@ class ProjectScanner:
                     primary.stack = other.stack
             path_deduped.append(primary)
 
-        # ── 第2步：按 project_id 去重 ──
-        by_id: dict[str, ProjectInfo] = {}
-        for p in path_deduped:
-            if p.project_id in by_id:
-                existing = by_id[p.project_id]
-                existing_pri = self._SOURCE_PRIORITY.get(existing.source, 99)
-                current_pri = self._SOURCE_PRIORITY.get(p.source, 99)
-                if current_pri < existing_pri:
-                    log.debug(
-                        "项目重复（按 project_id=%s）: 保留 %s@%s, 跳过 %s@%s",
-                        p.project_id, p.source, p.path,
-                        existing.source, existing.path,
-                    )
-                    by_id[p.project_id] = p
-                else:
-                    log.debug(
-                        "项目重复（按 project_id=%s）: 保留 %s@%s, 跳过 %s@%s",
-                        p.project_id, existing.source, existing.path,
-                        p.source, p.path,
-                    )
-            else:
-                by_id[p.project_id] = p
-
-        return list(by_id.values())
+        # Only nested markers belong to the same project. Sibling roots must
+        # remain visible even when a previous version gave them the same ID.
+        groups: dict[tuple[str, Path], list[ProjectInfo]] = {}
+        for project in sorted(path_deduped, key=lambda item: len(Path(item.path).parts)):
+            path = Path(project.path).resolve()
+            root = next((ancestor for ancestor in path.parents
+                         if (project.project_id, ancestor) in groups), path)
+            groups.setdefault((project.project_id, root), []).append(project)
+        return [min(group, key=lambda item: self._SOURCE_PRIORITY.get(item.source, 99))
+                for group in groups.values()]
 
     def try_identify_project(self, project_path: str) -> ProjectInfo | None:
         r"""尝试识别目录是否为项目，并提取元数据
@@ -531,6 +521,11 @@ class ProjectScanner:
 
         return _search_dir(project_path, 1)
 
+    @classmethod
+    def is_pm_session_anchor(cls, name: str) -> bool:
+        """An archive names its source session but cannot identify a second project."""
+        return name.startswith(cls.PM_SESSION_PREFIX) and name.endswith(".md") and "_archive_" not in name.casefold()
+
     def read_pm_session(self, project_path: str) -> ProjectInfo | None:
         """从 PM_SESSION_*.md 的文件名提取项目编号（只作识别锚点）
 
@@ -543,7 +538,7 @@ class ProjectScanner:
             return None
 
         for entry in entries:
-            if entry.startswith(self.PM_SESSION_PREFIX) and entry.endswith(".md"):
+            if self.is_pm_session_anchor(entry) and os.path.isfile(os.path.join(project_path, entry)):
                 # PM_SESSION_DJ-2099-901.md -> DJ-2099-901
                 project_id = entry[len(self.PM_SESSION_PREFIX) : -len(".md")]
                 return ProjectInfo(
@@ -582,7 +577,7 @@ class ProjectScanner:
                 mtime = max(mtime, os.path.getmtime(path))
         try:
             for entry in os.listdir(project_path):
-                if entry.startswith("PM_SESSION_") and entry.endswith(".md"):
+                if ProjectScanner.is_pm_session_anchor(entry):
                     path = os.path.join(project_path, entry)
                     mtime = max(mtime, os.path.getmtime(path))
         except OSError:

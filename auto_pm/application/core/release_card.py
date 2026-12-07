@@ -21,6 +21,7 @@ from pathlib import Path
 
 from auto_pm.application.core import release_deploy_check as check
 from auto_pm.application.core import release_ops as ops
+from auto_pm.infrastructure.studio_guard import studio_write
 
 CANDIDATES_DIR = Path(".auto-pm") / "release-candidates"
 CARD_NAME = "release_card.md"
@@ -99,18 +100,19 @@ def ensure_card(
 ) -> Path:
     """The card of ``release_id`` under the control root ``root``: reused if it is already there, generated otherwise."""
 
-    path = card_path(root, release_id)
-    if path.is_file():
-        head = path.read_text(encoding="utf-8", errors="replace").splitlines()[:1]  # lenient-decode: only the title line is compared
-        if head != [f"# RELEASE-{release_id} 入账卡（驾驶舱生成）"]:
-            raise ReleaseCardError(f"{path} 已存在但不是发布 {release_id} 的入账卡，没有覆盖；请先看一眼再挪走")
+    with studio_write(root, "ensure_release_card", ReleaseCardError):
+        path = card_path(root, release_id)
+        if path.is_file():
+            head = path.read_text(encoding="utf-8", errors="replace").splitlines()[:1]  # lenient-decode: only the title line is compared
+            if head != [f"# RELEASE-{release_id} 入账卡（驾驶舱生成）"]:
+                raise ReleaseCardError(f"{path} 已存在但不是发布 {release_id} 的入账卡，没有覆盖；请先看一眼再挪走")
+            return path
+        listed = list(files) if files is not None else payload_files(Path(root), commit)
+        if not listed:
+            raise ReleaseCardError(f"发布 {release_id} 没有载荷文件，入账卡没有可列的路径")
+        text = render(release_id=release_id, old_release=old_release, commit=commit, baseline=_baseline(Path(root)), files=listed)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_suffix(".md.tmp")
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(path)
         return path
-    listed = list(files) if files is not None else payload_files(Path(root), commit)
-    if not listed:
-        raise ReleaseCardError(f"发布 {release_id} 没有载荷文件，入账卡没有可列的路径")
-    text = render(release_id=release_id, old_release=old_release, commit=commit, baseline=_baseline(Path(root)), files=listed)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(".md.tmp")
-    partial.write_text(text, encoding="utf-8")
-    partial.replace(path)
-    return path

@@ -25,10 +25,10 @@ from pathlib import Path
 # BOM 标记（按长度降序排列，避免短 BOM 误匹配长 BOM）
 _BOM_MARKERS: tuple[tuple[bytes, str], ...] = (
     (b"\xef\xbb\xbf", "utf-8-sig"),  # UTF-8 BOM (3 bytes)
-    (b"\xff\xfe", "utf-16-le"),  # UTF-16 LE BOM (2 bytes)
-    (b"\xfe\xff", "utf-16-be"),  # UTF-16 BE BOM (2 bytes)
     (b"\xff\xfe\x00\x00", "utf-32-le"),  # UTF-32 LE BOM (4 bytes)
     (b"\x00\x00\xfe\xff", "utf-32-be"),  # UTF-32 BE BOM (4 bytes)
+    (b"\xff\xfe", "utf-16-le"),  # UTF-16 LE BOM (2 bytes)
+    (b"\xfe\xff", "utf-16-be"),  # UTF-16 BE BOM (2 bytes)
 )
 
 # 常见编码尝试顺序（无 BOM 时按序尝试）
@@ -73,6 +73,11 @@ def detect_encoding(file_path: str | Path) -> str:
     with path.open("rb") as f:
         content = f.read()
 
+    return detect_bytes_encoding(content)
+
+
+def detect_bytes_encoding(content: bytes) -> str:
+    """Detect the encoding of one immutable read of an input file."""
     # 1. BOM 检测
     for bom, encoding in _BOM_MARKERS:
         if content.startswith(bom):

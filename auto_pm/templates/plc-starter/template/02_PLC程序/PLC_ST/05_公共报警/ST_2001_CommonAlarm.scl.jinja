@@ -1,0 +1,20 @@
+TYPE ST_2001_CommonAlarm :
+STRUCT
+    // === 输入变量 ===
+    i_bReset                    : BOOL := FALSE;   // 系统复位
+    i_iConveyorAlarm            : INT := 0;        // 输送段报警码
+    i_iActuatorAlarm            : INT := 0;        // 主执行机构报警码
+    i_iAuxiliaryAlarm           : INT := 0;        // 辅助工位报警码
+
+    // === 输出变量 ===
+    o_wGlobalAlarmWord          : WORD := 16#0;    // 全局报警字
+    o_iCurrentAlarmCode         : INT := 0;        // 当前最高优先级报警码
+    o_bAnyAlarmActive           : BOOL := FALSE;   // 任意报警激活
+    o_iAlarmCount               : INT := 0;        // 活动报警计数
+    o_bNewAlarmFlag             : BOOL := FALSE;   // 新报警标志
+    o_iStationAlarmStatus       : INT := 0;        // 工站报警汇总状态
+    o_bConveyorAlarmActive      : BOOL := FALSE;   // 输送段报警激活
+    o_bActuatorAlarmActive      : BOOL := FALSE;   // 主执行机构报警激活
+    o_bAuxiliaryAlarmActive     : BOOL := FALSE;   // 辅助工位报警激活
+END_STRUCT;
+END_TYPE

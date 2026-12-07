@@ -25,7 +25,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -42,6 +42,10 @@ from auto_pm.application.core.release_deploy_check import (
     exact_tree_ok,
 )
 from auto_pm.application.core.release_ledger import PROJECT_ID, DeployPlan, LedgerError, pick_change
+from auto_pm.application.core.studio_state_service import StudioStateError, business_operation
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import managed_worktree_path
+from auto_pm.infrastructure.studio_guard import studio_action
 
 COMMAND_TIMEOUT_SECONDS = 300
 HELP_COMMANDS = (
@@ -194,11 +198,13 @@ class CockpitLedgerPort:
             raise
         return True
 
+    @studio_action(lambda self: self._root, LedgerError)
     def ensure_station(self, path: Path) -> None:
         if (Path(path) / ".git").exists():
             return
         self._open_station(Path(path))
 
+    @studio_action(lambda self: self._root, LedgerError)
     def cleanup_station(self, path: Path) -> str:
         """Best-effort removal of the clean detached ``deploy-<release_id>`` worktree after books close."""
         return self._clean_station(Path(path))
@@ -214,7 +220,7 @@ class CockpitLedgerPort:
 
     def _remove_deploy_worktree(self, path: Path) -> str:
         """Remove a clean detached ``deploy-*`` worktree under ``.auto-pm/worktrees`` whose HEAD is on ``main``."""
-        worktrees_root = (self._root / ".auto-pm" / "worktrees").resolve()
+        worktrees_root = managed_worktree_path(self._root)
         try:
             resolved = path.resolve()
         except OSError:
@@ -366,15 +372,19 @@ def build_self_checks(
         return code == 0, f"exit={code}" if code == 0 else f"exit={code} {output.strip()[-120:]}"
 
     def event_chain_drill() -> tuple[bool, str]:
-        db = Path(root) / ".auto-pm" / "continuity.db"
-        if not db.is_file():
-            return False, "没有 continuity.db"
+        try:
+            store = ContinuityStore(root)
+            if not store.ledger_exists():
+                return False, "没有 continuity.db"
+        except ContinuityStoreError as error:
+            return False, str(error)
+        db = store.db_path
         scratch = Path(tempfile.mkdtemp(prefix="pmf-drill-"))
         try:
             (scratch / ".auto-pm").mkdir()
             if (Path(root) / ".auto-pm" / "decisions").is_dir():
                 shutil.copytree(Path(root) / ".auto-pm" / "decisions", scratch / ".auto-pm" / "decisions")
-            source = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            source = sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True)
             target = sqlite3.connect(scratch / ".auto-pm" / "continuity.db")
             try:
                 source.backup(target)  # online copy; the live database is only read
@@ -477,7 +487,7 @@ def plan_for(
     )
     plan = DeployPlan(
         release_id=report.release_id, old_release=old, commit=report.commit, confirm_ref=confirm_ref, approver=approver, paths=paths,
-        station=base / ".auto-pm" / "worktrees" / f"deploy-{report.release_id}", evidence_dir=evidence, card_file=card_file,
+        station=managed_worktree_path(base) / f"deploy-{report.release_id}", evidence_dir=evidence, card_file=card_file,
     )
     backup = Path(report.resume_backup) if getattr(report, "resume_after_switch", False) else evidence / f"pointer_backup_{stamp}"
     return plan, backup
@@ -509,7 +519,12 @@ def real_deploy(
     """Assemble the real ports and run a release only after a green preflight."""
     if not report.ok:
         raise rd.DeployError("发布预检未通过", pointers_moved=False)
-    with _deployment_lock(root):
+    with ExitStack() as deployment:
+        try:
+            with business_operation(root, "release_deploy"):
+                deployment.enter_context(_deployment_lock(root))
+        except StudioStateError as error:
+            raise rd.DeployError(str(error), pointers_moved=report.resume_after_switch) from error
         return _deploy_locked(
             root, report, approver=approver, confirm_ref=confirm_ref, card_file=card_file, drill_script=drill_script
         )

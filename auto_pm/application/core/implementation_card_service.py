@@ -33,6 +33,8 @@ from auto_pm.infrastructure.control_root_guard import (
     require_safe_workspace_path,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class ImplementationCardError(RuntimeError):
@@ -44,15 +46,56 @@ class ImplementationCardService:
 
     def __init__(self, control_root: str | Path) -> None:
         self.root = Path(control_root).resolve(strict=True)
-        self.directory = self.root / ".auto-pm" / "implementation-cards"
+        try:
+            self._personal = personal_state_root(self.root)
+        except PersonalWorkspaceError as error:
+            raise ImplementationCardError(str(error)) from error
+        self._legacy = self.root / ".auto-pm" / "implementation-cards"
+        self.directory = (self._personal or self.root) / ".auto-pm" / "implementation-cards"
 
-    def _target(self, card_id: str) -> Path:
+    def _target(self, card_id: str, *, legacy: bool = False) -> Path:
         if re.fullmatch(r"[A-Z][A-Z0-9-]{2,127}", card_id) is None:
             raise ImplementationCardError("invalid card ID")
-        return self.directory / f"{card_id}.json"
+        try:
+            if personal_state_root(self.root) != self._personal:
+                raise ImplementationCardError("个人空间绑定已变更，请重新打开工程")
+            if self._personal is None or legacy:
+                return require_safe_workspace_path(self.root, self._legacy / f"{card_id}.json", label="工程实施卡")
+            # Keep the review filename meaningful to the Markdown precheck. The short
+            # enclosing directory publishes JSON and Markdown together on Windows.
+            pair = self.directory / hashlib.sha256(card_id.encode("ascii")).hexdigest()[:24]
+            return require_safe_workspace_path(self._personal, pair / f"{card_id}.json", label="个人实施卡")
+        except (PersonalWorkspaceError, ControlRootGuardError) as error:
+            raise ImplementationCardError(str(error)) from error
+
+    def _read_target(self, card_id: str) -> Path:
+        target = self._target(card_id)
+        if self._personal is not None and not target.parent.exists():
+            legacy = self._target(card_id, legacy=True)
+            if legacy.exists():
+                return legacy
+        return target
+
+    def legacy_draft_warning(self) -> str:
+        if self._personal is None or not self._legacy.is_dir():
+            return ""
+        if (self.root / ".git").exists():
+            try:
+                changes = self._git(
+                    self.root, "status", "--porcelain=v1", "--untracked-files=all",
+                    "--", self._legacy.relative_to(self.root).as_posix(),
+                )
+            except ImplementationCardError:
+                return "工程中保有旧实施卡，无法核对 Git 状态。分享前请核对实际提交文件。"
+            if not changes:
+                return ""
+        return (
+            f"工程内仍有旧实施卡或待提交改动（{self._legacy}）。"
+            "“全部添加”可能分享未完成的卡。请只提交选定文件；新草稿保存在个人空间。"
+        )
 
     def _read(self, card_id: str) -> tuple[ImplementationCard, bytes]:
-        target = self._target(card_id)
+        target = self._read_target(card_id)
         try:
             raw = target.read_bytes()
             text = raw.decode("utf-8", errors="replace")  # lenient-decode: a U+FFFD in the result is refused on the next line, so this is strict in effect
@@ -146,15 +189,45 @@ class ImplementationCardService:
         except (ControlRootGuardError, OSError) as error:
             raise ImplementationCardError(f"card source/Git/worktree validation failed: {error}") from error
 
+    def _publish_private_pair(self, card: ImplementationCard, review: bytes) -> tuple[Path, Path]:
+        """Publish a complete private card, including any hand edits to a legacy review."""
+        target = self._target(card.card_id)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=self.directory) as temporary:
+            staged = Path(temporary) / "new"
+            staged.mkdir()
+            (staged / target.name).write_bytes((card.model_dump_json(indent=2) + "\n").encode("utf-8"))
+            (staged / target.with_suffix(".md").name).write_bytes(review)
+            if target.parent.exists():
+                raise ImplementationCardError("card artifacts already exist")
+            # A published directory is nonempty. A concurrent publisher cannot replace it.
+            try:
+                staged.rename(target.parent)
+            except OSError as error:
+                if target.parent.exists():
+                    raise ImplementationCardError("card artifacts already exist") from error
+                raise
+        return target, target.with_suffix(".md")
+
     def _write(self, card: ImplementationCard, previous: bytes | None) -> Path:
         target = self._target(card.card_id)
+        if self._personal is not None and previous is not None and not target.parent.exists():
+            # Only a successful transition adopts an old card. Inspection never imports it.
+            source = self._read_target(card.card_id)
+            if not source.is_file() or source.read_bytes() != previous:
+                raise ImplementationCardError("card bytes changed during transition")
+            try:
+                review = require_safe_workspace_path(self.root, source.with_suffix(".md"), label="旧实施卡审阅稿")
+                return self._publish_private_pair(card, review.read_bytes())[0]
+            except (OSError, ControlRootGuardError) as error:
+                raise ImplementationCardError(f"旧实施卡审阅稿无法完整复制，原件已保留：{error}") from error
         self.directory.mkdir(parents=True, exist_ok=True)
         if previous is None and target.exists():
             raise ImplementationCardError("card already exists")
         if previous is not None and (not target.is_file() or target.read_bytes() != previous):
             raise ImplementationCardError("card bytes changed during transition")
         payload = (card.model_dump_json(indent=2) + "\n").encode("utf-8")
-        fd, name = tempfile.mkstemp(prefix=f".{card.card_id}.", dir=self.directory)
+        fd, name = tempfile.mkstemp(prefix=f".{card.card_id}.", dir=target.parent)
         try:
             with os.fdopen(fd, "wb") as stream:
                 stream.write(payload)
@@ -174,15 +247,22 @@ class ImplementationCardService:
             raise ImplementationCardError("create requires DRAFT")
         target = self._target(card.card_id)
         markdown = target.with_suffix(".md")
+        if self._personal is not None:
+            legacy = self._target(card.card_id, legacy=True)
+            if legacy.exists() or os.path.lexists(legacy.with_suffix(".md")):
+                raise ImplementationCardError(f"工程里已有同号旧实施卡 {card.card_id}。请打开原卡或选用新编号。")
         if target.exists() or markdown.exists():
             raise ImplementationCardError("card artifacts already exist")
         template_path = Path(__file__).resolve().parents[2] / "templates" / "governance" / "implementation_card.md.jinja"
         source = template_path.read_text(encoding="utf-8")
         rendered = Environment(undefined=StrictUndefined, autoescape=False).from_string(source).render(card=card)
+        if self._personal is not None:
+            return self._publish_private_pair(card, rendered.encode("utf-8"))
         self._write(card, None)
         markdown.write_text(rendered, encoding="utf-8")
         return target, markdown
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def approve(self, card_id: str, *, approver: str, approval_evidence: str) -> ImplementationCard:
         """Record supplied external user approval; an agent cannot sign itself."""
         card, raw = self._read(card_id)
@@ -256,6 +336,7 @@ class ImplementationCardService:
             raise ImplementationCardError("candidate has drifted from immutable base")
         return worktree, store
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def dispatch(
         self,
         card_id: str,
@@ -333,6 +414,7 @@ class ImplementationCardService:
             if not candidate.is_file() or hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
                 raise ImplementationCardError(f"Checkpoint byte evidence stale: {path}")
 
+    @studio_action(lambda self: self.root, ImplementationCardError)
     def verify(self, card_id: str, *, checkpoint_id: str, final_commit: str) -> ImplementationCard:
         """Require terminal canonical evidence and current bytes, without release actions."""
         card, raw = self._read(card_id)

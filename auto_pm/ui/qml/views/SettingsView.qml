@@ -31,8 +31,14 @@ Rectangle {
     signal requestArchivePmSession()
     signal requestShowAbout()
     signal requestShowGlobalSettings()
+    signal requestChangeWorkspaceFolder(url folder)
 
     // ── 内部状态 ────────────────────────────────────────
+    property string currentProjectId: ""
+    onCurrentProjectIdChanged: {
+        resultMessage = ""
+        loadData()
+    }
     property var settingsData: ({})
     property var pmSessionData: ({})
     property string errorMessage: ""
@@ -53,13 +59,13 @@ Rectangle {
         }
         // 加载 PM_SESSION 健康
         if (systemBridge.hasService) {
-            pmSessionData = systemBridge.runPmSessionCheck()
+            pmSessionData = systemBridge.runPmSessionCheck(root.currentProjectId)
         } else {
             pmSessionData = {"error": "未启用 PM_SESSION 服务"}
         }
         // 加载门禁安装状态
-        if (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "") {
-            isGitHooksInstalled = workbenchBridge.isHooksInstalled(mainWindow.currentProjectId)
+        if (root.currentProjectId !== "") {
+            isGitHooksInstalled = workbenchBridge.isHooksInstalled(root.currentProjectId)
         } else {
             isGitHooksInstalled = false
         }
@@ -156,11 +162,27 @@ Rectangle {
         font.pixelSize: Theme.fontSizeMd
     }
 
+    Text {
+        id: resultBanner
+        objectName: "settingsResultBanner"
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: navBar.bottom
+        anchors.leftMargin: Theme.spacingMd
+        anchors.rightMargin: Theme.spacingMd
+        visible: resultMessage !== ""
+        text: resultMessage
+        textFormat: Text.PlainText
+        font.pixelSize: Theme.fontSizeSm
+        color: Theme.textPrimary
+        wrapMode: Text.Wrap
+    }
+
     // ── 设置内容（4 个卡片）────────────────────────────
     ScrollView {
         anchors.left: parent.left
         anchors.right: parent.right
-        anchors.top: navBar.bottom
+        anchors.top: resultBanner.visible ? resultBanner.bottom : navBar.bottom
         anchors.bottom: parent.bottom
         anchors.margins: Theme.spacingMd
         visible: errorMessage === ""
@@ -403,8 +425,8 @@ Rectangle {
                     }
 
                     Text {
-                        text: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "") ? 
-                              "当前活跃项目: " + mainWindow.currentProjectId :
+                        text: root.currentProjectId !== "" ?
+                              "当前活跃项目: " + root.currentProjectId :
                               "⚠️ 未选择活跃项目 (请先返回项目列表，点击一个项目进入工作台)"
                         font.pixelSize: Theme.fontSizeSm
                         color: Theme.textPrimary
@@ -413,16 +435,16 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Theme.spacingSm
-                        visible: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "")
+                        visible: root.currentProjectId !== ""
 
                         Text {
-                            text: "门禁激活状态:"
+                            text: "专业钩子安装状态:"
                             font.pixelSize: Theme.fontSizeSm
                             color: Theme.textSecondary
                         }
 
                         Text {
-                            text: root.isGitHooksInstalled ? "🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)" : "🟡 未激活 (未装配 Git 提交门禁)"
+                            text: root.isGitHooksInstalled ? "已识别专业 pre-commit" : "未识别专业 pre-commit"
                             font.pixelSize: Theme.fontSizeSm
                             font.bold: true
                             color: root.isGitHooksInstalled ? Theme.success : Theme.warning
@@ -432,13 +454,14 @@ Rectangle {
                     RowLayout {
                         Layout.fillWidth: true
                         spacing: Theme.spacingSm
-                        visible: (typeof mainWindow !== "undefined" && mainWindow !== null && mainWindow.currentProjectId !== "")
+                        visible: root.currentProjectId !== ""
 
                         PrimaryButton {
                             text: "安装门禁"
+                            objectName: "installProfessionalHookButton"
                             enabled: !root.isGitHooksInstalled
                             onClicked: {
-                                var res = workbenchBridge.installHooks(mainWindow.currentProjectId)
+                                var res = workbenchBridge.installHooks(root.currentProjectId)
                                 resultMessage = res.message
                                 loadData()
                             }
@@ -449,7 +472,7 @@ Rectangle {
                             type: "danger"
                             enabled: root.isGitHooksInstalled
                             onClicked: {
-                                var res = workbenchBridge.uninstallHooks(mainWindow.currentProjectId)
+                                var res = workbenchBridge.uninstallHooks(root.currentProjectId)
                                 resultMessage = res.message
                                 loadData()
                             }
@@ -458,23 +481,6 @@ Rectangle {
                         Item { Layout.fillWidth: true }
                     }
                 }
-            }
-
-            Connections {
-                target: (typeof mainWindow !== "undefined") ? mainWindow : null
-                function onCurrentProjectIdChanged() {
-                    loadData()
-                }
-            }
-
-            // ── 结果消息 ─────────────────────────────────
-            Text {
-                Layout.fillWidth: true
-                visible: resultMessage !== ""
-                text: resultMessage
-                font.pixelSize: Theme.fontSizeSm
-                color: Theme.textSecondary
-                wrapMode: Text.WordWrap
             }
 
             Item { Layout.fillHeight: true }
@@ -602,28 +608,8 @@ Rectangle {
     FolderDialog {
         id: workspaceDirDialog
         title: "选择全局工作空间根目录"
-        currentFolder: settingsData.workspace_root ? "file:///" + settingsData.workspace_root.replace(/\\/g, "/") : ""
-        onAccepted: {
-            var path = selectedFolder.toString()
-            if (path.indexOf("file:///") === 0) {
-                path = path.substring(8);
-            } else if (path.indexOf("file://") === 0) {
-                path = path.substring(7);
-            }
-            path = path.replace(/\//g, "\\")
-            path = decodeURIComponent(path)
-
-            var res = workbenchBridge.saveWorkspaceRoot(path)
-            if (res && res.config_saved) {
-                resultMessage = res.message
-                loadData()
-                if (res.runtime_reloaded) {
-                    workbenchBridge.refreshProjects()
-                }
-            } else {
-                resultMessage = "保存失败: " + (res ? res.message : "未知错误")
-            }
-        }
+        currentFolder: workbenchBridge ? workbenchBridge.workspaceFolderUrl(settingsData.workspace_root || "") : ""
+        onAccepted: root.requestChangeWorkspaceFolder(selectedFolder)
     }
 
     Component.onCompleted: loadData()

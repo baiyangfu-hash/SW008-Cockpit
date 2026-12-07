@@ -63,20 +63,22 @@ class SystemBridge(QObject):
         return {}
 
     @Slot(result="QVariant")
-    def getPmSessionView(self) -> dict[str, Any]:
+    @Slot(str, result="QVariant")
+    def getPmSessionView(self, project_id: str = "") -> dict[str, Any]:
         if self._facade:
-            res = self._facade.get_pm_session_view()
+            res = self._facade.get_pm_session_view(project_id)
             if res.success and res.payload:
                 return asdict(res.payload)
         return {}
 
     @Slot(result="QVariant")
-    def runPmSessionCheck(self) -> dict[str, Any]:
+    @Slot(str, result="QVariant")
+    def runPmSessionCheck(self, project_id: str = "") -> dict[str, Any]:
         if self._facade:
-            res = self._facade.run_pm_session_check()
+            res = self._facade.run_pm_session_check(project_id)
             if res.success and res.payload:
-                return asdict(res.payload)
-            return {"success": False, "message": res.message}
+                return {**asdict(res.payload), **res.payload.data}
+            return {"success": False, "message": res.message, "error": res.message}
         return {"success": False, "message": "未初始化"}
 
     @Slot(str, str, result="QVariant")
@@ -92,10 +94,11 @@ class SystemBridge(QObject):
         return {"success": False, "message": "未初始化"}
 
     @Slot(str, int, bool, result="QVariant")
-    def archivePmSession(self, section: str, keepRecent: int, dryRun: bool) -> dict[str, Any]:
+    @Slot(str, int, bool, str, result="QVariant")
+    def archivePmSession(self, section: str, keepRecent: int, dryRun: bool, project_id: str = "") -> dict[str, Any]:
         # M5 CHG-117: QML 端接入 PM_SESSION 归档对话框
         if self._facade:
-            res = self._facade.archive_pm_session(section, keepRecent, dryRun)
+            res = self._facade.archive_pm_session(section, keepRecent, dryRun, project_id)
             if res.success and res.payload:
                 return asdict(res.payload)
             return {"success": res.success, "message": res.message}

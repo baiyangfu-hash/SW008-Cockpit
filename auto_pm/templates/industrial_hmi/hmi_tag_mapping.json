@@ -1,0 +1,52 @@
+{
+  "schema_version": "hmi-tag-mapping.v1",
+  "template_version": "1.0.0",
+  "resolution": "1280x800",
+  "target_hmi": "Siemens Comfort / Generic 1280x800 Industrial HMI",
+  "mappings": {
+    "X0": {
+      "plc_var": "DB_HMI.Inputs_Byte0",
+      "data_type": "BYTE",
+      "description": "数字量输入组 X0.0~X0.7（急停/安全门/来料/气压/限位）"
+    },
+    "Y0": {
+      "plc_var": "DB_HMI.Outputs_Byte0",
+      "data_type": "BYTE",
+      "description": "数字量输出组 Y0.0~Y0.7（三色灯/上下游握手/电机/使能/蜂鸣器）"
+    }
+  },
+  "tags": [
+    {
+      "element_id": "posAxisX",
+      "page_id": "main",
+      "scl_db_var": "DB_HMI.ActualPos_X",
+      "data_type": "Real",
+      "address": "%MD100",
+      "description": "X轴实际坐标(mm)"
+    },
+    {
+      "element_id": "ledSysRunning",
+      "page_id": "main",
+      "scl_db_var": "DB_HMI.StationReady",
+      "data_type": "Bool",
+      "address": "%M10.0",
+      "description": "工站运行就绪信号"
+    },
+    {
+      "element_id": "io-X0_0",
+      "page_id": "io",
+      "scl_db_var": "DB_HMI.EStopOk",
+      "data_type": "Bool",
+      "address": "%I0.0",
+      "description": "急停回路闭合(NC)"
+    },
+    {
+      "element_id": "io-Y0_2",
+      "page_id": "comm",
+      "scl_db_var": "DB_HMI.AllowUpstreamFeed",
+      "data_type": "Bool",
+      "address": "%Q0.2",
+      "description": "允许上游输送段送料"
+    }
+  ]
+}

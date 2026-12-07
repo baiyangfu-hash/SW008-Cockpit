@@ -1,0 +1,168 @@
+"""Freeze, run and reconcile the installed wheel's Windows project protection tests."""
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import runpy
+import shutil
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+
+SOURCE = Path(__file__).resolve().parents[2]
+GROUPS = ("workspace", "workflow")
+BUDGET = 720
+# Keep the hooks, journal and workbench fixture consumers together in their original order.
+WORKSPACE = set("""
+test_m1_hooks test_m1_studio_state test_m2a_workbench test_r1_worktree
+test_r1_vartable_export test_r1_entrypoints_final test_m1_change_ledger
+test_m1_studio_cli test_m1_studio_ui test_m1_workbench_pause test_m2a_triage
+test_m2a_daily test_m1_project_identity test_m1_delivery_selection test_m2a_tracks
+""".split())
+
+
+def read(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write(path, data):
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def binding(wheel):
+    head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=SOURCE, text=True).split()
+    return dict(head=head, tree=tree, wheel=hashlib.sha256(wheel.read_bytes()).hexdigest(),
+                run=os.environ["GITHUB_RUN_ID"])
+
+
+def assign(ids):
+    require(len(ids) == len(set(ids)), "Duplicate node in full collection")
+    groups = {name: [] for name in GROUPS}
+    for node in ids:
+        module = Path(node.split("::", 1)[0]).stem
+        groups["workspace" if module in WORKSPACE else "workflow"].append(node)
+    require(all(groups.values()), "Empty protection group")
+    return groups
+
+
+def run_group(name, inputs, evidence):
+    evidence.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    wheel, = inputs.glob("*.whl")
+    identity = binding(wheel)
+    if name != "freeze":
+        require(identity == read(inputs / "binding.json"), "Wheel or checkout mismatch before installation")
+    suite = evidence.parent / "project-data-tests"
+    suite.mkdir()
+    harness = runpy.run_path(str(SOURCE / "tests/test_installed_product.py"))
+    env = harness["clean_environment"](suite.parent)
+    # setup-python exposes a fresh interpreter on each disposable hosted runner.
+    # Use a dedicated venv to retain the standalone gate's installed-only import checks.
+    venv = suite.parent / "clean-venv"
+    subprocess.run([sys.executable, "-I", "-m", "venv", str(venv)], cwd=suite.parent, env=env, check=True)
+    python = str(venv / "Scripts/python.exe")
+
+    def installed(*args, **kwargs):
+        return subprocess.run([python, "-I", "-X", "utf8", *args], cwd=suite.parent, env=env, check=True, **kwargs)
+
+    pip = ["-m", "pip", "install", "--disable-pip-version-check", "-c", str(SOURCE / "requirements/windows-py312.txt")]
+    installed(*pip, str(wheel))
+    installed(*pip, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3")
+    installed("-c", harness["PROBE"], str(SOURCE))
+    packages = installed("-m", "pip", "list", "--disable-pip-version-check", "--format=json", capture_output=True)
+    environment = dict(image=os.environ["ImageVersion"], os=platform.platform(), python=platform.python_version(),
+                       packages=json.loads(packages.stdout))
+    write(evidence / "environment.json", environment)
+    write(evidence / "binding.json", identity)
+    for module in harness["PROTECTION_MODULES"]:
+        shutil.copyfile(SOURCE / "tests/unit_portable" / (module + ".py"), suite / (module + ".py"))
+    command = ["-u", str(Path(__file__).with_name("observe.py")), str(suite), str(evidence), name]
+    if name != "freeze":
+        require(environment == read(inputs / "environment.json"), "Installed environment differs from freeze")
+        command.append(str(inputs / "manifest.json"))
+    begin = time.time()
+    tick = time.monotonic()
+    try:
+        with (evidence / "pytest.log").open("wb") as log:
+            installed(*command, timeout=BUDGET, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        write(evidence / "timing.json", dict(prepare_start=started, start=begin, end=time.time(),
+              elapsed=time.monotonic()-tick, runner=os.environ["RUNNER_NAME"]))
+    if name == "freeze":
+        ids = read(evidence / "collection.json")
+        modules = {Path(n.split("::", 1)[0]).stem for n in ids}
+        require(modules == set(harness["PROTECTION_MODULES"]), "Required protection module missing")
+        write(evidence / "manifest.json", dict(collection=ids, groups=assign(ids)))
+
+
+def verify(root, identity, out):
+    inputs = root / "protection-input"
+    ids = read(inputs / "collection.json")
+    groups = assign(ids)
+    require(read(inputs / "manifest.json") == dict(collection=ids, groups=groups), "Invalid frozen manifest")
+    require(read(inputs / "binding.json") == identity, "Frozen inputs differ from wheel under acceptance")
+    environment = read(inputs / "environment.json")
+    jobs = read(root / "jobs.json")["jobs"]
+    merged = ET.Element("testsuites")
+    timings = {}
+    runners = set()
+    for name, expected in groups.items():
+        folder = root / ("protection-" + name)
+        require(read(folder / "binding.json") == identity and read(folder / "environment.json") == environment,
+                f"{name}: wheel, checkout or environment mismatch")
+        require(read(folder / "collection.json") == ids, f"{name}: collection mismatch")
+        timing = read(folder / "timing.json")
+        job, = [j for j in jobs if j["name"] == f"protection ({name})"]
+        require(str(job["run_id"]) == identity["run"] and job["conclusion"] == "success"
+                and job["runner_name"] == timing["runner"]
+                and "windows-latest" in job["labels"] and job["runner_id"] > 0, f"{name}: runner mismatch")
+        runners.add(job["runner_id"])
+        job_start = datetime.fromisoformat(job["started_at"].replace("Z", "+00:00")).timestamp()
+        queued = datetime.fromisoformat(job["created_at"].replace("Z", "+00:00")).timestamp()
+        timing.update(job_id=job["id"], runner_id=job["runner_id"], queue_seconds=job_start-queued,
+                      prepare_seconds=timing["start"]-timing["prepare_start"])
+        timings[name] = timing
+        require(0 < timing["elapsed"] <= BUDGET, f"{name}: time budget exceeded")
+        events = [json.loads(line)[1:] for line in (folder / "progress.jsonl").read_text(encoding="utf-8").splitlines()]
+        require(events == [[e, n] for n in expected for e in ("start", "finish")], f"{name}: incomplete progress")
+        found = []
+        for suite in ET.parse(folder / "results.xml").getroot().findall("testsuite"):
+            cases = suite.findall("testcase")
+            require(len(cases) == int(suite.attrib["tests"]) and all(int(suite.attrib[k]) == 0
+                    for k in ("failures", "errors", "skipped")), f"{name}: JUnit did not pass")
+            for case in cases:
+                prop, = case.findall("properties/property[@name='frozen_nodeid']")
+                node = prop.attrib["value"]
+                address, bracket, params = node.partition("[")
+                path, *parents, test = address.split("::")
+                test += bracket + params
+                classname = ".".join([path.removesuffix(".py").replace("/", "."), *parents])
+                require(case.attrib["classname"] == classname and case.attrib["name"] == test
+                        and all(case.find(k) is None for k in ("failure", "error", "skipped")),
+                        f"{name}: wrong JUnit identity or outcome for {node}")
+                found.append(node)
+            merged.append(suite)
+        require(found == expected, f"{name}: missing, repeated or unexpected JUnit cases")
+    require(len(runners) == len(groups), "Groups require distinct hosted runners")
+    span = max(t["end"] for t in timings.values()) - min(t["start"] for t in timings.values())
+    require(0 < span <= BUDGET, "Shared 720-second protection budget exceeded")
+    write(out / "project-data-timing.json", dict(binding=identity, environment=environment,
+          groups=timings, wall_seconds=span, tests=len(ids)))
+    ET.ElementTree(merged).write(out / "project-data-checks.xml", encoding="utf-8", xml_declaration=True)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "verify":
+        root, wheel, out = map(Path, sys.argv[2:])
+        verify(root, binding(wheel), out)
+    else:
+        run_group(mode, *map(Path, sys.argv[2:]))

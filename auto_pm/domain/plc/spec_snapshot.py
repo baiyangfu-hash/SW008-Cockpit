@@ -1,327 +1,299 @@
-"""PLC-HMI 概念映射：SFB 库函数（规范快照（保存/恢复 PLC 规范检查状态））
-
-像 PLC 的 SFB/SFC 系统函数，被 FB 功能块（application/*_facade.py）调用，
-不直接暴露给 HMI 画面。
-
---- 原始注释 ---
-
-Spec Snapshot 解析器 - 规范版本漂移检测基础模块（V2.0.3）
-
-提供 PM_SESSION Spec Snapshot 表格解析、spec_registry.json 加载、版本对比能力，
-供 PlcChecker/PlcRepairer 调用以检测和修复规范版本漂移。
-
-注意：本模块虽位于 plc/ 目录，但不依赖任何 PLC 特性，可被 project 级命令复用
-（如 `auto-pm project snapshot` 命令）。
-
-职责：
-- parse_spec_snapshot: 解析 PM_SESSION 中的 Spec Snapshot 表格为 dict[规范ID→版本号]
-- load_spec_registry: 加载 spec_registry.json 提取规范ID→版本号映射
-- compare_versions: 对比 snapshot 与 registry 版本差异，判定漂移级别
-- update_spec_snapshot: 将漂移项的版本号更新为 registry 中的最新版本（写回 PM_SESSION）
-"""
+"""读取工程 PM_SESSION 的规范基线并逐项核验共享库。"""
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 import re
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
+from pathlib import Path
+from typing import Any
 
+from auto_pm.domain.spec.core.vault import (
+    SpecDocumentError,
+    SpecVault,
+    SpecVaultError,
+    inspect_vault_document,
+    read_vault_registry,
+    resolve_spec_vault,
+)
 from auto_pm.utils.file_utils import StaleFileError, read_file_snapshot, write_file
 
 log = logging.getLogger(__name__)
-
-# spec_registry.json 相对路径（相对工作空间根目录）
-_REGISTRY_REL_PATH = os.path.join("00_Obsidian_Base全局规范文件仓库", "spec_registry.json")
-
-# Spec Snapshot 章节标题正则（匹配 `## Spec Snapshot` 及其变体，容忍尾部说明）
-_SNAPSHOT_HEADING_RE = re.compile(r"^##\s+Spec\s+Snapshot", re.IGNORECASE)
-
-# 版本号正则：V主.次.补丁（如 V1.0.0, V2.1.3）
-_VERSION_RE = re.compile(r"^V(\d+)\.(\d+)\.(\d+)$", re.IGNORECASE)
-
-# spec_id 列关键词（小写匹配，容忍列名变体）
-_SPEC_ID_KEYWORDS = ("规范编号", "规范id", "spec_id")
-
-# 版本号列关键词（小写匹配，容忍列名变体）
-_VERSION_KEYWORDS = ("版本号", "版本", "version")
+_SNAPSHOT_HEADING = re.compile(r"^##\s+(?:\d+\.\s*)?Spec\s+Snapshot\b", re.IGNORECASE)
+_SPEC_ID_HEADERS = {"规范编号", "规范id", "spec_id", "规范项"}
+_VERSION_HEADERS = {"版本号", "版本", "version"}
 
 
-@dataclass
+@dataclass(frozen=True)
+class _SnapshotTable:
+    rows: dict[str, int]
+    versions: dict[str, str]
+    version_column: int
+    end: int
+
+
+def _snapshot_table(lines: list[str]) -> _SnapshotTable:
+    headings = [
+        i for i, line in enumerate(lines) if _SNAPSHOT_HEADING.match(line.lstrip("\ufeff").strip())
+    ]
+    if len(headings) != 1:
+        raise ValueError("PM_SESSION 缺少唯一的 Spec Snapshot 章节")
+    start = headings[0] + 1
+    end = next(
+        (i for i in range(start, len(lines)) if re.match(r"^#{1,2}\s", lines[i].strip())),
+        len(lines),
+    )
+    header = next((i for i in range(start, end) if lines[i].strip().startswith("|")), end)
+    if header == end:
+        raise ValueError("Spec Snapshot 缺少规范基线表")
+    # split('|') 保留开头空单元格，写回时只替换版本所在的一格。
+    columns = [c.strip().lower().replace(" ", "_") for c in lines[header].strip().split("|")]
+    id_cols = [i for i, c in enumerate(columns) if any(key in c for key in _SPEC_ID_HEADERS)]
+    ver_cols = [i for i, c in enumerate(columns) if any(key in c for key in _VERSION_HEADERS)]
+    if len(id_cols) != 1 or len(ver_cols) != 1:
+        raise ValueError("Spec Snapshot 缺少唯一的规范编号列或版本列")
+    id_col, ver_col = id_cols[0], ver_cols[0]
+    rows: dict[str, int] = {}
+    versions: dict[str, str] = {}
+    for i in range(header + 1, end):
+        line = lines[i].strip()
+        if not line.startswith("|"):
+            break
+        if re.fullmatch(r"[|:\s-]+", line):
+            continue
+        cells = line.split("|")
+        if len(cells) <= max(id_col, ver_col) or not cells[id_col].strip():
+            raise ValueError(f"Spec Snapshot 第 {i + 1} 行缺少规范编号或版本列")
+        spec_id = cells[id_col].strip()
+        if spec_id in rows:
+            raise ValueError(f"Spec Snapshot 含重复规范编号 {spec_id}")
+        rows[spec_id] = i
+        versions[spec_id] = cells[ver_col].strip()
+    if not rows:
+        raise ValueError("Spec Snapshot 缺少工程记录的规范编号与版本")
+    return _SnapshotTable(rows, versions, ver_col, end)
+
+
+def parse_spec_snapshot(pm_session_path: str) -> dict[str, str]:
+    """读取旧接口使用的规范编号、版本映射，无法解析时返回空映射。"""
+    try:
+        lines = Path(pm_session_path).read_text(encoding="utf-8-sig").splitlines()
+        return _snapshot_table(lines).versions
+    except (ValueError, OSError) as exc:
+        log.debug("读取工程规范基线失败: %s", exc)
+        return {}
+
+
+def load_spec_registry(workspace_root: str) -> dict[str, str] | None:
+    """兼容只需登记版本的调用方；内容核验须使用 check_project_snapshot。"""
+    try:
+        entries = read_vault_registry(resolve_spec_vault(Path(workspace_root)))["specs"]
+    except SpecVaultError:
+        return None
+    return {
+        spec_id: entry["version"]
+        for spec_id, entry in entries.items()
+        if isinstance(entry.get("version"), str)
+    }
+
+
+@dataclass(frozen=True)
 class DriftItem:
-    """规范版本漂移项
-
-    Attributes:
-        spec_id: 规范ID（如 "LSP-906"）
-        snapshot_version: PM_SESSION 中记录的版本号（如 "V1.0.0"）
-        registry_version: spec_registry.json 中的版本号（如 "V2.0.0"）
-        drift_level: 漂移级别："major" | "minor" | "patch"
-    """
-
     spec_id: str
     snapshot_version: str
     registry_version: str
     drift_level: str
 
 
-def parse_spec_snapshot(pm_session_path: str) -> dict[str, str]:
-    """解析 PM_SESSION 中的 Spec Snapshot 表格
-
-    查找 `## Spec Snapshot` 标题下的 Markdown 表格，解析为 dict[规范ID→版本号]。
-    表格列名容忍变体（如"规范编号"/"规范ID"/"spec_id"，"版本号"/"版本"/"version"）。
-
-    Args:
-        pm_session_path: PM_SESSION markdown 文件路径
-
-    Returns:
-        规范ID→版本号映射；非标准格式或文件缺失返回空 dict，不抛异常
-    """
-    if not os.path.isfile(pm_session_path):
-        log.debug("PM_SESSION 文件不存在: %s", pm_session_path)
-        return {}
-
-    try:
-        with open(pm_session_path, encoding="utf-8") as f:
-            content = f.read()
-    except OSError as e:
-        log.warning("读取 PM_SESSION 失败: %s (%s)", pm_session_path, e)
-        return {}
-
-    lines = content.splitlines()
-
-    # 1. 查找 Spec Snapshot 标题
-    heading_idx = -1
-    for i, line in enumerate(lines):
-        if _SNAPSHOT_HEADING_RE.match(line.strip()):
-            heading_idx = i
-            break
-
-    if heading_idx == -1:
-        log.debug("未找到 Spec Snapshot 章节: %s", pm_session_path)
-        return {}
-
-    # 2. 从标题后查找首个 Markdown 表格（连续以 | 开头的行）
-    table_lines: list[str] = []
-    in_table = False
-    for line in lines[heading_idx + 1 :]:
-        stripped = line.strip()
-        if stripped.startswith("|"):
-            in_table = True
-            table_lines.append(stripped)
-        elif in_table:
-            # 表格结束（遇到非表格行）
-            break
-        # 表格前的空行/说明行跳过
-
-    if len(table_lines) < 2:
-        # 至少需要表头 + 分隔行 + 1 数据行 = 3 行，<2 必定无数据
-        log.debug("Spec Snapshot 表格行数不足: %s", pm_session_path)
-        return {}
-
-    # 3. 解析表头，定位 spec_id 列与版本号列
-    header_cells = _split_table_row(table_lines[0])
-    spec_id_col = -1
-    version_col = -1
-
-    for idx, cell in enumerate(header_cells):
-        cell_norm = cell.lower().replace(" ", "_").strip()
-        if spec_id_col == -1 and any(kw in cell_norm for kw in _SPEC_ID_KEYWORDS):
-            spec_id_col = idx
-        if version_col == -1 and any(kw in cell_norm for kw in _VERSION_KEYWORDS):
-            version_col = idx
-
-    if spec_id_col == -1 or version_col == -1:
-        log.debug(
-            "Spec Snapshot 表头列名不匹配 (spec_id_col=%d, version_col=%d): %s",
-            spec_id_col,
-            version_col,
-            pm_session_path,
-        )
-        return {}
-
-    # 4. 解析数据行（跳过表头和分隔行）
-    result: dict[str, str] = {}
-    for row_line in table_lines[1:]:
-        # 跳过分隔行（如 |---|---|）
-        if re.match(r"^\|[\s\-:|]+\|$", row_line):
-            continue
-
-        cells = _split_table_row(row_line)
-        if len(cells) <= max(spec_id_col, version_col):
-            continue
-
-        spec_id = cells[spec_id_col].strip()
-        version = cells[version_col].strip()
-
-        if spec_id and version:
-            result[spec_id] = version
-
-    log.debug("解析 Spec Snapshot 完成: %s (%d 条)", pm_session_path, len(result))
-    return result
-
-
-def load_spec_registry(workspace_root: str) -> dict[str, str] | None:
-    """加载 spec_registry.json 提取规范ID→版本号映射
-
-    支持两种 specs 结构：
-    - dict 形式：{"specs": {"LSP-906": {"version": "V2.0.0", ...}, ...}}
-    - list 形式：{"specs": [{"spec_id": "LSP-906", "version": "V2.0.0", ...}, ...]}
-
-    Args:
-        workspace_root: 工作空间根目录
-
-    Returns:
-        规范ID→版本号映射；文件缺失或格式错误返回 None，不抛异常
-    """
-    registry_path = os.path.join(workspace_root, _REGISTRY_REL_PATH)
-
-    if not os.path.isfile(registry_path):
-        log.debug("spec_registry.json 不存在: %s", registry_path)
+def _version_parts(version: str) -> tuple[int, ...] | None:
+    stripped = version.strip()
+    if not re.fullmatch(r"[vV]?\d+(?:\.\d+)+", stripped):
         return None
-
-    try:
-        with open(registry_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except (json.JSONDecodeError, OSError) as e:
-        log.warning("解析 spec_registry.json 失败: %s (%s)", registry_path, e)
-        return None
-
-    if not isinstance(data, dict):
-        log.warning("spec_registry.json 顶层非 dict: %s", registry_path)
-        return None
-
-    specs = data.get("specs", [])
-    result: dict[str, str] = {}
-
-    if isinstance(specs, dict):
-        # dict 形式：{spec_id: {"version": "V1.0.0", ...}, ...}
-        for spec_id, spec_info in specs.items():
-            if isinstance(spec_info, dict) and "version" in spec_info:
-                result[spec_id] = str(spec_info["version"])
-    elif isinstance(specs, list):
-        # list 形式：[{"spec_id": "LSP-906", "version": "V1.0.0", ...}, ...]
-        for item in specs:
-            if isinstance(item, dict) and "spec_id" in item and "version" in item:
-                result[str(item["spec_id"])] = str(item["version"])
-    else:
-        log.warning("spec_registry.json specs 字段非 dict/list: %s", registry_path)
-        return None
-
-    log.debug("加载 spec_registry.json 完成: %s (%d 条)", registry_path, len(result))
-    return result
+    return tuple(int(number) for number in stripped.lstrip("Vv").split("."))
 
 
-def compare_versions(
-    snapshot: dict[str, str],
-    registry: dict[str, str],
-) -> list[DriftItem]:
-    """对比 snapshot 与 registry 中的版本差异
+def _drift_level(current: tuple[int, ...], target: tuple[int, ...]) -> str:
+    if current[0] != target[0]:
+        return "major"
+    if current[1] != target[1]:
+        return "minor"
+    return "patch"
 
-    版本号格式：V主.次.补丁（如 V1.0.0, V2.0.0）。
-    仅对比 snapshot 中存在且版本号可解析的规范（snapshot 是子集）。
 
-    漂移级别判定：
-    - 主版本不同（如 V1→V2）→ "major"
-    - 次版本不同（如 V1.0→V1.2）→ "minor"
-    - 补丁版本不同（如 V1.0.0→V1.0.1）→ "patch"
-
-    Args:
-        snapshot: PM_SESSION 解析出的规范ID→版本号映射
-        registry: spec_registry.json 加载的规范ID→版本号映射
-
-    Returns:
-        漂移项列表（仅返回有差异的），无差异返回空列表
-    """
-    drifts: list[DriftItem] = []
-
-    for spec_id, snap_ver in snapshot.items():
-        if spec_id not in registry:
-            continue
-
-        reg_ver = registry[spec_id]
-
-        snap_parsed = _parse_version(snap_ver)
-        reg_parsed = _parse_version(reg_ver)
-
-        if snap_parsed is None or reg_parsed is None:
-            log.debug("版本号无法解析，跳过: %s (%s vs %s)", spec_id, snap_ver, reg_ver)
-            continue
-
-        if snap_parsed == reg_parsed:
-            continue
-
-        drift_level = _classify_drift(snap_parsed, reg_parsed)
-        drifts.append(
-            DriftItem(
-                spec_id=spec_id,
-                snapshot_version=snap_ver,
-                registry_version=reg_ver,
-                drift_level=drift_level,
-            )
-        )
-
+def compare_versions(snapshot: dict[str, str], registry: dict[str, str]) -> list[DriftItem]:
+    """返回可数值比较的漂移项。空结果本身不表示工程的规范检查通过。"""
+    drifts = []
+    for spec_id, version in snapshot.items():
+        registered = registry.get(spec_id, "")
+        current, target = _version_parts(version), _version_parts(registered)
+        if current and target and current != target:
+            drifts.append(DriftItem(spec_id, version, registered, _drift_level(current, target)))
     return drifts
 
 
-def update_spec_snapshot(
-    pm_session_path: str,
+@dataclass
+class SnapshotCheck:
+    spec_id: str
+    snapshot_version: str
+    status: str
+    detail: str
+    registry_version: str = ""
+    document_version: str | None = None
+    document_path: str = ""
+    drift_level: str = ""
+
+
+def _check_entry(
+    vault: SpecVault, spec_id: str, version: str, entry: dict[str, Any] | None
+) -> SnapshotCheck:
+    if entry is None:
+        return SnapshotCheck(spec_id, version, "missing_spec", "登记表中缺少该规范")
+    registered = str(entry.get("version") or "")
+    try:
+        path, document_version = inspect_vault_document(vault, spec_id, entry)
+    except SpecDocumentError as exc:
+        return SnapshotCheck(
+            spec_id, version, exc.status, str(exc), registered, exc.document_version
+        )
+    check = SnapshotCheck(
+        spec_id,
+        version,
+        "passed",
+        "规范基线与登记版本一致",
+        registered,
+        document_version,
+        str(path),
+    )
+    current, target = _version_parts(version), _version_parts(registered)
+    if current is None or target is None:
+        check.status, check.detail = "unknown_version", "无法比较工程基线与登记版本"
+    elif current != target:
+        check.status, check.detail = "version_mismatch", "工程基线与规范库版本不符"
+        check.drift_level = _drift_level(current, target)
+    if document_version is None:
+        check.detail += "（旧正文未单独声明版本，使用登记版本）"
+    return check
+
+
+@dataclass
+class SnapshotResult:
+    status: str
+    detail: str = ""
+    checks: list[SnapshotCheck] = field(default_factory=list)
+    registry_path: str = ""
+    updated: bool = False
+
+    @property
+    def drifts(self) -> list[DriftItem]:
+        return [
+            DriftItem(c.spec_id, c.snapshot_version, c.registry_version, c.drift_level)
+            for c in self.checks
+            if c.drift_level
+        ]
+
+    def as_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "drifts": [asdict(d) for d in self.drifts]}
+
+
+def check_project_snapshot(
+    workspace: Path, session: Path, *, apply: bool = False
+) -> SnapshotResult:
+    """核验所有工程引用；仅在明确采用、全部可核实且存在漂移时原子写入工程。"""
+    try:
+        mtime = session.stat().st_mtime
+        content = session.read_text(encoding="utf-8")
+        if session.stat().st_mtime != mtime:
+            raise StaleFileError("读取时工程文件已改变，请重新核验")
+    except (OSError, UnicodeError, StaleFileError) as exc:
+        return SnapshotResult("unverified", f"无法读取工程文件 {session}：{exc}")
+    try:
+        lines = content.splitlines(keepends=True)
+        table = _snapshot_table(lines)
+    except ValueError as exc:
+        return SnapshotResult("unverified", str(exc))
+
+    vault: SpecVault | None = None
+    registry = ""
+    try:
+        vault = resolve_spec_vault(workspace)
+        registry = str(vault.registry_path)
+        entries = read_vault_registry(vault)["specs"]
+    except SpecVaultError as exc:
+        status = "unreadable"
+        if vault is not None and vault.status() == "unconfigured":
+            status = "unconfigured"
+        detail = "未配置规范库" if status == "unconfigured" else str(exc)
+        checks = [SnapshotCheck(s, v, status, detail) for s, v in table.versions.items()]
+        return SnapshotResult(status, detail, checks, registry)
+
+    checks = [
+        _check_entry(vault, spec_id, v, entries.get(spec_id))
+        for spec_id, v in table.versions.items()
+    ]
+    statuses = {check.status for check in checks}
+    if statuses == {"passed"}:
+        status = "passed"
+    elif statuses <= {"passed", "version_mismatch"}:
+        status = "version_mismatch"
+    else:
+        status = "unverified"
+    result = SnapshotResult(status, checks=checks, registry_path=registry)
+    if apply and result.drifts and all(c.status == "passed" or c.drift_level for c in checks):
+        try:
+            vault.guard_write(session)
+            _write_snapshot(session, lines, table, result.drifts, mtime, registry)
+        except (OSError, StaleFileError, ValueError) as exc:
+            result.status, result.detail = "unverified", f"未写入工程规范基线：{exc}"
+        else:
+            result.status, result.updated = "updated", True
+    return result
+
+
+def _write_snapshot(
+    session: Path,
+    lines: list[str],
+    table: _SnapshotTable,
     drifts: list[DriftItem],
-) -> bool:
-    """将漂移项的版本号更新为 registry 中的最新版本（写回 PM_SESSION）
+    mtime: float,
+    source: str,
+) -> None:
+    history = ["\n", f"规范基线采用记录（{datetime.now():%Y-%m-%d}）\n"]
+    for drift in drifts:
+        if table.versions.get(drift.spec_id) != drift.snapshot_version:
+            raise ValueError(f"{drift.spec_id} 的工程版本已改变")
+        row = table.rows[drift.spec_id]
+        cells = lines[row].split("|")
+        cells[table.version_column] = cells[table.version_column].replace(
+            drift.snapshot_version, drift.registry_version, 1
+        )
+        lines[row] = "|".join(cells)
+        history.append(
+            f"- {drift.spec_id}：{drift.snapshot_version} → {drift.registry_version}；依据 {source}\n"
+        )
+    history.append("\n")
+    lines[table.end : table.end] = history
+    write_file(str(session), "".join(lines), expected_mtime=mtime)
 
-    对每个漂移项，使用正则匹配 PM_SESSION 表格中的 `| spec_id | snapshot_version |`
-    格式，将 snapshot_version 替换为 registry_version。
 
-    Args:
-        pm_session_path: PM_SESSION markdown 文件路径
-        drifts: 漂移项列表（由 compare_versions 产生）
-
-    Returns:
-        True 表示更新成功（至少更新了一条）；False 表示写入失败或无漂移项
-    """
+def update_spec_snapshot(pm_session_path: str, drifts: list[DriftItem]) -> bool:
+    """按调用方给出的明确版本变更更新指定的基线表，保留其他章节。"""
     if not drifts:
         return False
-
-    if not os.path.isfile(pm_session_path):
-        log.warning("PM_SESSION 文件不存在，无法更新: %s", pm_session_path)
-        return False
-
-    content, original_mtime = read_file_snapshot(pm_session_path)
-    if not content:
-        log.warning("读取 PM_SESSION 失败: %s", pm_session_path)
-        return False
-
-    # 正则替换每个漂移项的版本号
-    # 匹配格式：| spec_id | snapshot_version |
-    new_content = content
-    for drift in drifts:
-        pattern = re.compile(
-            r"(\|\s*"
-            + re.escape(drift.spec_id)
-            + r"\s*\|\s*)"
-            + re.escape(drift.snapshot_version)
-            + r"(\s*\|)",
-            re.MULTILINE,
-        )
-        def _repl(m: re.Match[str], d: DriftItem = drift) -> str:
-            g1 = m.group(1) or ""
-            g2 = m.group(2) or ""
-            return str(g1) + str(d.registry_version) + str(g2)
-        new_content = pattern.sub(_repl, new_content)
-
-    if new_content == content:
-        log.debug("无内容变更（可能版本号已一致）: %s", pm_session_path)
-        return False
-
     try:
-        write_file(pm_session_path, new_content, expected_mtime=original_mtime)
-    except (OSError, StaleFileError) as e:
-        log.warning("写入 PM_SESSION 失败: %s (%s)", pm_session_path, e)
+        content, mtime = read_file_snapshot(pm_session_path)
+        lines = content.splitlines(keepends=True)
+        _write_snapshot(
+            Path(pm_session_path),
+            lines,
+            _snapshot_table(lines),
+            drifts,
+            mtime,
+            "调用方提供的规范版本",
+        )
+    except (OSError, StaleFileError, ValueError) as exc:
+        log.warning("未能更新工程规范基线: %s", exc)
         return False
-
-    log.info("Spec Snapshot 已更新: %s (%d 条)", pm_session_path, len(drifts))
     return True
 
 
@@ -333,13 +305,12 @@ def ensure_spec_snapshot_section(
 ) -> bool:
     """确保 PM_SESSION 中存在可解析的 Spec Snapshot 章节。
 
-    当章节缺失或内容失效时，按给定规范清单重建该章节。
-    若已存在章节，则整体替换该章节内容；否则追加到文末。
+    仅在缺少章节时初始化。已记录的工程基线及历史通过显式版本采用操作维护。
     """
     if not registry:
         return False
 
-    if not os.path.isfile(pm_session_path):
+    if not Path(pm_session_path).is_file():
         log.warning("PM_SESSION 文件不存在，无法补齐 Spec Snapshot: %s", pm_session_path)
         return False
 
@@ -353,18 +324,9 @@ def ensure_spec_snapshot_section(
         spec_ids=spec_ids,
         snapshot_date=snapshot_date,
     )
-    pattern = re.compile(
-        r"^##\s+Spec\s+Snapshot[^\n]*\n.*?(?=^##\s+|\Z)",
-        re.IGNORECASE | re.MULTILINE | re.DOTALL,
-    )
-
-    if pattern.search(content):
-        new_content = pattern.sub(section + "\n", content, count=1)
-    else:
-        new_content = content.rstrip() + "\n\n" + section + "\n"
-
-    if new_content == content:
+    if any(_SNAPSHOT_HEADING.match(line.strip()) for line in content.splitlines()):
         return False
+    new_content = content.rstrip() + "\n\n" + section + "\n"
 
     try:
         write_file(pm_session_path, new_content, expected_mtime=original_mtime)
@@ -397,26 +359,6 @@ def render_spec_snapshot_section(
     )
 
 
-def _split_table_row(row: str) -> list[str]:
-    """拆分 Markdown 表格行为单元格列表
-
-    去除首尾的 |，按 | 分割，返回各单元格（未 trim，由调用方处理）。
-
-    Args:
-        row: Markdown 表格行（如 "| LSP-906 | V1.0.0 | 说明 |"）
-
-    Returns:
-        单元格列表（如 ["LSP-906", "V1.0.0", "说明"]）
-    """
-    # 去除首尾空白和首尾的 |
-    stripped = row.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|"):
-        stripped = stripped[:-1]
-    return stripped.split("|")
-
-
 def _resolve_snapshot_spec_ids(
     registry: dict[str, str],
     spec_ids: list[str] | None,
@@ -426,38 +368,3 @@ def _resolve_snapshot_spec_ids(
         if ordered:
             return ordered
     return sorted(registry)
-
-
-def _parse_version(version: str) -> tuple[int, int, int] | None:
-    """解析版本号为 (主, 次, 补丁) 元组
-
-    Args:
-        version: 版本号字符串（如 "V1.0.0"）
-
-    Returns:
-        (主, 次, 补丁) 元组，无法解析返回 None
-    """
-    match = _VERSION_RE.match(version.strip())
-    if not match:
-        return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-
-
-def _classify_drift(
-    snap: tuple[int, int, int],
-    reg: tuple[int, int, int],
-) -> str:
-    """判定漂移级别
-
-    Args:
-        snap: snapshot 版本元组 (主, 次, 补丁)
-        reg: registry 版本元组 (主, 次, 补丁)
-
-    Returns:
-        "major" | "minor" | "patch"
-    """
-    if snap[0] != reg[0]:
-        return "major"
-    if snap[1] != reg[1]:
-        return "minor"
-    return "patch"

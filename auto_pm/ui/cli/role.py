@@ -17,7 +17,7 @@ from auto_pm.application.core.role_pack_service import RolePackService
 def _service(ctx: click.Context) -> RolePackService:
     app_ctx: AppContext = ctx.obj
     root = app_ctx.control_root or app_ctx.workspace_root
-    return RolePackService(workspace_root=Path(root) if root else None)
+    return RolePackService(workspace_root=Path(root) if root else None, allow_bundled=True)
 
 
 @click.group("role")

@@ -7,10 +7,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from auto_pm.infrastructure.utils.file_utils import write_file
+
+from .vault import LEGACY_VAULT_DIR, SpecVault, resolve_spec_vault
 
 DEFAULT_SPEC_DIRS = [
     "00_Obsidian_Base全局规范文件仓库/01_项目管理域",
@@ -118,21 +123,78 @@ class WorkspaceConfig:
     archive_dir: str = DEFAULT_ARCHIVE_DIR
     registry_path: str = DEFAULT_REGISTRY_PATH
     output_paths: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_OUTPUT_PATHS))
+    use_spec_vault: bool = True
+    workspace_writes_only: bool = False
+
+    @cached_property
+    def vault(self) -> SpecVault | None:
+        if self.use_spec_vault and self.registry_path == DEFAULT_REGISTRY_PATH:
+            return resolve_spec_vault(self.workspace)
+        return None
+
+    def resolve_document(self, canonical_path: str) -> Path:
+        if self.vault is None:
+            return (self.workspace / canonical_path).resolve()
+        return self.vault.resolve_document(canonical_path)
+
+    def guard_write(self, target: Path | None = None) -> None:
+        if self.workspace_writes_only and target is not None:
+            from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, require_safe_workspace_path
+            from .vault import SpecVaultError
+
+            try:
+                local = require_safe_workspace_path(self.workspace, target, label="规范写入文件")
+            except ControlRootGuardError as error:
+                raise SpecVaultError(str(error)) from error
+            parts = tuple(p.casefold() for p in local.relative_to(self.workspace).parts)
+            if any(p in {".git", "sys-2026-001_workspacegovernance"} for p in parts):
+                raise SpecVaultError("规范文件不得写入工作室治理目录。")
+            if ".auto-pm" in parts:
+                pid = self.workspace.name.partition("_")[0] if "_" in self.workspace.name else "UNKNOWN"
+                if local != self.workspace / ".auto-pm" / f"retry_tracker_{pid}.json":
+                    raise SpecVaultError("规范文件不得写入工作室内部状态目录。")
+            if local.exists() and (not local.is_file() or local.stat().st_nlink != 1):
+                raise SpecVaultError("规范写入需要工作空间内独立的普通文件。")
+        # 缓存的服务可能早于用户改选规范库。写入时也核对当前选择。
+        if self.vault is not None:
+            self.vault.guard_write(target)
+        current = resolve_spec_vault(self.workspace)
+        if target is not None or self.vault is not None:
+            current.guard_write(target)
+
+    def write_text(self, target: Path, content: str) -> None:
+        self.guard_write(target)
+        if resolve_spec_vault(self.workspace).bound and target.is_file() and target.stat().st_nlink > 1:
+            # 显式配置的外部文件可能与共享规范硬链接，替换目录项以保留原规范。
+            write_file(str(target), content)
+        else:
+            target.write_text(content, encoding="utf-8")
 
     @property
     def full_registry_path(self) -> Path:
+        if self.vault is not None:
+            return self.vault.registry_path
         return self.workspace / self.registry_path
 
     @property
     def full_archive_dir(self) -> Path:
+        if self.vault is not None and self.vault.bound:
+            return self.vault.resolve_document("_archive")
         return self.workspace / self.archive_dir
 
     @property
     def full_spec_dirs(self) -> list[Path]:
+        if self.vault is not None and self.vault.bound:
+            return [self.vault.root]
         return [self.workspace / d for d in self.spec_dirs]
 
     @property
     def full_output_paths(self) -> dict[str, Path]:
+        if self.vault is not None and self.vault.bound:
+            return {
+                key: self.vault.resolve_document(value) for key, value in self.output_paths.items()
+                if Path(value).parts[0] == LEGACY_VAULT_DIR
+            }
         return {k: self.workspace / v for k, v in self.output_paths.items()}
 
 
@@ -153,6 +215,7 @@ def load_config(config_path: str | Path | None = None) -> WorkspaceConfig:
                 archive_dir=archive_dir,
                 registry_path=registry_path,
                 output_paths=output_paths,
+                use_spec_vault=False,
             )
 
     workspace = Path(".").resolve()

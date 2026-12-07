@@ -82,7 +82,7 @@ def _split_section5_subsections(section5_text: str) -> dict[str, str]:
     return parts
 
 
-def _validate_section5_path_entry(raw: str) -> tuple[str | None, str | None]:
+def validate_section5_path_entry(raw: str) -> tuple[str | None, str | None]:
     """校验单条 §5 机读仓库相对路径；散文、标点分隔、反引号、越界与通配符均拒绝。"""
     cleaned = raw.strip()
     if not cleaned:
@@ -127,7 +127,7 @@ def _extract_section5_3_paths(section5_3_text: str) -> tuple[str, ...]:
         # §5.3 中普通代码标识符不带 "/" 且不带扩展名；仅收集带 "/" 或带文件扩展名的显式路径
         if "/" not in cand and not re.fullmatch(r"\.?[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,12}", cand):
             return
-        normalized, err = _validate_section5_path_entry(cand)
+        normalized, err = validate_section5_path_entry(cand)
         if err is None and normalized is not None and normalized not in seen:
             seen.add(normalized)
             found.append(normalized)
@@ -195,7 +195,7 @@ def validate_section5_paths(section5_text: str) -> Section5PathReport:
     s52_valid: list[str] = []
     if s52_raw and s52_raw not in SECTION5_PLACEHOLDERS:
         for item in s52_raw.split("<br>"):
-            norm, err = _validate_section5_path_entry(item)
+            norm, err = validate_section5_path_entry(item)
             if err is None and norm is not None and norm not in s52_valid:
                 s52_valid.append(norm)
 
@@ -231,7 +231,7 @@ def validate_section5_paths(section5_text: str) -> Section5PathReport:
     errors: list[str] = []
     s51_valid: list[str] = []
     for part in s51_raw.split("<br>"):
-        norm, err = _validate_section5_path_entry(part)
+        norm, err = validate_section5_path_entry(part)
         if err is not None:
             errors.append(
                 f"§5.1 涉及文件/交付物不是合法的 <br> 机读路径清单（{err}）；"

@@ -83,6 +83,9 @@ class TriageEntry(BaseModel):
     needs_user: bool
     # A command skeleton for the next step (empty when the step is just waiting); placeholders are in <angle brackets>.
     command: str = ""
+    # Installed CLI subcommand arguments (no shell interpolation, and no credentials).
+    next_argv: tuple[str, ...] = ()
+    request_id: str = ""
 
 
 class TriageReport(BaseModel):

@@ -1,11 +1,12 @@
 // SpecReportDialog.qml - 规范报告生成对话框（M5 CHG-120）
 //
 // 生成规范元数据汇总报告（markdown/json 格式），复用后端 ReportService
-// 调用 specBridge.generateSpecReport(fmt)
+// 调用 specBridge.generateSpecReport(fmt, selectedFile)
 
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Dialogs
 import "../theme"
 import "../components"
 
@@ -35,6 +36,20 @@ Item {
 
     function close() {
         root._isOpen = false
+    }
+
+    FileDialog {
+        id: outputPicker
+        title: "将报告保存到规范库以外的位置"
+        fileMode: FileDialog.SaveFile
+        nameFilters: root.fmt === "json" ? ["JSON (*.json)"] : ["Markdown (*.md)"]
+        defaultSuffix: root.fmt === "json" ? "json" : "md"
+        onAccepted: {
+            root.isExecuting = true
+            root.reportResult = specBridge.generateSpecReport(root.fmt, selectedFile)
+            root.isExecuting = false
+            if (root.reportResult && root.reportResult.fmt) root.generated()
+        }
     }
 
     // 格式选项模型
@@ -90,7 +105,7 @@ Item {
             // 说明
             Text {
                 Layout.fillWidth: true
-                text: "根据 spec_registry.json 生成规范元数据汇总报告，覆盖现有报告文件。Markdown 格式含总览/域分布/替代关系图/YAML 清单，JSON 格式为原始注册表数据。"
+                text: "报告包含规范登记表的元数据。请选择规范库以外的保存位置。"
                 font.pixelSize: 12
                 color: Theme.textSecondary
                 wrapMode: Text.Wrap
@@ -121,15 +136,6 @@ Item {
                         root.reportResult = null
                     }
                 }
-            }
-
-            // 提示信息
-            Text {
-                Layout.fillWidth: true
-                text: "⚠️ 此操作将覆盖现有报告文件。Markdown 报告含规范总数/生命周期分布/按域分布/类型前缀分布/替代关系图/完整 YAML 元数据清单。"
-                font.pixelSize: 11
-                color: Theme.warning
-                wrapMode: Text.Wrap
             }
 
             // 结果展示区
@@ -239,21 +245,13 @@ Item {
                 Item { Layout.fillWidth: true }
 
                 PrimaryButton {
-                    text: "生成报告"
+                    text: "另存报告…"
                     icon: "📊"
                     type: "primary"
                     Layout.preferredWidth: 110
                     loading: root.isExecuting
                     enabled: !root.isExecuting
-                    onClicked: {
-                        root.isExecuting = true
-                        var res = specBridge.generateSpecReport(root.fmt)
-                        root.reportResult = res
-                        root.isExecuting = false
-                        if (res && res.fmt) {
-                            root.generated()
-                        }
-                    }
+                    onClicked: outputPicker.open()
                 }
 
                 PrimaryButton {

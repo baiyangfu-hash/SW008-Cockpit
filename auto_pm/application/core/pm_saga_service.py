@@ -27,6 +27,8 @@ from auto_pm.application.core.ai_handoff_service import (
     HandoffError,
     HandoffNotFoundError,
 )
+from auto_pm.infrastructure.personal_planning import planning_record_path
+from auto_pm.infrastructure.studio_guard import studio_action
 
 if TYPE_CHECKING:
     pass
@@ -109,7 +111,7 @@ class PmClosureSagaCoordinator:
     @property
     def saga_log_dir(self) -> Path:
         """事务日志存储目录: .auto-pm/reports/dogfood/handoff-saga"""
-        return self._workspace_root / ".auto-pm" / "reports" / "dogfood" / "handoff-saga"
+        return planning_record_path(self._workspace_root, ".auto-pm", "reports", "dogfood", "handoff-saga")
 
     def saga_log_path(self, request_id: str) -> Path:
         """获取指定 request_id 的 Saga 日志文件路径。"""
@@ -119,6 +121,7 @@ class PmClosureSagaCoordinator:
         """读取指定 request_id 的 Saga 事务状态日志。"""
         return self._load_saga_log(request_id)
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def execute_saga(
         self,
         request_id: str,
@@ -179,6 +182,7 @@ class PmClosureSagaCoordinator:
             simulate_fail_at=simulate_fail_at,
         )
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def resume_saga(
         self,
         request_id: str,
@@ -225,6 +229,7 @@ class PmClosureSagaCoordinator:
             simulate_fail_at=simulate_fail_at,
         )
 
+    @studio_action(lambda self: self._workspace_root, SagaError)
     def compensate_saga(
         self,
         request_id: str,
@@ -575,7 +580,7 @@ class PmClosureSagaCoordinator:
         merged: dict[str, Any],
     ) -> None:
         """步骤 6 (feedback_recorded): 若有反馈更新，安全回写 .auto-pm/ai_feedback.json。"""
-        fb_path = self._workspace_root / ".auto-pm" / "ai_feedback.json"
+        fb_path = planning_record_path(self._workspace_root, ".auto-pm", "ai_feedback.json")
         self._backup_file(saga_data, fb_path)
 
         target_chg_id = self._resolve_target_chg_id(merged)

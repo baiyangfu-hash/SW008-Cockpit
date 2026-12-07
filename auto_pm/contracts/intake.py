@@ -63,6 +63,7 @@ class IntakeStatus(StrEnum):
     CONFIRMED = "CONFIRMED"
     REJECTED = "REJECTED"
     PLANNED = "PLANNED"
+    FILED = "FILED"
 
 
 class NoteStatus(StrEnum):
@@ -83,7 +84,7 @@ NOTE_ACTOR_LABELS = {
     NOTE_ACTOR_UNKNOWN: "带了标记但不在名册里的 AI",
 }
 DEFAULT_IMPACT_SCOPE = ("MODULE",)
-EVIDENCE_KINDS = ("file", "cmd", "ledger", "chg", "commit")
+EVIDENCE_KINDS = ("file", "cmd", "ledger", "chg", "commit", "note")
 KIND_BUSINESS_NATURE = {
     IntakeKind.ITERATION: "OPT",
     IntakeKind.BUG: "DEF",
@@ -127,12 +128,20 @@ def _clean_text(value: str, *, limit: int, multiline: bool) -> str:
     return cleaned
 
 
+def _original_words(value: str) -> str:
+    if not value.strip() or len(value) > _MAX_LONG or any(
+        not char.isprintable() and char not in "\n\r\t" for char in value
+    ):
+        raise ValueError("用户原话须为不超过 2000 字的非空文本")
+    return value
+
+
 def parse_evidence(entry: str) -> tuple[str, str]:
     """Split one evidence entry ``<kind>:<value>`` and check the form of its value."""
 
     kind, separator, value = entry.partition(":")
     if not separator or kind not in EVIDENCE_KINDS:
-        raise ValueError("evidence must look like <file|cmd|ledger|chg|commit>:<value>")
+        raise ValueError("evidence must look like <file|cmd|ledger|chg|commit|note>:<value>")
     if value != value.strip() or not value:
         raise ValueError("evidence value must be canonical text")
     if kind == "file":
@@ -145,6 +154,9 @@ def parse_evidence(entry: str) -> tuple[str, str]:
             or not value.isprintable()
         ):
             raise ValueError("file evidence must be a safe workspace-relative path")
+    elif kind == "note":
+        if not _NOTE_ID.fullmatch(value):
+            raise ValueError("note evidence must be an existing raw note id")
     elif kind == "cmd":
         if len(value) < 4 or len(value) > _MAX_SHORT or not value.isprintable():
             raise ValueError("cmd evidence must be a printable command of 4 to 200 characters")
@@ -204,6 +216,29 @@ class IntakeClassification(BaseModel):
         return "urgent" if self.kind is IntakeKind.URGENT else "normal"
 
 
+class DailyRoute(StrEnum):
+    DISCUSSION = "DISCUSSION"
+    LOG = "LOG"
+    CARD = "CARD"
+    FORMAL = "FORMAL"
+
+
+class DailyFiling(BaseModel):
+    """The proposed endpoint and user-supplied facts are part of the human-reviewed hash."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    route: DailyRoute
+    acceptance: tuple[str, ...] = ()
+
+    @field_validator("acceptance")
+    @classmethod
+    def validate_acceptance(cls, values: tuple[str, ...]) -> tuple[str, ...]:
+        result = tuple(_clean_text(v, limit=_MAX_LONG, multiline=True) for v in values)
+        if len(set(result)) != len(result):
+            raise ValueError("验收条件重复")
+        return result
+
+
 class TriageTicket(BaseModel):
     """The professional recommendation of the project manager; it cannot be recorded without evidence."""
 
@@ -220,11 +255,12 @@ class TriageTicket(BaseModel):
     alternatives: tuple[str, ...]
     cost_risk: str
     decisions_for_user: tuple[str, ...] = ()
+    daily: DailyFiling | None = None
 
     @field_validator("original_words")
     @classmethod
     def _validate_original_words(cls, value: str) -> str:
-        return _clean_text(value, limit=_MAX_LONG, multiline=True)
+        return _original_words(value)
 
     @field_validator("affects", "duplicate_check", "rationale", "cost_risk")
     @classmethod
@@ -313,7 +349,8 @@ class IntakeItem(BaseModel):
             "project_id": project_id,
             "title": title.strip(),
             "classification": classification.model_dump(mode="json"),
-            "ticket": ticket.model_dump(mode="json"),
+            # Legacy hashes included nullable urgent_criterion, and predate daily routing.
+            "ticket": ticket.model_dump(mode="json", exclude={"daily"} if ticket.daily is None else set()),
         }
         return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
@@ -401,7 +438,16 @@ class IntakeItem(BaseModel):
             raise ValueError("a decided item needs decided_by, decision_ref and decided_at")
         if (self.status is IntakeStatus.PLANNED) != bool(self.plan_request_id):
             raise ValueError("plan_request_id is required exactly for PLANNED items")
+        if self.status is IntakeStatus.FILED and (
+            self.ticket.daily is None or self.ticket.daily.route is DailyRoute.FORMAL
+        ):
+            raise ValueError("只有轻量分诊能直接归档")
+        if self.ticket.daily and self.ticket.daily.route is not DailyRoute.FORMAL and self.status in (
+            IntakeStatus.CONFIRMED, IntakeStatus.PLANNED
+        ):
+            raise ValueError("轻量分诊不能转成正式计划")
         if self.ticket.disposition is Disposition.REJECT and self.status in (
+            IntakeStatus.FILED,
             IntakeStatus.CONFIRMED,
             IntakeStatus.PLANNED,
         ):
@@ -482,7 +528,7 @@ class IntakeNote(BaseModel):
     @field_validator("original_words")
     @classmethod
     def _validate_original_words(cls, value: str) -> str:
-        return _clean_text(value, limit=_MAX_LONG, multiline=True)
+        return _original_words(value)
 
     @field_validator("request_id")
     @classmethod

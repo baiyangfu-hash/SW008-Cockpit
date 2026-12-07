@@ -18,9 +18,19 @@ from auto_pm.application.core.candidate_merge_back_service import (
 )
 from auto_pm.contracts.continuity import RunState, WorkState
 from auto_pm.contracts.mission import MissionState
+from auto_pm.domain.change.file_locator import ChangeFileLocator
 from auto_pm.domain.change.ledger_reconciler import LedgerReconciler
+from auto_pm.domain.change.parser import ChgParser
+from auto_pm.domain.change.path_resolver import default_ledger_path, find_ledger_file
 from auto_pm.domain.change.substance_injector import SubstanceInjector
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    require_safe_workspace_path,
+)
+from auto_pm.infrastructure.personal_planning import personal_project_cabinet
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class PmClosureError(RuntimeError):
@@ -200,6 +210,7 @@ class PmClosureService:
         except (ContinuityStoreError, ValueError, TypeError, json.JSONDecodeError) as error:
             raise PmClosureError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def inject_prepared_change_substance(self, closure_id: str) -> Path:
         """Write only the verified C06 CHG evidence for a prepared closure.
 
@@ -208,24 +219,42 @@ class PmClosureService:
         later governed stages.
         """
 
-        preparation = self.get(closure_id)
+        output, _ = self._inject_change(self.get(closure_id))
+        return output
+
+    def _inject_change(self, preparation: ClosurePreparation) -> tuple[Path, Path]:
+        """Use the accepted Work subject's cabinet for both its CHG and its ledger."""
         try:
             evidence = self._change_substance_evidence(preparation)
             facts = self._change_facts(preparation)
             project_id = self._store.get_work(preparation.closure.work_id).subject_project_id
-            return SubstanceInjector.inject_closure_evidence(
-                self._workspace_root,
+            private_state = personal_state_root(self._workspace_root)
+            if private_state is not None:
+                cabinet = personal_project_cabinet(private_state, project_id)
+                filing_root = cabinet.parent
+            else:
+                filing_root = self._workspace_root
+                located = ChangeFileLocator(str(filing_root), ChgParser()).get_project_path(project_id)
+                if not located:
+                    raise PmClosureError("无法确认已验收 Work 的项目变更目录")
+                cabinet = require_safe_workspace_path(filing_root, located, label="收口变更目录")
+            if not cabinet.is_dir():
+                raise PmClosureError("已验收 Work 的变更目录不存在，已保留待同步状态")
+            output = SubstanceInjector.inject_closure_evidence(
+                filing_root,
                 change_number=preparation.closure.change_id,
                 target_path=preparation.outbox.target_path,
                 evidence=evidence,
                 change_facts=facts,
                 project_id=project_id,
             )
-        except ContinuityStoreError as error:
+            return output, cabinet
+        except (ContinuityStoreError, ControlRootGuardError, PersonalWorkspaceError) as error:
             raise PmClosureError(str(error)) from error
         except (ValueError, TypeError) as error:
             raise PmClosureError(str(error)) from error
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def project_prepared_ledger(self, closure_id: str) -> LedgerProjectionReceipt:
         """Project the prepared closure's one CHG, preserving pending failure."""
 
@@ -237,12 +266,11 @@ class PmClosureService:
         preparation: ClosurePreparation,
     ) -> LedgerProjectionReceipt:
         try:
-            self._change_substance_evidence(preparation)
-            self.inject_prepared_change_substance(preparation.closure.closure_id)
-            remaining = self._ledger_reconciler.project_change(
-                str(self._workspace_root), preparation.closure.change_id
-            )
-        except (OSError, ValueError, TypeError, PmClosureError) as error:
+            _, cabinet = self._inject_change(preparation)
+            ledger = find_ledger_file(str(cabinet)) or default_ledger_path(str(cabinet))
+            require_safe_workspace_path(cabinet, ledger, label="收口变更台账")
+            remaining = self._ledger_reconciler.project_change(str(cabinet), preparation.closure.change_id)
+        except (OSError, ValueError, TypeError, ControlRootGuardError, PmClosureError) as error:
             return LedgerProjectionReceipt(
                 closure_id=preparation.closure.closure_id,
                 change_id=preparation.closure.change_id,
@@ -262,6 +290,7 @@ class PmClosureService:
             state=LedgerProjectionState.PROJECTED,
         )
 
+    @studio_action(lambda self: self._workspace_root, PmClosureError)
     def complete_closure(
         self,
         closure_id: str,

@@ -25,6 +25,7 @@ V2.3 Week3 T14：遍历目录多文件解析，聚合多个 ParseResult。
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from auto_pm.domain.vartable.models import FormatType, ParseResult
@@ -121,7 +122,7 @@ class BatchParser:
         results: list[ParseResult] = []
         for file_path in file_paths:
             result = self._parse_single(file_path)
-            results.append(result)
+            results.append(replace(result, source_path=str(file_path.resolve())))
         return results
 
     @staticmethod

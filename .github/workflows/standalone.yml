@@ -4,14 +4,142 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      windows_delivery:
+        description: 'Package and validate the Windows x64 personal cockpit'
+        required: false
+        type: boolean
+        default: false
+      windows_upgrade:
+        description: 'Qualify a release candidate against the previous Windows desktop version'
+        required: false
+        type: boolean
+        default: false
+      luna_trial:
+        description: 'Qualify a Windows delivery with the external live Luna test operator'
+        required: false
+        type: boolean
+        default: false
+      luna_recheck_run_id:
+        description: 'Recheck Luna using the accepted wheel and desktop evidence from this standalone run ID'
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
   group: standalone-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
-  windows-installed-wheel:
+  protection-input:
+    if: ${{ !((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) }}
     runs-on: windows-latest
+    timeout-minutes: 12
+    outputs:
+      revision: ${{ steps.build.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build once and freeze the complete installed protection collection
+        id: build
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP protection-input
+          python -m pip install --disable-pip-version-check build
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m build --wheel --outdir $path .
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -I -X utf8 tests/protection/gate.py freeze $path $path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "revision=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/protection-input
+          if-no-files-found: error
+          overwrite: true
+  linux-ledger-boundary:
+    needs: protection-input
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.protection-input.outputs.revision }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/input
+      - name: Verify the same wheel outside the source tree
+        run: |
+          mkdir "$RUNNER_TEMP/linux-ledger"
+          cp tests/unit_portable/{test_h02_preview,test_r13_restore_refusal,test_r13_isolated_backup,test_m1_studio_gate,test_database_upgrade_format,test_personal_workspace}.py "$RUNNER_TEMP/linux-ledger/"
+          cd "$RUNNER_TEMP/linux-ledger"
+          sha256sum "$RUNNER_TEMP"/input/*.whl > wheel.sha256
+          python -m venv "$RUNNER_TEMP/ledger-venv"
+          source "$RUNNER_TEMP/ledger-venv/bin/activate"
+          python -m pip install "$RUNNER_TEMP"/input/*.whl 'pytest>=8,<10'
+          python -I -m pytest --import-mode=importlib -q --junitxml=results.xml .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: linux-ledger-boundary
+          path: |
+            ${{ runner.temp }}/linux-ledger/results.xml
+            ${{ runner.temp }}/linux-ledger/wheel.sha256
+          if-no-files-found: error
+  protection:
+    needs: protection-input
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [workspace, workflow]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ needs.protection-input.outputs.revision }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: protection-input
+          path: ${{ runner.temp }}/protection-input
+      - name: Run the assigned installed protection cases
+        shell: pwsh
+        run: python -I -X utf8 tests/protection/gate.py ${{ matrix.group }} "$env:RUNNER_TEMP/protection-input" "$env:RUNNER_TEMP/receipt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: protection-${{ matrix.group }}
+          path: ${{ runner.temp }}/receipt
+          if-no-files-found: error
+          overwrite: true
+  windows-installed-wheel:
+    needs: [protection-input, protection]
+    if: ${{ always() && !cancelled() }}
+    # The same check must fail if a title asks to reuse artifacts after product changes.
+    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) && 'ubuntu-latest' || 'windows-latest' }}
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      product_commit: ${{ steps.recheck.outputs.product_commit || steps.revision.outputs.sha }}
+      artifact_id: ${{ steps.recheck.outputs.wheel_artifact_id || steps.accepted-wheel.outputs.artifact-id }}
+      wheel_run_id: ${{ steps.recheck.outputs.wheel_run_id }}
+      test_commit: ${{ steps.recheck.outputs.test_commit }}
     timeout-minutes: 25
     env:
       PYTHONUTF8: "1"
@@ -20,17 +148,49 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Build only this repository's wheel
+          fetch-depth: ${{ runner.os == 'Linux' && '0' || '1' }}
+          # A [Windows] release candidate is packaged from the same revision as its accepted wheel.
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+      - name: Verify the previous Windows acceptance and the test-only diff
+        if: runner.os == 'Linux'
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tests/verify_luna_recheck.py
+      - name: Record tested revision
+        if: runner.os == 'Windows'
+        id: revision
         shell: pwsh
         run: |
-          python -m pip install --disable-pip-version-check build
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m build --wheel --outdir "$env:RUNNER_TEMP/product-wheel" .
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sha = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Could not identify product commit' }
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          pattern: protection-*
+          path: ${{ runner.temp }}/receipts
+      - name: Bind protection evidence to this run before installed acceptance
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROTECTION_RESULT: ${{ needs.protection.result }}
+          INPUT_RESULT: ${{ needs.protection-input.result }}
+        shell: pwsh
+        run: |
+          if ($env:PROTECTION_RESULT -ne 'success' -or $env:INPUT_RESULT -ne 'success') { throw 'Required protection job failed or missing' }
+          gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID/jobs?per_page=100" > "$env:RUNNER_TEMP/receipts/jobs.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory "$env:RUNNER_TEMP/product-wheel" | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/receipts/protection-input/*.whl" "$env:RUNNER_TEMP/product-wheel"
+          python -I -m unittest discover -s tests/protection -p test_receipts.py
+          exit $LASTEXITCODE
       - name: Install outside source and verify CLI, QML, workspace reads, uninstall
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $wheels = @(Get-ChildItem -LiteralPath "$env:RUNNER_TEMP/product-wheel" -Filter '*.whl')
@@ -39,15 +199,41 @@ jobs:
           if (Test-Path -LiteralPath "requirements/windows-py312.txt") {
             $constraintArgs = @("--constraints", (Resolve-Path -LiteralPath "requirements/windows-py312.txt").Path)
           }
-          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" @constraintArgs
+          python -I -X utf8 tests/test_installed_product.py --wheel $wheels[0].FullName --report-dir "$env:RUNNER_TEMP/installed-product-report" --protection-receipts "$env:RUNNER_TEMP/receipts" @constraintArgs
           exit $LASTEXITCODE
       - name: Preserve diagnostic evidence
-        if: always()
+        id: accepted-wheel
+        if: always() && runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: standalone-windows-${{ github.sha }}-${{ github.run_attempt }}
+          name: standalone-windows-${{ steps.revision.outputs.sha }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/installed-product-report
             ${{ runner.temp }}/product-wheel
           if-no-files-found: warn
           retention-days: 14
+
+  personal-windows-delivery:
+    needs: windows-installed-wheel
+    if: needs.windows-installed-wheel.outputs.wheel_run_id == '' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ')) || (github.event_name == 'workflow_dispatch' && (inputs.windows_delivery || inputs.windows_upgrade || inputs.luna_trial)))
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/personal-windows-delivery.yml
+    with:
+      product_commit: ${{ needs.windows-installed-wheel.outputs.product_commit }}
+      wheel_artifact_id: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
+      verify_upgrade: ${{ (github.event_name == 'workflow_dispatch' && inputs.windows_upgrade) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Upgrade] ')) }}
+
+  luna-qualification:
+    needs: windows-installed-wheel
+    if: needs.windows-installed-wheel.outputs.wheel_run_id != '' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna] ')) || (github.event_name == 'workflow_dispatch' && inputs.luna_trial)
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/luna-qualification.yml
+    with:
+      product_commit: ${{ needs.windows-installed-wheel.outputs.product_commit }}
+      wheel_artifact_id: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
+      wheel_run_id: ${{ needs.windows-installed-wheel.outputs.wheel_run_id }}
+      test_commit: ${{ needs.windows-installed-wheel.outputs.test_commit }}

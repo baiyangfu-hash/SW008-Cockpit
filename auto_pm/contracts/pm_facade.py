@@ -17,10 +17,12 @@ from pydantic import (
     model_validator,
 )
 
+from auto_pm.contracts.desk_grant import omit_empty_desk_fields, validate_desk_grant
 from auto_pm.contracts.execution_adapter import ExecutionAdapterKind, WorktreeMode
 from auto_pm.contracts.intake import IntakeClassification
 from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.plan_checklist import PlanChecklist
+from auto_pm.contracts.planning_workflow import ScopeApprovalStage
 
 
 class PmIntent(BaseModel):
@@ -118,6 +120,8 @@ class PlanningExecutionGrant(BaseModel):
 
     adapter: ExecutionAdapterKind
     approved_model: str
+    allowed_providers: tuple[str, ...] = ()
+    prerequisite_work_ids: tuple[str, ...] = ()
     required_worktree_mode: Literal[WorktreeMode.ISOLATED] = WorktreeMode.ISOLATED
     declared_dirty_paths: tuple[str, ...] = ()
     plan_checklist: PlanChecklist | None = None
@@ -128,7 +132,14 @@ class PlanningExecutionGrant(BaseModel):
         data = handler(self)
         if self.plan_checklist is None and isinstance(data, dict):
             data.pop("plan_checklist", None)
-        return data
+        return omit_empty_desk_fields(data)
+
+    @model_validator(mode="after")
+    def _validate_desk(self) -> PlanningExecutionGrant:
+        validate_desk_grant(self.allowed_providers, self.prerequisite_work_ids)
+        if self.allowed_providers and (self.adapter != ExecutionAdapterKind.MANUAL or self.approved_model != "manual"):
+            raise ValueError("指定主办的可领工单必须使用 manual 适配器和 manual 模式")
+        return self
 
     @field_validator("approved_model")
     @classmethod
@@ -183,6 +194,14 @@ def canonical_plan_paths(
     return scope, execution_grant.model_copy(update={"declared_dirty_paths": declared})
 
 
+def require_declared_scope(declared: tuple[str, ...], scope: tuple[str, ...]) -> None:
+    """A planning card may grant only the exact paths presented for human review."""
+    outside = sorted(set(declared) - set(scope))
+    if outside:
+        raise ValueError("declared_dirty_paths must be an exact subset of scope_paths；"
+                         f"可改范围未逐项点名：{'、'.join(outside)}")
+
+
 class PlanningRequestCheck(BaseModel):
     """What a ``plan`` request would be filed as, found without writing anything (``pm plan --dry-run``)."""
 
@@ -208,9 +227,23 @@ class PlanningScopeCard(BaseModel):
     risks: tuple[str, ...]
     non_goals: tuple[str, ...]
     spec_sources: tuple[tuple[str, str, str], ...]
+    spec_content_sha256: tuple[tuple[str, str], ...] = ()
     execution_grant: PlanningExecutionGrant
     plan_hash: str
     executable: Literal[False] = False
+
+    @model_serializer(mode="wrap")
+    def _omit_legacy_spec_digests(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if not self.spec_content_sha256:
+            data.pop("spec_content_sha256", None)
+        return data
+
+    def recompute_plan_hash(self) -> str:
+        payload = self.model_dump(mode="json", exclude={"schema_version", "plan_hash", "executable"})
+        return hashlib.sha256(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        ).hexdigest()
 
     @classmethod
     def from_draft(
@@ -222,6 +255,7 @@ class PlanningScopeCard(BaseModel):
         risks: tuple[str, ...],
         non_goals: tuple[str, ...],
         spec_sources: tuple[tuple[str, str, str], ...],
+        spec_content_sha256: tuple[tuple[str, str], ...] = (),
         execution_grant: PlanningExecutionGrant | None = None,
     ) -> PlanningScopeCard:
         cleaned_paths = tuple(path.strip() for path in scope_paths)
@@ -237,23 +271,8 @@ class PlanningScopeCard(BaseModel):
             adapter=ExecutionAdapterKind.MANUAL,
             approved_model="manual",
         )
-        if any(path not in cleaned_paths for path in grant.declared_dirty_paths):
-            raise ValueError("declared_dirty_paths must be an exact subset of scope_paths")
-        payload = {
-            "request_id": draft.request_id,
-            "subject_project_id": draft.subject_project_id,
-            "change_id": change_id,
-            "scope_paths": cleaned_paths,
-            "acceptance_criteria": draft.acceptance_criteria,
-            "risks": cleaned_risks,
-            "non_goals": cleaned_non_goals,
-            "spec_sources": spec_sources,
-            "execution_grant": grant.model_dump(mode="json"),
-        }
-        plan_hash = hashlib.sha256(
-            json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        ).hexdigest()
-        return cls(
+        require_declared_scope(grant.declared_dirty_paths, cleaned_paths)
+        card = cls(
             request_id=draft.request_id,
             subject_project_id=draft.subject_project_id,
             change_id=change_id,
@@ -262,9 +281,11 @@ class PlanningScopeCard(BaseModel):
             risks=cleaned_risks,
             non_goals=cleaned_non_goals,
             spec_sources=spec_sources,
+            spec_content_sha256=spec_content_sha256,
             execution_grant=grant,
-            plan_hash=plan_hash,
+            plan_hash="",
         )
+        return card.model_copy(update={"plan_hash": card.recompute_plan_hash()})
 
 
 class PmConfirmationKind(StrEnum):
@@ -337,6 +358,8 @@ class SubmittedPlanningScopeCard(BaseModel):
     objective: str
     revision: int
     superseded: bool
+    approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
+    existing_mission_id: str = ""
     submitted_by: str
     submitted_at: str
 
@@ -366,6 +389,7 @@ class PlanningDraftOverview(BaseModel):
     change_id: str
     card_revision: int
     approved: bool
+    approval_stage: ScopeApprovalStage = ScopeApprovalStage.AWAITING_REVIEW
 
     @field_validator("created_at")
     @classmethod

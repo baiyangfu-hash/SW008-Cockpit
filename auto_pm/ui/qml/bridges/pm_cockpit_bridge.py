@@ -2,20 +2,33 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
 import time
+from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import Property, QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QGuiApplication
 
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
+from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
     PmCockpitService,
     closure_failure_message,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.studio_state_service import (
+    attach_window,
+    pause_on_close,
+    studio_operating_status,
+    studio_registered,
+    transition,
+)
 from auto_pm.contracts.intake import IntakeKind
 from auto_pm.contracts.pm_cockpit import (
     PmCockpitCompletionState,
@@ -23,6 +36,10 @@ from auto_pm.contracts.pm_cockpit import (
     PmCockpitSnapshot,
 )
 from auto_pm.contracts.pm_facade import PmIntent
+from auto_pm.infrastructure.personal_workspace import runtime_data_root
+from auto_pm.infrastructure.studio_window import StudioWindowSession
+from auto_pm.ui.agent_handoff import installed_cli_argv
+from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
 
 log = logging.getLogger(__name__)
 
@@ -60,8 +77,8 @@ class _StartWorker(QRunnable):
             self.done = True
 
 
-class _ApproveStartWorker(QRunnable):
-    """Approve one pending scope card and start it, off the QML main thread (one user click)."""
+class _ScopeApprovalWorker(QRunnable):
+    """Approve one exact scope off the QML thread. Dispatch is a separate action."""
 
     def __init__(self, request_id: str, plan_hash: str, service: PmCockpitService, approval_pin: str = "") -> None:
         super().__init__()
@@ -74,44 +91,19 @@ class _ApproveStartWorker(QRunnable):
         self.done = False
 
     def run(self) -> None:
-        approved = False
         try:
-            try:
-                pin, self._approval_pin = self._approval_pin, ""
-                try:
-                    approval = self._service.approve_scope(
-                        self._request_id, self._plan_hash, **({"approval_pin": pin} if pin else {}),
-                    )
-                finally:
-                    pin = ""
-            except PmCockpitError as error:
-                self.result = (False, str(error) or "范围未能批准，已保留现场。")
-                return
-            approved = True
-            try:
-                outcome = self._service.start_execution(approval.mission_id)
-            except PmCockpitError as error:
-                self.result = (
-                    False,
-                    f"范围已批准，但任务未能启动：{error}；可在项目卡上点击“确认开始”重试。",
-                )
-                return
-            if outcome.verified:
-                self.result = (True, outcome.message)
-            elif outcome.receipt_status == "FAILED":
-                self.result = (False, "范围已批准，但任务启动失败，执行记录已保留。")
-            elif outcome.receipt_status == "PENDING":
-                self.result = (False, "范围已批准，但无法确认任务已启动，已保留待核验状态。")
-            else:
-                self.result = (False, f"范围已批准；{outcome.message}")
-        except Exception:  # UI must never receive exception text or paths
-            log.exception("Scope approval failed: %s", self._request_id)
-            self.result = (
-                (False, "范围已批准，但任务启动出现意外错误，已保留现场；可在项目卡上点击“确认开始”重试。")
-                if approved
-                else (False, "范围未能批准，已保留现场。")
+            self._service.approve_scope(
+                self._request_id, self._plan_hash,
+                **({"approval_pin": self._approval_pin} if self._approval_pin else {}),
             )
+            self.result = (True, "范围已批准。工单已就绪，等待领取。")
+        except PmCockpitError as error:
+            self.result = (False, str(error) or "范围未能批准，已保留现场。")
+        except Exception:
+            log.exception("Scope approval failed: %s", self._request_id)
+            self.result = (False, "未能确认范围批准结果，请查看原卡。")
         finally:
+            self._approval_pin = ""
             self.done = True
 
 
@@ -146,9 +138,14 @@ class _CloseWorker(QRunnable):
 class _SnapshotWorker(QRunnable):
     """Read one immutable cockpit snapshot away from the QML main thread."""
 
-    def __init__(self, service: PmCockpitService) -> None:
+    def __init__(self, service: PmCockpitService, daily: DailyTriageService, project_id: str, revision: int) -> None:
         super().__init__()
         self._service = service
+        self._daily = daily
+        self.project_id = project_id
+        self.revision = revision
+        self.daily_queue: dict[str, Any] | None = None
+        self.daily_error = ""
         self.setAutoDelete(False)
         self.result: PmCockpitSnapshot | None = None
         self.error = ""
@@ -157,6 +154,11 @@ class _SnapshotWorker(QRunnable):
     def run(self) -> None:
         try:
             self.result = self._service.snapshot()
+            if self.project_id:
+                try:
+                    self.daily_queue = self._daily.queue(self.project_id)
+                except (ValueError, RuntimeError, OSError) as error:
+                    self.daily_error = str(error)
         except Exception as error:  # noqa: BLE001 - UI must retain its last verified snapshot
             log.exception("Cockpit snapshot refresh failed")
             self.error = str(error) or "无法读取驾驶舱状态。"
@@ -191,6 +193,8 @@ class _EvidenceWorker(QRunnable):
 class PmCockpitBridge(QObject):
     """Expose the planning draft and explicit user confirmations to QML."""
 
+    studioChanged = Signal()
+    dailyQueueChanged = Signal(str, cast(type[object], "QVariant"))
     startFinished = Signal(str, bool, str)
     snapshotFinished = Signal(cast(type[object], "QVariant"))
     evidenceFinished = Signal(cast(type[object], "QVariant"))
@@ -211,15 +215,25 @@ class PmCockpitBridge(QObject):
         if type(snapshot_interval_ms) is not int or not 1_000 <= snapshot_interval_ms <= 60_000:
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
+        self._studio_root = Path(control_root or workspace_root)
+        self._github = GithubIntegrationBridge(str(self._studio_root), self)
+        self._window_session: StudioWindowSession | None = None
+        self._cli_argv = installed_cli_argv(workspace_root, control_root or workspace_root)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
         self._facade = facade or (
             PmFacadeService(control_root, execution_root=workspace_root)
             if control_root
             else PmFacadeService(workspace_root)
         )
+        self._daily = DailyTriageService(self._studio_root, workspace_root=workspace_root)
+        self._daily_project = ""
+        self._daily_revision = 0
+        self._note_key: tuple[str, str, str] | None = None
+        self._note_request = ""
         self._planning_input: tuple[str, str, tuple[str, ...], str] | None = None
         self._planning_request_id: str | None = None
-        self._thread_pool = thread_pool or QThreadPool.globalInstance()
+        self._owns_thread_pool = thread_pool is None
+        self._thread_pool = QThreadPool(self) if thread_pool is None else thread_pool
         self._start_workers: dict[str, _StartWorker] = {}
         self._start_poll_timer = QTimer(self)
         self._start_poll_timer.setInterval(50)
@@ -231,7 +245,7 @@ class PmCockpitBridge(QObject):
         self._close_poll_timer = QTimer(self)
         self._close_poll_timer.setInterval(50)
         self._close_poll_timer.timeout.connect(self._poll_close_workers)
-        self._approve_workers: dict[str, _ApproveStartWorker] = {}
+        self._approve_workers: dict[str, _ScopeApprovalWorker] = {}
         self._approve_poll_timer = QTimer(self)
         self._approve_poll_timer.setInterval(50)
         self._approve_poll_timer.timeout.connect(self._poll_approve_workers)
@@ -247,6 +261,64 @@ class PmCockpitBridge(QObject):
         self._snapshot_refresh_timer.timeout.connect(self.requestSnapshot)
         self.destroyed.connect(self._disable_snapshot_delivery)
 
+    @Property(QObject, constant=True)
+    def githubIntegration(self) -> QObject:
+        return self._github
+
+    def open_studio_window(self) -> None:
+        """Bind only a successfully loaded daily window in a registered workspace."""
+        if self._closing or self._window_session is not None or not studio_registered(self._studio_root):
+            return
+        window = StudioWindowSession(runtime_data_root(self._studio_root))
+        try:
+            attach_window(self._studio_root, window.token)
+        except BaseException:
+            window.close()
+            raise
+        self._window_session = window
+        self.studioChanged.emit()
+
+    @Slot(result="QVariant")
+    def studioInfo(self) -> dict[str, str]:
+        if self._window_session is None:
+            return {"mode": ""}
+        try:
+            status = studio_operating_status(self._studio_root)
+            state = {"mode": status["mode"]}
+            if status["recovery_pending"]:
+                state.update(recoveryHint=status["next_action"])
+            if not (self._studio_root / ".git").exists():
+                state["workspaceHint"] = (
+                    "可在这里登记工程、保存私人草稿。需暂停工作室、本人维修或让 Agent 领单时，"
+                    "请切换到已提交工程名册和批准人登记的 Git 工作空间。"
+                )
+            return state
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"mode": "ERROR", "message": str(error)}
+
+    @Slot(result=str)
+    def studioResumeProblem(self) -> str:
+        """Only prompt for a PIN when this workspace has a verifiable enrolled person."""
+        try:
+            ApprovalProofService(self._studio_root).committed_studio_owner()
+        except ApprovalProofError as error:
+            if not (self._studio_root / ".git").exists():
+                return (f"{error} 普通文件夹仍可保存私人草稿；办理正式任务时请打开已登记的 Git 工程。")
+            return str(error)
+        return ""
+
+    @Slot(str, str, str, result="QVariant")
+    def setStudioMode(self, project_id: str, action: str, pin: str) -> dict[str, Any]:
+        if self._closing or self._window_session is None or action not in ("pause", "resume"):
+            return {"success": False, "message": "当前窗口不能切换工作室状态。"}
+        try:
+            result = transition(self._studio_root, project_id=project_id, action=action, pin=pin,
+                                reason="本人在日常窗口操作")
+        except (OSError, RuntimeError, ValueError) as error:
+            return {"success": False, "message": str(error)}
+        self.studioChanged.emit()
+        return {"success": True, "mode": result["mode"]}
+
     @Slot(result="QVariant")
     def loadSnapshot(self) -> dict[str, Any]:
         """Load the default screen without initializing any application state."""
@@ -260,7 +332,7 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._snapshot_worker is not None:
             return {"accepted": False, "busy": True, "message": "状态刷新正在进行。"}
-        worker = _SnapshotWorker(self._service)
+        worker = _SnapshotWorker(self._service, self._daily, self._daily_project, self._daily_revision)
         self._snapshot_worker = worker
         try:
             self._thread_pool.start(worker)
@@ -296,7 +368,18 @@ class PmCockpitBridge(QObject):
     def beginShutdown(self) -> None:
         """Seal the cockpit for good: no new work from any entry and no start again; never waits, never deletes anything, safe to repeat."""
         self._closing = True
-        self.stopSnapshotRefresh()
+        self._github.close()
+        self._disable_snapshot_delivery()
+        window = self._window_session
+        if window is not None:
+            self._window_session = None
+            try:
+                pause_on_close(self._studio_root, window.token)
+            except (OSError, RuntimeError, ValueError):
+                log.exception("无法记录正常关窗，工作室将按窗口锁已释放处理")
+            finally:
+                window.close()
+
 
     @Slot(str, result="QVariant")
     def requestEvidence(self, project_id: str) -> dict[str, Any]:
@@ -332,11 +415,118 @@ class PmCockpitBridge(QObject):
             return {"success": False, "message": str(error), "evidence": {}}
         return {"success": True, "evidence": evidence.model_dump(mode="json")}
 
+    @Slot(str)
+    def watchDailyQueue(self, project_id: str) -> None:
+        if project_id != self._daily_project and not self._closing:
+            self._daily_project = project_id
+            self._refresh_daily()
+
+    def _refresh_daily(self) -> None:
+        self._daily_revision += 1
+        self.requestSnapshot()
+
+    @Slot(str, str, str, str, str, str, str, str, str, str, result="QVariant")
+    def captureDailyNote(
+        self, project_id: str, original: str, kind: str, note_id: str, route: str,
+        files: str, acceptance: str, domain: str, change_action: str, urgent: str,
+    ) -> dict[str, Any]:
+        """Keep original words even if the proposal needs more information or the studio is paused."""
+        if self._closing or not project_id:
+            return {"success": False, "message": "请先打开工程。"}
+        try:
+            if not note_id:
+                key = (project_id, original, kind)
+                if self._note_key != key:
+                    self._note_key = key
+                    self._note_request = f"REQ-COCKPIT-{uuid4().hex.upper()}"
+                note = self._daily.record(project_id, original, request_id=self._note_request,
+                                          kind=kind or "ITERATION")
+                note_id = note["note_id"]
+            item = self._daily.propose(
+                project_id, note_id, route=route, files=tuple(s.strip() for s in files.splitlines() if s.strip()),
+                acceptance=tuple(s.strip() for s in acceptance.splitlines() if s.strip()),
+                change_action=change_action, domain=domain.strip(), urgent_criterion=urgent,
+            )
+        except (RuntimeError, ValueError, OSError) as error:
+            return {"success": False, "note_id": note_id, "message": str(error)}
+        self._note_key = None
+        self._refresh_daily()
+        return {"success": True, "item": item, "note_id": note_id}
+
+    @Slot(str, str, str, str, bool, result="QVariant")
+    def decideDailyItem(self, project_id: str, item_id: str, ticket_hash: str, pin: str, reject: bool) -> dict[str, Any]:
+        if self._closing:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            item = self._daily.decide(project_id, item_id, ticket_hash, pin=pin, reject=reject)
+        except (RuntimeError, ValueError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        self._refresh_daily()
+        return {"success": True, "item": item}
+
+    @Slot(str, str, result="QVariant")
+    def dailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
+        try:
+            return {"success": True, "scope": self._daily.prefill(project_id, item_id)}
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+
+    @Slot(str, str, str, "QVariantMap", result="QVariant")
+    def submitDailyScope(self, project_id: str, item_id: str, ticket_hash: str, fields: dict) -> dict[str, Any]:
+        if self._closing:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            card = self._daily.submit_scope(project_id, item_id, ticket_hash, fields)
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        self._refresh_daily()
+        return {"success": True, "card": card}
+
+    @Slot(str, str, result="QVariant")
+    def copyDeskHandoff(self, project_id: str, mission_id: str) -> dict[str, Any]:
+        try:
+            handoff = self._daily.desk_handoff(project_id, mission_id)
+        except (ValueError, RuntimeError, OSError) as error:
+            return {"success": False, "message": str(error)}
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return {"success": False, "message": "本机剪贴板不可用。"}
+        clipboard.setText(json.dumps(handoff, ensure_ascii=False, indent=2))
+        return {"success": True, "message": f"已复制 {handoff['request_id']} 的只读领单入口。"}
+
+    @Slot(str, str, result="QVariant")
+    def copyDailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
+        result = self.dailyScope(project_id, item_id)
+        if not result["success"]:
+            return result
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return {"success": False, "message": "本机剪贴板不可用。"}
+        scope = result["scope"]
+        clipboard.setText(json.dumps(scope, ensure_ascii=False, indent=2))
+        return {"success": True, "message": "已复制本卡的已知范围、七栏缺项及交接入口。"}
+
+    @Slot(str, str, result=str)
+    def copyPlanningHandoff(self, project_id: str, request_id: str) -> str:
+        """Copy a read-only entry point; the agent discovers the live stage after opening it."""
+        query = [*self._cli_argv, "pm", "orient", project_id, "--json"]
+        message = (
+            f"请在本机接手已有需求 {request_id}。按下面的参数数组运行一次只读查询。"
+            "在 agent_handoffs 中只处理此任务号，按 required_inputs 和 conditional_inputs 准备并提交范围，"
+            "之后交我在驾驶舱审阅。如果当前没有该任务的交接项，请报告最新状态。\n"
+            + json.dumps(query, ensure_ascii=False)
+        )
+        clipboard = QGuiApplication.clipboard()
+        if clipboard is None:
+            return "本机剪贴板不可用。"
+        clipboard.setText(message)
+        return "已复制。粘贴到本机 Agent 对话即可继续这张卡。"
+
     @Slot(str, str, str, str, result="QVariant")
     def createPlanningDraft(
         self, project_id: str, objective: str, acceptance_text: str, kind: str
     ) -> dict[str, Any]:
-        """Persist only a validated, classified PRE_AUTH draft; keep its request key internal."""
+        """Return the saved identity of the validated, classified PRE_AUTH draft."""
         if self._closing:
             return {"success": False, "message": "驾驶舱正在关闭。"}
         project_id = project_id.strip()
@@ -365,12 +555,15 @@ class PmCockpitBridge(QObject):
             self._planning_input = current_input
             self._planning_request_id = request_id
             draft = self._facade.create_classified_planning_draft(intent, intake_kind)
+        except sqlite3.Error as error:
+            return {"success": False, "message": f"无法确认草稿写入，请核对账本：{error}"}
         except (PmCockpitError, PmFacadeError, ValidationError, OSError, ValueError) as error:
             return {"success": False, "message": f"草稿未保存：{error}"}
         return {
             "success": True,
             "message": "规划草稿已保存，范围待规划。",
             "draft": {
+                "request_id": draft.request_id,
                 "project_id": draft.subject_project_id,
                 "objective": draft.objective,
                 "acceptance_criteria": list(draft.acceptance_criteria),
@@ -406,7 +599,7 @@ class PmCockpitBridge(QObject):
             }
 
         if self._approve_workers:
-            return {"accepted": False, "busy": True, "message": "正在批准并启动，请勿重复操作。"}
+            return {"accepted": False, "busy": True, "message": "正在办理范围批准，请勿重复操作。"}
         worker = _StartWorker(mission_id, self)
         self._start_workers[mission_id] = worker
         try:
@@ -428,16 +621,16 @@ class PmCockpitBridge(QObject):
 
     @Slot(str, str, result="QVariant")
     @Slot(str, str, str, result="QVariant")
-    def approveScopeAndStart(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
-        """Queue the user's single approve-and-start click; replays of the same card are refused."""
+    def approveScope(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
+        """Queue the user's scope decision. No executor is started here."""
         request_id, plan_hash = request_id.strip(), plan_hash.strip()
         if not request_id or not plan_hash:
             return {"accepted": False, "busy": False, "message": "未找到要批准的范围卡。"}
         if not self._snapshot_delivery_enabled:
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._approve_workers:
-            return {"accepted": False, "busy": True, "message": "正在批准并启动，请勿重复操作。"}
-        worker = _ApproveStartWorker(request_id, plan_hash, self._service, approval_pin)
+            return {"accepted": False, "busy": True, "message": "正在办理范围批准，请勿重复操作。"}
+        worker = _ScopeApprovalWorker(request_id, plan_hash, self._service, approval_pin)
         self._approve_workers[request_id] = worker
         try:
             self._thread_pool.start(worker)
@@ -446,7 +639,20 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": f"批准未能进入后台：{error}"}
         if not self._approve_poll_timer.isActive():
             self._approve_poll_timer.start()
-        return {"accepted": True, "busy": True, "message": "已提交批准，正在后台批准并启动。"}
+        return {"accepted": True, "busy": True, "message": "已提交批准，正在后台核验范围。"}
+
+    @Slot(str, str, int, str, int, str, str, result="QVariant")
+    def focusManualTicket(
+        self, project_id: str, mission_id: str, version: int, active_id: str, active_version: int,
+        summary: str, pin: str,
+    ) -> dict[str, Any]:
+        if self._closing or not self._snapshot_delivery_enabled:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            note = self._service.focus_manual_ticket(project_id, mission_id, version, active_id, active_version, summary, pin)
+        except (PmCockpitError, ValueError) as error:
+            return {"success": False, "message": str(error)}
+        return {"success": True, "message": note}
 
     @Slot(str, result="QVariant")
     @Slot(str, str, result="QVariant")
@@ -558,6 +764,12 @@ class PmCockpitBridge(QObject):
                 "message": worker.error or "无法读取驾驶舱状态。",
             })
             return
+        if worker.revision != self._daily_revision:
+            self.requestSnapshot()
+        elif worker.project_id:
+            self.dailyQueueChanged.emit(worker.project_id, {
+                "success": worker.daily_queue is not None, "queue": worker.daily_queue, "message": worker.daily_error,
+            })
         self.snapshotFinished.emit({
             "success": True,
             "snapshot": worker.result.model_dump(mode="json"),
@@ -589,7 +801,7 @@ class PmCockpitBridge(QObject):
 
     def pending_tasks(self) -> tuple[str, ...]:
         """Names of the background tasks that have been started and have not finished."""
-        workers: list[_StartWorker | _CloseWorker | _ApproveStartWorker | _SnapshotWorker | _EvidenceWorker | None] = [
+        workers: list[_StartWorker | _CloseWorker | _ScopeApprovalWorker | _SnapshotWorker | _EvidenceWorker | None] = [
             *self._start_workers.values(),
             *self._close_workers.values(),
             *self._approve_workers.values(),
@@ -600,9 +812,20 @@ class PmCockpitBridge(QObject):
 
     def shutdown(self, timeout_ms: int = 60_000) -> bool:
         """Refuse new work, then wait (bounded) for the tasks already running; never touches the shared pool."""
-        self.beginShutdown()
         deadline = time.monotonic() + timeout_ms / 1000
-        while self.pending_tasks():
+        self.beginShutdown()
+        if self._owns_thread_pool:
+            # A runnable publishes its result before Qt returns from its native
+            # callback. Join this window's pool before destroying the engine/bridge.
+            if not self._thread_pool.waitForDone(timeout_ms):
+                return False
+        else:
+            while self.pending_tasks():
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.02)
+        # Reap the cancelled optional GitHub probe child without blocking normal local operations.
+        while self._github.pending():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(0.02)

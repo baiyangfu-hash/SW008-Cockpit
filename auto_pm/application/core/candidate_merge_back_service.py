@@ -30,6 +30,7 @@ from auto_pm.application.core.evidence_collection_service import (
 from auto_pm.contracts.continuity import CheckpointItem, RunItem
 from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class CandidateMergeBackError(RuntimeError):
@@ -88,6 +89,9 @@ class CandidateMergeBackService:
             check=False,
             env=clean_git_environment(),
         )
+        if result.returncode == 0 and result.stderr.strip():
+            detail = result.stderr.decode("utf-8", errors="replace").strip()  # lenient-decode: diagnostic only
+            raise CandidateMergeBackError(f"Git 返回诊断，不能核实写回基线: {detail}")
         return result.stdout.decode("utf-8", errors="replace").strip() if result.returncode == 0 else ""  # lenient-decode: git 输出的 40 位哈希，读不出就退回 git_head
 
     def _git_z(self, arguments: list[str]) -> tuple[str, ...]:
@@ -100,7 +104,7 @@ class CandidateMergeBackService:
             check=False,
             env=clean_git_environment(),
         )
-        if result.returncode != 0:
+        if result.returncode != 0 or result.stderr.strip():
             message = result.stderr.decode("utf-8", errors="replace").strip()  # lenient-decode: git stderr only quoted in the refusal message
             raise CandidateMergeBackError(f"无法核对控制根: {message or 'git 失败'}")
         try:
@@ -109,6 +113,7 @@ class CandidateMergeBackService:
             raise CandidateMergeBackError("无法核对控制根: Git 输出的路径不是合法 UTF-8") from error
         return tuple(item for item in listing.split("\0") if item)
 
+    @studio_action(lambda self: self._control_root, CandidateMergeBackError)
     def merge_back(self, run: RunItem, checkpoint: CheckpointItem) -> MergeBackReceipt:
         if not self.is_isolated(run):
             return MergeBackReceipt(written=(), already_present=())
@@ -185,6 +190,9 @@ class CandidateMergeBackService:
         )
         if result.returncode != 0:
             return None
+        if result.stderr.strip():
+            detail = result.stderr.decode("utf-8", errors="replace").strip()  # lenient-decode: diagnostic only
+            raise CandidateMergeBackError(f"Git 返回诊断，不能核实写回文件: {detail}")
         try:
             return result.stdout.decode("utf-8").strip() or None
         except UnicodeDecodeError:

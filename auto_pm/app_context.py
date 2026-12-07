@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 from auto_pm import __app_name__
-from auto_pm.application.core.paths import WorkspacePaths
+from auto_pm.application.core.paths import WorkspacePaths, installed_templates_dir
 from auto_pm.infrastructure.config.app_config import AutoPmConfig
 from auto_pm.infrastructure.logging.logging import PACKAGE_LOGGER_NAME, setup_logger
 
@@ -41,4 +41,4 @@ class AppContext:
 
     @property
     def templates_dir(self) -> str:
-        return str(self.paths.runtime_root / "templates")
+        return str(installed_templates_dir())

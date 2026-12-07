@@ -37,7 +37,8 @@ from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
     governed_worktree_snapshot,
 )
-from auto_pm.infrastructure.git_timeout import run_git_bounded_text
+from auto_pm.infrastructure.git_timeout import enable_windows_git_longpaths, run_git_bounded_text
+from auto_pm.infrastructure.job_environment import without_credentials
 
 if TYPE_CHECKING:
     from auto_pm.application.core.docs_checkpoint import DocsQualityReceipt
@@ -1093,7 +1094,9 @@ class EvidenceCollectionService:
             (
                 "pytest",
                 pytest + targets.tests,
-                None if targets.tests else "缺少已批准的 test_*.py 质量门目标",
+                None
+                if targets.tests
+                else "缺少已批准的 test_*.py 质量门目标（Python 质量门要求 --scope 至少包含一个待测 test_*.py 文件，即使不改动测试文件）",
             ),
             (
                 "ruff",
@@ -1154,7 +1157,8 @@ class EvidenceCollectionService:
                 output_digest=hashlib.sha256(target_error.encode("utf-8")).hexdigest(),
                 output_summary=target_error,
             )
-        environment = os.environ.copy()
+        environment = without_credentials(os.environ)
+        enable_windows_git_longpaths(environment)
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
         environment["PYTEST_ADDOPTS"] = ""
         try:
@@ -1175,6 +1179,19 @@ class EvidenceCollectionService:
                 )
             output = f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
             exit_code: int | None = result.returncode
+            if (
+                exit_code != 0
+                and name in {"pytest", "ruff", "mypy"}
+                and (
+                    f"No module named {name}" in result.stderr
+                    or f"No module named '{name}'" in result.stderr
+                )
+            ):
+                output = (
+                    f"质量门依赖缺失：当前 Python 运行环境缺少 {name} 模块"
+                    f"（无法执行 {name} 质量门，请使用完整安装包或重新安装 auto-pm 运行依赖）。\n"
+                    f"{output}"
+                )
         except subprocess.TimeoutExpired as error:
             output = f"timeout: 质量门超过 {error.timeout:g} 秒没有结束，这次检查不算数"
             exit_code = None

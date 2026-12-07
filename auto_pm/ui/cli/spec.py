@@ -24,6 +24,16 @@ from rich.console import Console
 
 from auto_pm.domain.spec.core.checker_base import CheckResult, Severity
 from auto_pm.domain.spec.core.config import CHECK_SCOPES, WorkspaceConfig, load_config
+from auto_pm.domain.spec.core.scanner import SpecScanner
+from auto_pm.domain.spec.core.vault import (
+    LEGACY_VAULT_DIR,
+    SpecVaultError,
+    bind_spec_vault,
+    clear_spec_vault,
+    read_registry_file,
+    read_vault_registry,
+    resolve_spec_vault,
+)
 from auto_pm.domain.spec.services.check_svc import CheckService
 from auto_pm.domain.spec.services.fix_svc import FixResult, can_auto_fix
 from auto_pm.domain.spec.services.frontmatter_svc import FrontmatterService
@@ -31,13 +41,15 @@ from auto_pm.domain.spec.services.index_svc import IndexService
 from auto_pm.domain.spec.services.report_svc import ReportService
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
 from auto_pm.ui.cli.caller_path import CallerPath
-from auto_pm.ui.cli.runtime_identity_guard import require_runtime_identity_for_workspace
+from auto_pm.ui.cli.runtime_identity_guard import check_selected_workspace
 
 console = Console()
 
 # Obsidian 规范库只能由用户批准后改写（AGENTS.md 知识库迭代铁律）；agent 会话没有用户原话凭据就拒绝。
-SPEC_LIBRARY_DIR = "00_Obsidian_Base全局规范文件仓库"
 SPEC_WRITE_ACTION = "改写 Obsidian 规范库（索引、frontmatter、自动修复）"
+_LEGACY_SPEC_DOMAINS = (
+    "01_项目管理域", "02_Python开发域", "03_PLC自动化域", "04_驾驶舱与全栈域", "05_跨域工具规范",
+)
 
 _SEVERITY_ICONS = {Severity.ERROR: "🔴", Severity.WARNING: "🟡", Severity.INFO: "🟢"}
 _SEVERITY_COLORS = {Severity.ERROR: "red", Severity.WARNING: "yellow", Severity.INFO: "green"}
@@ -81,6 +93,22 @@ def _is_non_spec_artifact(md_file: Path) -> bool:
     )
 
 
+def _is_shared_spec_candidate(path: Path, root: Path, scanner: SpecScanner) -> bool:
+    relative = path.relative_to(root)
+    if any(part.startswith(".") for part in relative.parts):
+        return False
+    try:
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root) or not resolved.is_file():
+            return False
+    except (OSError, RuntimeError):
+        return False
+    if relative.parts[0] in _LEGACY_SPEC_DOMAINS or scanner.extract_spec_number(path):
+        return True
+    metadata = scanner.extract_frontmatter(resolved) or {}
+    return isinstance(metadata.get("spec_id"), str) and bool(metadata["spec_id"].strip())
+
+
 def _should_skip_schema_mismatch(spec: dict[str, object]) -> bool:
     lifecycle = str(spec.get("lifecycle", "")).lower()
     canonical_path = str(spec.get("canonical_path", "")).replace("\\", "/")
@@ -114,22 +142,73 @@ def _resolve_workspace(workspace: str | None, ctx: click.Context | None = None) 
     return ws
 
 
-def _load_ws_config(config_path: Path | None, workspace: Path) -> WorkspaceConfig | None:
+def _load_ws_config(config_path: Path | None, workspace: Path, *, writing: bool = False) -> WorkspaceConfig | None:
     """加载工作空间配置文件(YAML)。返回 None 表示用默认配置。"""
     if config_path is None:
-        return None
+        return WorkspaceConfig(workspace=workspace, workspace_writes_only=True) if writing else None
     if not config_path.exists():
         console.print(f"[red]错误: 配置文件不存在: {config_path}[/red]")
         raise SystemExit(1)
     cfg = load_config(config_path)
     # 用 -w 指定的 workspace 覆盖 config 中的 workspace(-w 优先)
     cfg.workspace = workspace
+    cfg.workspace_writes_only = writing
+    if writing:
+        cfg.guard_write(cfg.full_registry_path)
     return cfg
 
 
-@click.group(name="spec")
+class _SpecGroup(click.Group):
+    def invoke(self, ctx: click.Context) -> object:
+        try:
+            return super().invoke(ctx)
+        except (SpecVaultError, OSError) as error:
+            raise click.ClickException(str(error)) from error
+
+
+@click.group(name="spec", cls=_SpecGroup)
 def spec_group() -> None:
     """规范管理 - 检查/索引/frontmatter/报告（整合自 specmgr）"""
+
+
+@spec_group.group(name="vault")
+def vault_group() -> None:
+    """管理当前用户为各工作空间共用的只读规范库。"""
+
+
+@vault_group.command(name="set")
+@click.argument("directory", type=CallerPath(exists=True, file_okay=False, path_type=Path))
+def set_vault(directory: Path) -> None:
+    """选用包含 spec_registry.json 的规范库目录。"""
+    bind_spec_vault(directory)
+    click.echo(f"已选用只读规范库 {directory}")
+
+
+@vault_group.command(name="show")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 输出当前路径和状态")
+@click.pass_context
+def show_vault(ctx: click.Context, as_json: bool) -> None:
+    """显示当前工作空间使用的规范库和可读状态。"""
+    vault = resolve_spec_vault(_resolve_workspace(None, ctx))
+    status = vault.status()
+    if as_json:
+        details = {
+            "root": str(vault.root),
+            "registry_path": str(vault.registry_path),
+            "bound": vault.bound,
+            "status": status,
+        }
+        click.echo(json.dumps(details, ensure_ascii=False))
+    else:
+        label = {"ready": "可读取", "unreadable": "无法读取", "unconfigured": "未配置"}[status]
+        click.echo(f"{label}  {vault.registry_path}")
+
+
+@vault_group.command(name="clear")
+def clear_vault() -> None:
+    """取消当前用户的规范库绑定。"""
+    clear_spec_vault()
+    click.echo("已清除规范库绑定")
 
 
 @spec_group.command(name="check")
@@ -182,11 +261,13 @@ def cmd_check(
     approval_evidence_ref: str,
 ) -> None:
     """运行规范健康检查（SHC-001~010）；--fix 会改写规范库文件"""
-    if auto_fix and not dry_run:
-        refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-        require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
-    ws_config = _load_ws_config(config_path, ws)
+    if auto_fix and not dry_run:
+        if config_path is None:
+            resolve_spec_vault(ws).guard_write()
+        refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
+        check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=auto_fix and not dry_run)
 
     resolved_project_root: Path | None = None
     if scope == "project":
@@ -371,10 +452,12 @@ def cmd_index(
     approval_evidence_ref: str,
 ) -> None:
     """生成规范索引文件（会改写规范库里的索引文件）"""
-    refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-    require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
-    ws_config = _load_ws_config(config_path, ws)
+    if config_path is None:
+        resolve_spec_vault(ws).guard_write()
+    refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
+    check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=True)
     svc = IndexService(ws, config=ws_config)
     domains = None if domain == "all" else [domain]
     output = svc.run(domains=domains)
@@ -428,11 +511,13 @@ def cmd_frontmatter(
 
     默认仅预览将添加的 frontmatter；使用 --fix 实际写入。
     """
-    if fix:
-        refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-        require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
-    ws_config = _load_ws_config(config_path, ws)
+    if fix:
+        if config_path is None:
+            resolve_spec_vault(ws).guard_write()
+        refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
+        check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(config_path, ws, writing=fix)
     svc = FrontmatterService(ws, config=ws_config)
     items = svc.preview(spec_id=spec_id)
 
@@ -500,19 +585,9 @@ def cmd_frontmatter(
         )
 
 
-def _report_lands_in_library(ws: Path, output: str | None) -> bool:
-    """报告会不会落进规范库目录（默认路径就在库里）。"""
-    if not output:
-        return True
-    library = (ws / SPEC_LIBRARY_DIR).resolve()
-    target = Path(output).expanduser()
-    target = (target if target.is_absolute() else Path.cwd() / target).resolve()
-    return target == library or library in target.parents
-
-
 @spec_group.command(name="report")
 @click.option("--workspace", "-w", default=None, type=CallerPath(file_okay=False), help="工作空间根目录（未指定时回退全局 -w）")
-@click.option("--output", "-o", default=None, type=CallerPath(dir_okay=False), help="输出文件路径")
+@click.option("--output", "-o", required=True, type=CallerPath(dir_okay=False, path_type=Path), help="规范库外的输出文件路径")
 @click.option(
     "--format",
     "fmt",
@@ -530,30 +605,25 @@ def _report_lands_in_library(ws: Path, output: str | None) -> bool:
 @click.option("--quiet", is_flag=True, help="成功时不输出，仅失败时输出错误")
 @click.option(
     "--approval-evidence-ref",
-    "approval_evidence_ref",
-    default="",
-    help="agent 会话把报告写进规范库目录（不带 --output 或 --output 指向规范库内）时必填：用户原话位置 user-confirmation:<用户消息的时间或编号>；用户本人在终端运行可不填",
+    expose_value=False,
+    hidden=True,
 )
 @click.pass_context
 def cmd_report(
     ctx: click.Context,
     workspace: str | None,
-    output: str | None,
+    output: Path,
     fmt: str,
     config_path: Path | None,
     quiet: bool,
-    approval_evidence_ref: str,
 ) -> None:
     """生成规范元数据汇总报告"""
     ws = _resolve_workspace(workspace, ctx)
-    # 不带 --output 时报告默认写进规范库目录；--output 指到规范库里同样是写规范库
-    if _report_lands_in_library(ws, output):
-        refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-        require_runtime_identity_for_workspace(ctx)
+    if output.resolve().is_relative_to((ws / LEGACY_VAULT_DIR).resolve()):
+        raise SpecVaultError("工作空间规范库为只读，请将 --output 指向库外文件。")
     ws_config = _load_ws_config(config_path, ws)
     svc = ReportService(ws, config=ws_config)
-    output_path = Path(output) if output else None
-    result = svc.generate(fmt=fmt, output_path=output_path)
+    result = svc.generate(fmt=fmt, output_path=output)
 
     if quiet:
         # quiet 模式:成功时无输出
@@ -602,21 +672,18 @@ def cmd_lint(
     ws = _resolve_workspace(workspace, ctx)
     ws_config = _load_ws_config(config_path, ws)
 
-    # 加载 spec_registry.json
-    registry_path = ws / "00_Obsidian_Base全局规范文件仓库" / "spec_registry.json"
-    if ws_config and hasattr(ws_config, "registry_path") and ws_config.registry_path:
-        registry_path = Path(ws_config.registry_path)
-
-    if not registry_path.exists():
-        console.print(f"[red]错误: 找不到 spec_registry.json: {registry_path}[/red]")
-        raise SystemExit(1)
-
-    registry: dict[str, object] = json.loads(registry_path.read_text(encoding="utf-8"))
+    config = ws_config or WorkspaceConfig(workspace=ws)
+    vault = config.vault
+    if vault is not None:
+        registry = read_vault_registry(vault)
+    else:
+        registry = read_registry_file(config.full_registry_path)
+    shared = vault is not None and vault.bound
     run_all = "all" in rule
     issues: list[dict[str, str]] = []
 
     # ── LINT-001: stale_root ──────────────────────────────────────────────
-    if run_all or "stale_root" in rule:
+    if (run_all or "stale_root" in rule) and not shared:
         stored_root = str(registry.get("workspace_root", ""))
         stored_path = Path(stored_root)
         if stored_path != ws:
@@ -630,18 +697,21 @@ def cmd_lint(
 
     # ── LINT-002: orphan_file ─────────────────────────────────────────────
     if run_all or "orphan_file" in rule:
-        spec_dirs = [
-            ws / "00_Obsidian_Base全局规范文件仓库" / "01_项目管理域",
-            ws / "00_Obsidian_Base全局规范文件仓库" / "02_Python开发域",
-            ws / "00_Obsidian_Base全局规范文件仓库" / "03_PLC自动化域",
-            ws / "00_Obsidian_Base全局规范文件仓库" / "04_驾驶舱与全栈域",
-            ws / "00_Obsidian_Base全局规范文件仓库" / "05_跨域工具规范",
-        ]
+        if vault is not None and vault.bound:
+            spec_dirs = [vault.root]
+            display_root = vault.root
+        elif ws_config is not None:
+            spec_dirs = config.full_spec_dirs
+            display_root = ws
+        else:
+            spec_dirs = [ws / LEGACY_VAULT_DIR / name for name in _LEGACY_SPEC_DOMAINS]
+            display_root = ws
+        scanner = SpecScanner(ws, config=config)
         registered_paths: set[Path] = set()
         for _spec_id, spec in _iter_registry_specs(registry):
             cp = spec.get("canonical_path", "")
             if isinstance(cp, str) and cp:
-                registered_paths.add((ws / cp).resolve())
+                registered_paths.add(config.resolve_document(cp))
 
         for spec_dir in spec_dirs:
             if not spec_dir.exists():
@@ -651,13 +721,15 @@ def cmd_lint(
                     continue
                 if _is_non_spec_artifact(md_file):
                     continue
+                if shared and not _is_shared_spec_candidate(md_file, display_root, scanner):
+                    continue
                 resolved = md_file.resolve()
                 if resolved not in registered_paths:
                     issues.append({
                         "rule": "LINT-002/orphan_file",
                         "severity": "WARNING",
                         "message": "孤立规范文件（未在 registry 注册）",
-                        "detail": str(md_file.relative_to(ws)),
+                        "detail": str(md_file.relative_to(display_root)) if md_file.is_relative_to(display_root) else str(md_file),
                         "suggestion": "在 spec_registry.json 中添加对应注册条目，或移入 _archive/",
                     })
 
@@ -667,7 +739,7 @@ def cmd_lint(
             cp = spec.get("canonical_path", "")
             if not isinstance(cp, str) or not cp:
                 continue
-            full_path = (ws / cp).resolve()
+            full_path = config.resolve_document(cp)
             if not full_path.exists():
                 issues.append({
                     "rule": "LINT-003/path_drift",
@@ -691,7 +763,7 @@ def cmd_lint(
                 continue
             if _should_skip_schema_mismatch(spec):
                 continue
-            full_path = (ws / cp).resolve()
+            full_path = config.resolve_document(cp)
             if not full_path.exists():
                 continue
             try:
@@ -816,10 +888,12 @@ def sync(
     1. 重新生成 00_INDEX_全局规范索引.md 及各业务线通用规范 README
     2. 执行全局规范健康检查 (SHC-001~014)
     """
-    refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
-    require_runtime_identity_for_workspace(ctx)
     ws = _resolve_workspace(workspace, ctx)
-    ws_config = _load_ws_config(Path(config_path) if config_path else None, ws)
+    if config_path is None:
+        resolve_spec_vault(ws).guard_write()
+    refuse_agent_approval(SPEC_WRITE_ACTION, approval_evidence_ref)
+    check_selected_workspace(ctx, ws)
+    ws_config = _load_ws_config(Path(config_path) if config_path else None, ws, writing=True)
     unicode_output = _supports_unicode_output()
 
     console.print("[bold cyan]==================================================[/bold cyan]")

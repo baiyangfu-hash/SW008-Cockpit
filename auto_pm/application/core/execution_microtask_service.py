@@ -19,11 +19,15 @@ from auto_pm.contracts.execution_adapter import (
 from auto_pm.contracts.mission import Mission
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
     authority_paths_covered,
     clean_git_environment,
     is_link_like,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.personal_planning import microtask_repository_path
+from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action
 
 
 class ExecutionMicrotaskError(RuntimeError):
@@ -44,7 +48,11 @@ class ExecutionMicrotaskService:
     ) -> None:
         self._root = Path(workspace_root).resolve()
         self._store = store or ContinuityStore(self._root)
+        self._record_workspace = (
+            self._store.workspace_root if personal_state_root(self._store.workspace_root) is not None else self._root
+        )
 
+    @studio_action(lambda self: self._store.workspace_root, ExecutionMicrotaskError)
     def prepare(self, operation_id: str) -> ExecutionMicrotaskMaterialization:
         """Reserve the exact plan, then create or strictly validate its repository."""
 
@@ -66,10 +74,11 @@ class ExecutionMicrotaskService:
             existing = self._store.get_execution_microtask_plan(operation_id)
             created_at = existing.created_at if existing is not None else intent.created_at
             plan = self._plan(
-                operation_id, intent.receipt, manifest, intent, mission, created_at
+                operation_id, intent.receipt, manifest, intent, mission, created_at,
+                recorded=existing.repository_path if existing is not None else None,
             )
-        except ValueError as error:
-            raise ExecutionMicrotaskError("MicrotaskPlan 授权事实不满足契约") from error
+        except (ControlRootGuardError, ValueError) as error:
+            raise ExecutionMicrotaskError(f"MicrotaskPlan 无法核验: {error}") from error
         try:
             persisted, _created = self._store.reserve_execution_microtask_plan(plan)
         except ContinuityStoreError as error:
@@ -157,7 +166,7 @@ class ExecutionMicrotaskService:
             if (
                 normalized in {self._MARKER, ".git"}
                 or normalized.startswith(".git/")
-                or normalized.startswith(".auto-pm/microtasks/")
+                or normalized.startswith((".auto-pm/microtasks/", ".auto-pm/m/"))
             ):
                 raise ExecutionMicrotaskError("manifest 包含 marker、Git 或微任务仓自身路径")
             current = candidate.joinpath(*PurePosixPath(normalized).parts)
@@ -221,11 +230,10 @@ class ExecutionMicrotaskService:
         intent: ExecutionIntent,
         mission: Mission,
         created_at: datetime,
+        *,
+        recorded: str | None = None,
     ) -> ExecutionMicrotaskPlan:
-        operation_digest = hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
-        repository = (
-            self._root / ".auto-pm" / "microtasks" / operation_digest[:24]
-        ).resolve()
+        repository = microtask_repository_path(self._record_workspace, operation_id, recorded=recorded)
         manifest_payload = [
             item.model_dump(mode="json", exclude_defaults=True) for item in manifest
         ]
@@ -259,7 +267,10 @@ class ExecutionMicrotaskService:
 
     def _materialize_or_validate(self, plan: ExecutionMicrotaskPlan) -> str:
         target = Path(plan.repository_path)
-        self._require_safe_target(target)
+        try:
+            microtask_repository_path(self._record_workspace, plan.operation_id, recorded=plan.repository_path)
+        except (ControlRootGuardError, ValueError) as error:
+            raise ExecutionMicrotaskError(str(error)) from error
         if target.exists() or target.is_symlink():
             return self._validate_repository(plan)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -371,18 +382,6 @@ class ExecutionMicrotaskService:
             if hashlib.sha256(path.read_bytes()).hexdigest() != item.content_sha256:
                 raise ExecutionMicrotaskError("microtask 文件内容漂移")
         return self._git_text(target, "rev-parse", "HEAD")
-
-    def _require_safe_target(self, target: Path) -> None:
-        root = (self._root / ".auto-pm" / "microtasks").resolve()
-        try:
-            target.resolve().relative_to(root)
-        except ValueError as error:
-            raise ExecutionMicrotaskError("microtask repository path 越界") from error
-        current = self._root
-        for part in target.relative_to(self._root).parts:
-            current = current / part
-            if current.exists() and current.is_symlink():
-                raise ExecutionMicrotaskError("microtask repository path 含符号链接")
 
     @staticmethod
     def _marker(plan: ExecutionMicrotaskPlan) -> dict[str, object]:

@@ -13,10 +13,10 @@ What leaves the computer, and what does not:
   one) and no known secret format (``auto_pm.domain.secret_patterns``) may match.  Any hit refuses the push; only labels are reported.
 * Nothing about the computer goes into the manifest (no host name, no paths).
 
-Credentials are never handled here: Git uses the user's own credential manager.  The remote is read from ``scripts/state_backup.json`` of the project directory
-and must be a plain ``https://host/owner/repo`` address without user information.  Old backups are never deleted and nothing is forced.
+Git uses the user's credential manager. A registered personal checkout loads its destination
+only from the user's private data directory. Team workspaces use the existing project configuration.
 
-``pull`` only brings a backup home, verified, into ``.auto-pm/backups/continuity/``; it prints the ``restore-backup`` command and never
+``pull`` only brings a backup home, verified, into ``.auto-pm/backups/continuity/``; it prints the ``verify-backup`` command for that file and never
 replaces the live ledger itself.
 """
 
@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import sqlite3
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -47,6 +47,8 @@ from auto_pm.infrastructure.continuity_backup import (
 from auto_pm.infrastructure.continuity_internal.codec import lease_token_fingerprint
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.studio_guard import studio_action, studio_write
 
 STATE_MANIFEST_SCHEMA = "state-backup.v1"
 MARKER_SCHEMA = "state-backup-marker.v1"
@@ -139,8 +141,11 @@ def parse_config(raw: object) -> StateBackupConfig:
 
 
 def config_candidates(workspace_root: str | Path) -> list[Path]:
-    """Where ``state_backup.json`` may be: the project directory under the repository root, then next to this module (source checkout)."""
+    """A personal checkout never inherits a remote backup destination from its Git history."""
 
+    private = _personal_root(workspace_root)
+    if private is not None:
+        return [private / CONFIG_RELATIVE]
     candidates = [Path(workspace_root) / PROJECT_RELATIVE / CONFIG_RELATIVE, _MODULE_PROJECT_DIR / CONFIG_RELATIVE]
     unique: list[Path] = []
     for candidate in candidates:
@@ -150,16 +155,23 @@ def config_candidates(workspace_root: str | Path) -> list[Path]:
 
 
 def load_config(workspace_root: str | Path) -> StateBackupConfig:
-    shown = (PROJECT_RELATIVE / CONFIG_RELATIVE).as_posix()
-    for path in config_candidates(workspace_root):
+    candidates = config_candidates(workspace_root)
+    for path in candidates:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             continue
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise StateBackupError(f"配置文件 {shown} 读不了或不是合法 JSON：{error}") from error
+            raise StateBackupError(f"配置文件 {path} 读不了或不是合法 JSON：{error}") from error
         return parse_config(raw)
-    raise StateBackupError(f"缺少配置文件 {shown}（写明私有仓库的 https 地址）")
+    raise StateBackupError(f"缺少配置文件 {candidates[0]}（写明私有仓库的 https 地址）")
+
+
+def _personal_root(workspace_root: str | Path) -> Path | None:
+    try:
+        return personal_state_root(workspace_root)
+    except PersonalWorkspaceError as error:
+        raise StateBackupError(str(error)) from error
 
 
 # ---------------------------------------------------------------- the sanitised copy
@@ -215,7 +227,7 @@ class _Snapshot:
 def _build_snapshot(workspace: Path, taken_at: datetime) -> _Snapshot:
     """Online copy -> redact the copy -> verify -> scan -> gzip + manifest, all inside the stage folder."""
 
-    stage = workspace / STAGE_RELATIVE
+    stage = (_personal_root(workspace) or workspace) / STAGE_RELATIVE
     if stage.exists():
         shutil.rmtree(stage)
     stage.mkdir(parents=True)
@@ -308,7 +320,7 @@ class StateBackupService:
     def _sync_repo(self, config: StateBackupConfig) -> Path:
         """The local clone of the private repository, brought to the remote branch (it is a cache: nothing of value lives only here)."""
 
-        repo = self.workspace_root / REPO_RELATIVE
+        repo = (_personal_root(self.workspace_root) or self.workspace_root) / REPO_RELATIVE
         if not (repo / ".git").exists():
             if repo.exists() and any(repo.iterdir()):
                 raise StateBackupError(f"{REPO_RELATIVE.as_posix()} 已存在但不是 Git 仓库；请检查后手动移走，本命令不删除它")
@@ -329,20 +341,22 @@ class StateBackupService:
 
     # ---- push
     def push(self, *, dry_run: bool = False, now: datetime | None = None) -> PushResult:
-        config = self._config()
-        taken_at = (now or datetime.now(UTC)).astimezone(UTC)
-        snapshot = _build_snapshot(self.workspace_root, taken_at)
-        try:
-            events = int(str(snapshot.manifest["events"]))
-            redacted = int(str(snapshot.manifest["redacted_lease_tokens"]))
-            gz_size = int(str(snapshot.manifest["gz_size"]))
-            if dry_run:
-                return PushResult(snapshot.base, events, redacted, gz_size, "", True)
-            commit = self._publish(config, snapshot, taken_at)
-        finally:
-            shutil.rmtree(snapshot.stage, ignore_errors=True)
-        self._write_marker(taken_at, snapshot.base, snapshot.manifest, commit)
-        return PushResult(snapshot.base, events, redacted, gz_size, commit, False)
+        admission = nullcontext() if dry_run else studio_write(self.workspace_root, "state_backup_push", StateBackupError)
+        with admission:
+            config = self._config()
+            taken_at = (now or datetime.now(UTC)).astimezone(UTC)
+            snapshot = _build_snapshot(self.workspace_root, taken_at)
+            try:
+                events = int(str(snapshot.manifest["events"]))
+                redacted = int(str(snapshot.manifest["redacted_lease_tokens"]))
+                gz_size = int(str(snapshot.manifest["gz_size"]))
+                if dry_run:
+                    return PushResult(snapshot.base, events, redacted, gz_size, "", True)
+                commit = self._publish(config, snapshot, taken_at)
+            finally:
+                shutil.rmtree(snapshot.stage, ignore_errors=True)
+            self._write_marker(taken_at, snapshot.base, snapshot.manifest, commit)
+            return PushResult(snapshot.base, events, redacted, gz_size, commit, False)
 
     def _publish(self, config: StateBackupConfig, snapshot: _Snapshot, taken_at: datetime) -> str:
         repo = self._sync_repo(config)
@@ -373,7 +387,7 @@ class StateBackupService:
         return head
 
     def _write_marker(self, taken_at: datetime, base: str, manifest: dict[str, object], commit: str) -> None:
-        marker = self.workspace_root / MARKER_RELATIVE
+        marker = (_personal_root(self.workspace_root) or self.workspace_root) / MARKER_RELATIVE
         marker.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "schema_version": MARKER_SCHEMA,
@@ -388,6 +402,7 @@ class StateBackupService:
         os.replace(partial, marker)
 
     # ---- pull
+    @studio_action(lambda self: self.workspace_root, StateBackupError)
     def pull(self, name: str | None = None) -> PullResult:
         config = self._config()
         repo = self._sync_repo(config)
@@ -416,7 +431,8 @@ class StateBackupService:
         return self._place(archive, manifest, chosen.name)
 
     def _place(self, archive: Path, manifest: dict[str, object], source_name: str) -> PullResult:
-        stage = self.workspace_root / STAGE_RELATIVE
+        storage_root = _personal_root(self.workspace_root) or self.workspace_root
+        stage = storage_root / STAGE_RELATIVE
         if stage.exists():
             shutil.rmtree(stage)
         stage.mkdir(parents=True)
@@ -426,7 +442,7 @@ class StateBackupService:
                 shutil.copyfileobj(packed, target)
             if _sha256_file(unpacked) != manifest["sha256"]:
                 raise StateBackupError("解压后的账本 SHA-256 与清单记录的不一致，拒绝使用")
-            directory = self.workspace_root / BACKUP_RELATIVE_DIR
+            directory = storage_root / BACKUP_RELATIVE_DIR
             directory.mkdir(parents=True, exist_ok=True)
             final = _free_backup_name(directory, str(manifest["file"]).removesuffix(".db.gz"))
             shutil.copyfile(unpacked, final)
@@ -492,13 +508,15 @@ def _free_backup_name(directory: Path, base: str) -> Path:
 # ---------------------------------------------------------------- the read-only line for ``pm orient``
 @dataclass(frozen=True)
 class StateBackupStatus:
-    state: str  # "none" | "fresh" | "stale" | "unreadable"
+    state: str  # "local_only" | "none" | "fresh" | "stale" | "unreadable"
     hours_ago: float
     pushed_at: str
     events: int
     stale_after_hours: int
 
     def line(self) -> str:
+        if self.state == "local_only":
+            return "[个人账本] 只保存在本机，尚未配置单独的异地备份。"
         if self.state == "none":
             return "⚠️ [账本异地备份] 还没有做过异地备份；换电脑前必须做：python main.py pm state-backup push"
         if self.state == "unreadable":
@@ -513,11 +531,14 @@ def read_state_backup_status(workspace_root: str | Path, *, now: datetime | None
     """Read only the local marker file (no network, no Git); a missing marker means no backup was ever taken here."""
 
     root = Path(workspace_root)
+    private = _personal_root(root)
     try:
         stale_hours = load_config(root).stale_after_hours
     except StateBackupError:
+        if private is not None and not (private / CONFIG_RELATIVE).exists():
+            return StateBackupStatus("local_only", 0.0, "", 0, DEFAULT_STALE_HOURS)
         stale_hours = DEFAULT_STALE_HOURS
-    marker = root / MARKER_RELATIVE
+    marker = (private or root) / MARKER_RELATIVE
     if not marker.is_file():
         return StateBackupStatus("none", 0.0, "", 0, stale_hours)
     try:

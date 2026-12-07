@@ -64,6 +64,7 @@ from auto_pm.infrastructure.control_root_guard import (
     require_governed_worktree,
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded
+from auto_pm.infrastructure.personal_workspace import personal_state_root
 from auto_pm.ui.cli.approval_pin import approval_pin_enforced
 from auto_pm.ui.cli.caller_path import CallerPath
 from auto_pm.ui.cli.guard_refusal import GuardClickRefusal
@@ -1539,7 +1540,7 @@ def _keep_claims_alive(ctx: click.Context, owned_paths: Sequence[str]) -> None:
     try:
         app_ctx: AppContext = ctx.find_root().obj
         root = app_ctx.control_root or app_ctx.workspace_root
-        if not root:
+        if not root or personal_state_root(root) is not None:
             return
         service = ClaimService(root)
         service.renew_held(recorder(), paths=owned_paths)  # the same name ``claim open`` wrote down (never "user")
