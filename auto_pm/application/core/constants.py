@@ -73,10 +73,18 @@ def get_template_name(stack: str, mode: str = "", *, available: Collection[str] 
         模板名，未知技术栈返回 DEFAULT_TEMPLATE_NAME
     """
     if stack == "plc" and mode:
-        return get_plc_template_name(mode)
-    name = STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
+        name = get_plc_template_name(mode)
+    else:
+        name = STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
     if stack == "python" and name not in available and "python-starter" in available:
         return "python-starter"
+    if (
+        stack == "plc"
+        and mode in ("", DEFAULT_PLC_MODE)
+        and name not in available
+        and "plc-starter" in available
+    ):
+        return "plc-starter"
     return name
 
 

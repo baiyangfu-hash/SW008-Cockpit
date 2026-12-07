@@ -1,0 +1,48 @@
+_subdirectory: template
+project_id:
+  type: str
+  help: 项目编号（如 DJ-2099-901）
+project_name:
+  type: str
+  help: 项目名称
+description:
+  type: str
+  default: "{{ project_name }}"
+business_line:
+  type: str
+  default: DJ
+version:
+  type: str
+  default: V1.0.0
+project_tag:
+  type: str
+  default: "{{ project_id | replace('-', '') }}"
+  when: false
+stack:
+  type: str
+  default: plc
+  when: false
+mode:
+  type: str
+  default: standard-project
+  when: false
+project_type:
+  type: str
+  default: single_machine
+  when: false
+equipment_type:
+  type: str
+  default: ""
+  when: false
+plc_vendor:
+  type: str
+  default: Siemens
+  when: false
+plc_model:
+  type: str
+  default: S7-1500
+  when: false
+station_instances:
+  type: yaml
+  default: "[Station1]"
+  when: false
