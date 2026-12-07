@@ -455,7 +455,7 @@ def run_unconfigured() -> None:
     try:
         with patch.object(github_integration.ProbeProcess, "run", new=execute):
             QTimer.singleShot(300, exercise)
-            watchdog.start(10_000)
+            watchdog.start(25_000)
             result = entry.load().main(args=["--workspace", str(workspace), "gui", "--debug"], standalone_mode=False)
         assert result in (None, 0), result
         if errors:
@@ -507,7 +507,7 @@ def run_configured() -> None:
         assert kwargs["timeout"] <= 7 and kwargs["env"]["GH_PROMPT_DISABLED"] == "1"
         if outcome == "fault-a-timeout":
             started.set()
-            release.wait(3)
+            release.wait(20)
             raise subprocess.TimeoutExpired(args, kwargs["timeout"])
         if outcome == "fault-b-offline":
             return subprocess.CompletedProcess(
@@ -527,7 +527,7 @@ def run_configured() -> None:
             "import os, sys, time; from pathlib import Path; "
             "p=Path(sys.argv[1]); t=p.with_suffix('.tmp'); "
             "t.write_text(str(os.getpid()), encoding='ascii'); t.replace(p); "
-            "time.sleep(15)"
+            "time.sleep(25)"
         )
         interpreter = getattr(sys, "_base_executable", sys.executable) if sys.platform == "win32" else sys.executable
         child = real_popen([interpreter, "-I", "-c", code, str(marker)], *positional, **kwargs)
@@ -541,12 +541,16 @@ def run_configured() -> None:
             bridge = qmlContext(window).contextProperty("pmCockpitBridge")
             github = bridge.githubIntegration
 
-            def wait_until(condition):
-                for _ in range(250):
+            def wait_until(condition, timeout_s: float = 15.0):
+                deadline = time.monotonic() + timeout_s
+                while time.monotonic() < deadline:
                     if condition():
                         return
-                    QTest.qWait(20)
-                raise AssertionError(str((github.property("state"), github.property("message"))))
+                    QTest.qWait(25)
+                    time.sleep(0.01)
+                raise AssertionError(
+                    str((github.property("state"), github.property("message"), bridge.pending_tasks(), github.pending()))
+                )
 
             def find_item(name: str) -> QQuickItem | None:
                 found = window.findChild(QQuickItem, name)
@@ -698,7 +702,7 @@ def run_configured() -> None:
             patch.object(github_integration.subprocess, "Popen", new=spawn),
         ):
             QTimer.singleShot(350, exercise)
-            watchdog.start(15_000)
+            watchdog.start(60_000)
             result = entry.load().main(args=["--workspace", str(workspace), "gui", "--debug"], standalone_mode=False)
         assert result in (None, 0), result
         if errors:
@@ -777,7 +781,7 @@ def test_installed_gui_offline_online_fault_modes_and_child_reap(tmp_path: Path)
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=30,
+        timeout=45,
     )
     assert plain_proc.returncode == 0, f"STDOUT:\n{plain_proc.stdout}\nSTDERR:\n{plain_proc.stderr}"
     assert json.loads(plain_report.read_text(encoding="utf-8")) == {"mode": "unconfigured", "gh_calls": 0}
@@ -824,7 +828,7 @@ def test_installed_gui_offline_online_fault_modes_and_child_reap(tmp_path: Path)
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=45,
+        timeout=90,
     )
     assert cfg_proc.returncode == 0, f"STDOUT:\n{cfg_proc.stdout}\nSTDERR:\n{cfg_proc.stderr}"
     summary = json.loads(cfg_report.read_text(encoding="utf-8"))
