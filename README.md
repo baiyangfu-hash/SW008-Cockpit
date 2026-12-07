@@ -36,6 +36,15 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 & "$app\Scripts\python.exe" -m pip uninstall -y auto-pm
 ```
 
+## GitHub（可选）
+
+默认驾驶舱始终先打开本地工程，两种模式边界清晰：
+
+- **默认自动模式**（配置了 `github.com` 远端且未手动离线）：驾驶舱在后台通过 GitHub CLI（`gh`）只读探测 `origin` 仓库可达性（约每 90 秒复检，不阻塞本地操作）；`worktree open` 等默认本地入口在同步远端时采用短超时，若 GitHub 暂不可达或超时，会在**本机已有可核对基线（`main` / `origin/main` 且未分叉）**下自动降级继续开本地工位并给出未同步提示，不误报整机断网。未配置 `github.com` `origin` 时保持本地模式，不发出任何 GitHub 请求。
+- **手动离线模式**（点击顶部「GitHub（可选）」→「进入离线模式」）：立即取消在途探测、停止后台重试，并在重启后保留；处于手动离线时**完全零探测、零联网**，直接跳过所有远程同步与远端检查。设置按控制根保存在当前用户配置目录，不改写工程或账本（只读兼容旧版 `.auto-pm/reports/local_merge/github_mode.json`）；点「尝试上线」后连通即恢复在线显示。
+
+无论自动不可达还是手动离线，连接状态都仅反映仓库可读性，不代表 PR 或云端门禁已通过；`pr open`（非 `--dry-run`）、`pr ready`、云端门禁与 `release ship` 均不会把关闭或不可达算成门禁通过。
+
 ## 验证范围
 
 GitHub Actions 在新的 Windows runner 构建 wheel，再从源码目录外的独立环境调用已安装的程序。测试覆盖两个普通工程目录的读取、QML 窗口启动和退出、卸载及工程文件完整性。每次运行保存结果与构建产物。专业工作台、现场设备和实际业务账本有各自的验证要求。

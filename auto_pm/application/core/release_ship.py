@@ -28,6 +28,7 @@ from typing import Any, Protocol
 
 from auto_pm.application.core import release_deploy_check as check
 from auto_pm.application.core import release_ops as ops
+from auto_pm.application.core.github_integration import DISABLED
 from auto_pm.application.core.studio_state_service import StudioStateError, business_operation
 
 CANDIDATES_DIR = Path(".auto-pm") / "release-candidates"
@@ -211,11 +212,18 @@ def _changes(root: Path, active_release: str, commit: str) -> list[dict[str, Any
     return changes
 
 
+def _configured_release(root: Path) -> str:
+    try:
+        return ops.pointer_release(ops.container_of(root), "active_release.json")
+    except ops.ReleaseOpsError:
+        return ""  # Preflight reports the missing or unreadable configured pointer.
+
+
 def ship(
     root: Path,
     commit_spec: str,
     *,
-    github: GitHubPort,
+    github: GitHubPort | None,
     confirm_ref: str = "",
     approver: str = "",
     deploy: Callable[..., Any] | None = None,
@@ -225,22 +233,23 @@ def ship(
     root = Path(root)
     first = check.preflight(root, commit_spec)  # only to resolve the commit and the release id
     commit, release_id = first.commit, first.release_id
-    active = ops.pointer_release(ops.container_of(root), "active_release.json")
-    gate, verdict_path = (
-        _gate(root, commit, release_id, github)
-        if commit and release_id
-        else (
+    active = _configured_release(root)
+    if github is not None and commit and release_id:
+        gate, verdict_path = _gate(root, commit, release_id, github)
+    else:
+        reason = DISABLED if github is None else "提交认不出"
+        gate, verdict_path = (
             {
-                "state": "missing",
+                "state": "disabled" if github is None else "missing",
                 "run_id": None,
                 "run_url": "",
                 "verdict_path": "",
                 "verdict_sha256": "",
-                "detail": "提交认不出",
+                "detail": reason,
+                "next_step": reason,
             },
             None,
         )
-    )
     audit, signoff_path = (
         _audit(root, release_id)
         if release_id

@@ -236,6 +236,8 @@ def open_cmd(ctx: click.Context, agent: str, card: str, no_fetch: bool) -> None:
     except AgentWorktreeError as error:
         _fail(error)
     console.print(f"[green]已开工位[/green] {station.path}")
+    if station.fetch_warning:
+        console.print(f"[yellow]注意[/yellow] {station.fetch_warning}", highlight=False)
     console.print(
         f"分支 {station.branch}（从 main {station.head[:8]} 起，未设上游；日常本机合并用 pm_merge.py merge，多机档推送用 git push -u origin {station.branch}）"
     )

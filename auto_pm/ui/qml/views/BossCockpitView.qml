@@ -21,6 +21,7 @@ Item {
     property string statusMessage: ""
     // Action failures have their own dismissible notice.
     property string actionAlert: ""
+    property var github: null
     property string selectedProjectId: ""
     property var projectChoices: []
     property var dailyQueue: ({ notes: [], items: [] })
@@ -243,6 +244,44 @@ Item {
                 }
                 onFocusRequested: function(choice) {
                     root.focusRequested(choice)
+                }
+            }
+
+            GroupBox {
+                title: "GitHub（可选）"
+                Layout.fillWidth: true
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: Theme.spacingXs
+
+                    RowLayout {
+                        spacing: Theme.spacingSm
+                        Button {
+                            objectName: "githubGoOfflineButton"
+                            text: "进入离线模式"
+                            enabled: !!root.github && root.github.active
+                            onClicked: root.github.setActive(false)
+                        }
+                        Button {
+                            objectName: "githubGoOnlineButton"
+                            text: "尝试上线"
+                            enabled: !!root.github && root.github.state !== "checking"
+                            onClicked: {
+                                if (root.github.active)
+                                    root.github.refresh()
+                                else
+                                    root.github.setActive(true)
+                            }
+                        }
+                    }
+                    Label {
+                        objectName: "githubConnectionStatus"
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.github ? root.github.message : ""
+                    }
                 }
             }
 
