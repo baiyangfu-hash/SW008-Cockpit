@@ -1,0 +1,69 @@
+name: Fault (a) real portable acceptance (6f31c642)
+on:
+  push:
+    branches: [gemini/fault-a-evidence-6f31c642]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  real-fault-a-portable-acceptance:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download exact CI-built Windows portable bundle for 6f31c642
+        uses: actions/download-artifact@v4
+        with:
+          run-id: 47833039033
+          github-token: ${{ github.token }}
+          name: SW008-Cockpit-Windows-x64-6f31c642dcf7371301290f1eb26257e1d700f83f-1
+          path: ${{ runner.temp }}/kit
+      - name: Verify bundle SHA-256 and run zero-mock real Fault (a) acceptance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedZipSha = '6549d511cff45064c3dd82b26d623a4f1b89fd45f1a254729521c1e260e81dc6'
+          $expectedCommit = '6f31c642dcf7371301290f1eb26257e1d700f83f'
+          $kitDir = Join-Path $env:RUNNER_TEMP 'kit'
+          $zipFile = Join-Path $kitDir 'SW008-Cockpit-Windows-x64.zip'
+          $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipFile).Hash.ToLowerInvariant()
+          Write-Output "PORTABLE_ZIP_SHA256=$actualSha"
+          if ($actualSha -ne $expectedZipSha) { throw "Portable ZIP SHA-256 mismatch: $actualSha != $expectedZipSha" }
+          $prov = Get-Content (Join-Path $kitDir 'provenance.json') -Raw | ConvertFrom-Json
+          if ($prov.product_commit -ne $expectedCommit) { throw "Unexpected provenance commit: $($prov.product_commit)" }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'installed-kit'
+          Expand-Archive -LiteralPath $zipFile -DestinationPath $extractDir -Force
+          $bundle = Join-Path $extractDir 'SW008-Cockpit-Trial'
+          $bundlePython = Join-Path $bundle 'runtime\python.exe'
+          $ghBin = Split-Path (Get-Command gh.exe).Source -Parent
+
+          $harnessCopy = Join-Path $env:RUNNER_TEMP 'fault_a_portable_acceptance.py'
+          Copy-Item -LiteralPath 'tests/fault_a_portable_acceptance.py' -Destination $harnessCopy -Force
+          $workRoot = Join-Path $env:RUNNER_TEMP 'fault-a-work'
+          $outDir = Join-Path $env:RUNNER_TEMP 'fault-a-evidence'
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $reportPath = Join-Path $outDir 'fault-a-report.json'
+
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $bundlePython -I -B -X utf8 $harnessCopy --bundle $bundle --gh-bin $ghBin --work-root $workRoot --report $reportPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+      - name: Upload Fault (a) acceptance receipt and screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fault-a-acceptance-6f31c642
+          path: ${{ runner.temp }}/fault-a-evidence/
+          if-no-files-found: warn
+          retention-days: 90
