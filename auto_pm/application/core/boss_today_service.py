@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
 from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.personal_project import REGISTRY, require_not_deleted_team_registry
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_intake_service import PmIntakeError
-from auto_pm.contracts.pm_cockpit import CockpitUserAction, PmCockpitSnapshot
+from auto_pm.application.core.pm_triage_service import PmTriageError
+from auto_pm.contracts.pm_cockpit import PmCockpitSnapshot
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
-from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 
 _KIND_LABELS = {
     "accept": "待你验收",
@@ -19,6 +22,7 @@ _KIND_LABELS = {
     "raw_note": "待整理原话",
     "focus_mission": "待选当前任务",
 }
+_MISSING_REGISTRY_NOTICE = "工作空间项目清单不存在，驾驶舱已保持只读并停止加载。"
 
 
 class BossTodayError(RuntimeError):
@@ -37,6 +41,33 @@ class BossTodayService:
         self._workspace_root = Path(workspace_root).resolve()
         self._control_root = Path(control_root or self._workspace_root).resolve()
 
+    def _cli_prefix(self) -> str:
+        base = f'auto-pm -w "{self._workspace_root}"'
+        if self._control_root != self._workspace_root:
+            return f'{base} --control-root "{self._control_root}"'
+        return base
+
+    def _classify_empty_workspace(self, notices: list[str]) -> tuple[bool, str]:
+        """Distinguish a genuinely unopened folder from a damaged or deleted registration."""
+        registry_present = os.path.lexists(self._control_root / REGISTRY)
+        try:
+            personal_bound = personal_state_root(self._control_root) is not None
+            require_not_deleted_team_registry(self._control_root)
+        except PersonalWorkspaceError as error:
+            return False, str(error)
+
+        if registry_present or personal_bound:
+            detail = notices[0] if notices else "工作区项目登记无法正常读取，驾驶舱已保持只读。"
+            return False, detail
+
+        non_missing = [notice for notice in notices if notice != _MISSING_REGISTRY_NOTICE]
+        if non_missing:
+            return False, non_missing[0]
+
+        if self._control_root != self._workspace_root:
+            return False, "所选控制根未绑定工作区，请先核对 --control-root 或在原工程目录执行 studio open。"
+        return True, ""
+
     def report(self, *, project_id: str = "") -> dict[str, Any]:
         snapshot: PmCockpitSnapshot = PmCockpitService(
             self._workspace_root,
@@ -53,28 +84,42 @@ class BossTodayService:
                     "（个人单工程请先运行 `auto-pm -w <工程目录> studio open` 绑定个人工作区）"
                 )
         allowed_ids = {card.project_id for card in projects}
-        needs_studio_open = not projects and not selected
+        needs_studio_open = False
+        workspace_error = ""
+        if not projects and not selected:
+            needs_studio_open, workspace_error = self._classify_empty_workspace(notices)
 
+        prefix = self._cli_prefix()
         attention: list[dict[str, Any]] = []
         active: list[dict[str, Any]] = []
-        workspace_arg = f'"{self._workspace_root}"'
 
-        # 1. Final user acceptance (highest priority: work is already verified and waiting to close).
-        for card in projects:
-            if card.user_action is CockpitUserAction.CONFIRM_ACCEPTANCE and card.mission_id:
+        # 1. Final user acceptance: enumerate EVERY ACCEPTANCE_PENDING mission across all boards
+        # so an active mission A never masks a pending-acceptance mission B (and multiple pending
+        # acceptances in the same project are never collapsed into one).
+        for board in snapshot.boards:
+            if board.project_id not in allowed_ids:
+                continue
+            for waiting in board.waiting:
+                if not waiting.acceptance_pending:
+                    continue
                 attention.append(
                     {
                         "priority": 1,
                         "kind": "accept",
                         "label": _KIND_LABELS["accept"],
-                        "project_id": card.project_id,
-                        "project_name": card.project_name,
-                        "mission_id": card.mission_id,
-                        "title": card.mission,
-                        "detail": card.verification,
-                        "actionable": not card.needs_policy_repair,
-                        "blocked_reason": card.next_user_action if card.needs_policy_repair else "",
-                        "command": f"auto-pm -w {workspace_arg} pm accept --mission-id {card.mission_id}",
+                        "project_id": board.project_id,
+                        "project_name": board.project_name,
+                        "mission_id": waiting.mission_id,
+                        "title": waiting.title,
+                        "detail": waiting.note or waiting.state_label,
+                        "pin_required": waiting.acceptance_pin_required,
+                        "actionable": waiting.can_accept,
+                        "blocked_reason": "" if waiting.can_accept else (waiting.note or waiting.state_label),
+                        "command": (
+                            f"{prefix} pm accept --mission-id {waiting.mission_id}"
+                            if waiting.can_accept
+                            else f"{prefix} pm missions --pid {board.project_id}"
+                        ),
                     }
                 )
 
@@ -97,8 +142,9 @@ class BossTodayService:
                     "actionable": pending.can_approve,
                     "blocked_reason": pending.approve_blocked_reason,
                     "command": (
-                        f"auto-pm -w {workspace_arg} pm approve"
-                        f" --request-id {pending.request_id} --plan-hash {pending.plan_hash}"
+                        f"{prefix} pm approve --request-id {pending.request_id} --plan-hash {pending.plan_hash}"
+                        if pending.can_approve
+                        else f"{prefix} pm pending --project-id {pending.project_id}"
                     ),
                 }
             )
@@ -108,7 +154,13 @@ class BossTodayService:
         for card in projects:
             try:
                 queue = triage.queue(card.project_id)
-            except (PmIntakeError, ContinuityStoreError, PersonalWorkspaceError, OSError) as error:
+            except (
+                PmIntakeError,
+                PmTriageError,
+                ContinuityStoreError,
+                PersonalWorkspaceError,
+                OSError,
+            ) as error:
                 notices.append(f"{card.project_id} 收件箱暂不可读：{error}")
                 continue
             for item in queue.get("items", ()):
@@ -117,6 +169,7 @@ class BossTodayService:
                 item_id = str(item.get("item_id", ""))
                 ticket_hash = str(item.get("ticket_hash", ""))
                 disposition = str(item.get("disposition", ""))
+                is_reject = disposition == "REJECT"
                 attention.append(
                     {
                         "priority": 3,
@@ -129,11 +182,13 @@ class BossTodayService:
                         "title": str(item.get("original_words") or item.get("title") or item_id),
                         "detail": str(item.get("reason", "")),
                         "route": str(item.get("route", "")),
-                        "actionable": disposition != "REJECT",
-                        "blocked_reason": "分诊建议退回，可核对后驳回" if disposition == "REJECT" else "",
+                        "disposition": disposition,
+                        "actionable": not is_reject,
+                        "blocked_reason": "分诊建议退回，请先查看原分诊单后再决定是否驳回" if is_reject else "",
                         "command": (
-                            f"auto-pm -w {workspace_arg} pm inbox confirm {item_id}"
-                            f" --ticket-hash {ticket_hash}"
+                            f"{prefix} pm inbox show {item_id}"
+                            if is_reject
+                            else f"{prefix} pm inbox confirm {item_id} --ticket-hash {ticket_hash}"
                         ),
                     }
                 )
@@ -151,14 +206,13 @@ class BossTodayService:
                         "detail": str(note.get("original_words", "")),
                         "actionable": True,
                         "blocked_reason": "",
-                        "command": (
-                            f"auto-pm -w {workspace_arg} pm inbox list"
-                            f" --project-id {card.project_id} --notes-only"
-                        ),
+                        "command": f"{prefix} pm inbox list --project-id {card.project_id} --notes-only",
                     }
                 )
 
         # 4. Approved manual/desk missions waiting to be focused, plus currently active work.
+        # Provide only a read-only orientation command here so a stale briefing can never
+        # silently park a later-focused Mission with a pre-filled checkpoint summary.
         for board in snapshot.boards:
             if board.project_id not in allowed_ids:
                 continue
@@ -187,37 +241,49 @@ class BossTodayService:
                         "project_name": board.project_name,
                         "mission_id": waiting.mission_id,
                         "title": waiting.title,
-                        "detail": waiting.note or waiting.state_label,
+                        "detail": (
+                            f"{waiting.note or waiting.state_label}；"
+                            "请先核对当前焦点任务，再在驾驶舱切换或在终端填写真实断点执行切换"
+                        ),
                         "providers": providers,
                         "actionable": True,
                         "blocked_reason": "",
-                        "command": (
-                            f"auto-pm -w {workspace_arg} pm switch --pid {board.project_id}"
-                            f' --to {waiting.mission_id} --reason "选定当前任务" --summary "切换前状态已核对"'
-                        ),
+                        "command": f"{prefix} pm missions --pid {board.project_id}",
                     }
                 )
 
+        # Prefer actionable decisions ahead of blocked/reject-only items while keeping priority order.
+        ordered_attention = sorted(
+            attention,
+            key=lambda row: (0 if row["actionable"] else 1, row["priority"]),
+        )
+
         counts = {
-            "accept": sum(1 for row in attention if row["kind"] == "accept"),
-            "approve_scope": sum(1 for row in attention if row["kind"] == "approve_scope"),
-            "confirm_triage": sum(1 for row in attention if row["kind"] == "confirm_triage"),
-            "raw_note": sum(1 for row in attention if row["kind"] == "raw_note"),
-            "focus_mission": sum(1 for row in attention if row["kind"] == "focus_mission"),
+            "accept": sum(1 for row in ordered_attention if row["kind"] == "accept"),
+            "approve_scope": sum(1 for row in ordered_attention if row["kind"] == "approve_scope"),
+            "confirm_triage": sum(1 for row in ordered_attention if row["kind"] == "confirm_triage"),
+            "raw_note": sum(1 for row in ordered_attention if row["kind"] == "raw_note"),
+            "focus_mission": sum(1 for row in ordered_attention if row["kind"] == "focus_mission"),
             "active": len(active),
-            "total_attention": len(attention),
+            "total_attention": len(ordered_attention),
         }
+        next_command = ""
+        if needs_studio_open:
+            next_command = f"{prefix} studio open"
+        elif not workspace_error and ordered_attention:
+            next_command = str(ordered_attention[0]["command"])
+
         return {
             "schema_version": "pm-today.v1",
             "workspace_root": str(self._workspace_root),
+            "control_root": str(self._control_root),
             "project_ids": [card.project_id for card in projects],
             "needs_studio_open": needs_studio_open,
-            "next_command": f"auto-pm -w {workspace_arg} studio open" if needs_studio_open else (
-                attention[0]["command"] if attention else ""
-            ),
+            "workspace_error": workspace_error,
+            "next_command": next_command,
             "counts": counts,
-            "top_action": attention[0] if attention else None,
-            "attention": attention,
+            "top_action": ordered_attention[0] if ordered_attention else None,
+            "attention": ordered_attention,
             "active": active,
             "notices": list(dict.fromkeys(notices)),
         }
@@ -226,6 +292,13 @@ class BossTodayService:
 def format_boss_today_text(report: dict[str, Any]) -> str:
     """Render a concise, human-first Chinese summary of what needs the boss right now."""
     lines: list[str] = []
+    if report.get("workspace_error"):
+        lines.append(f"工作区登记异常，驾驶舱保持只读未修改现场：{report['workspace_error']}")
+        for notice in report.get("notices", ()):
+            if notice != report["workspace_error"]:
+                lines.append(f"提示：{notice}")
+        return "\n".join(lines)
+
     if report.get("needs_studio_open"):
         lines.append("当前目录尚未绑定驾驶舱工作区。")
         lines.append(f"下一步：{report.get('next_command', '')}")

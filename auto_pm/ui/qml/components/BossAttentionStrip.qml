@@ -26,24 +26,58 @@ Rectangle {
         var scopeList = []
         var triageList = []
         var focusList = []
+        var rawNoteList = (root.dailyQueue && root.dailyQueue.notes) ? root.dailyQueue.notes : []
 
-        var projectCards = root.cards || []
-        for (var i = 0; i < projectCards.length; i++) {
-            var card = projectCards[i]
-            if (card && card.user_action === "CONFIRM_ACCEPTANCE" && card.mission_id) {
-                acceptList.push({
-                    kind: "accept",
-                    label: "待你验收",
-                    buttonText: "确认验收",
-                    projectId: card.project_id || "",
-                    projectName: card.project_name || card.project_id || "项目",
-                    title: card.mission || card.mission_id,
-                    detail: card.verification || "",
-                    missionId: card.mission_id,
-                    pinRequired: card.acceptance_pin_required === true,
-                    actionable: card.needs_policy_repair !== true,
-                    blockedReason: card.needs_policy_repair === true ? (card.next_user_action || "需先环境核查") : ""
-                })
+        // Enumerate EVERY ACCEPTANCE_PENDING mission from snapshot.boards (same source of truth
+        // as CLI `pm today`), so an active mission A never masks pending-acceptance mission B.
+        var projectBoards = root.boards || []
+        for (var b = 0; b < projectBoards.length; b++) {
+            var board = projectBoards[b]
+            if (!board)
+                continue
+            var waiting = board.waiting || []
+            var prior = (board.active && board.active.length > 0) ? board.active[0] : null
+            for (var w = 0; w < waiting.length; w++) {
+                var mission = waiting[w]
+                if (!mission)
+                    continue
+                if (mission.acceptance_pending === true && mission.mission_id) {
+                    acceptList.push({
+                        kind: "accept",
+                        label: "待你验收",
+                        buttonText: "确认验收",
+                        projectId: board.project_id || "",
+                        projectName: board.project_name || board.project_id || "项目",
+                        title: mission.title || mission.mission_id,
+                        detail: mission.note || mission.state_label || "",
+                        missionId: mission.mission_id,
+                        pinRequired: mission.acceptance_pin_required === true,
+                        actionable: mission.can_accept === true,
+                        blockedReason: mission.can_accept === true ? "" : (mission.note || mission.state_label || "暂不可验收")
+                    })
+                }
+                if (mission.can_focus === true) {
+                    focusList.push({
+                        kind: "focus_mission",
+                        label: "待选当前任务",
+                        buttonText: "选为当前任务",
+                        projectId: board.project_id || "",
+                        projectName: board.project_name || board.project_id || "项目",
+                        title: mission.title || mission.mission_id,
+                        detail: mission.note || mission.state_label || "",
+                        actionable: true,
+                        blockedReason: "",
+                        focusChoice: {
+                            project: board.project_id,
+                            target: mission.mission_id,
+                            targetTitle: mission.title,
+                            targetVersion: mission.version,
+                            prior: prior ? prior.mission_id : "",
+                            priorVersion: prior ? prior.version : 0,
+                            priorTitle: prior ? prior.title : ""
+                        }
+                    })
+                }
             }
         }
 
@@ -88,45 +122,39 @@ Rectangle {
             })
         }
 
-        var projectBoards = root.boards || []
-        for (var m = 0; m < projectBoards.length; m++) {
-            var board = projectBoards[m]
-            if (!board)
+        var rawList = []
+        for (var r = 0; r < rawNoteList.length; r++) {
+            var note = rawNoteList[r]
+            if (!note)
                 continue
-            var waiting = board.waiting || []
-            var prior = (board.active && board.active.length > 0) ? board.active[0] : null
-            for (var n = 0; n < waiting.length; n++) {
-                var mission = waiting[n]
-                if (!mission || mission.can_focus !== true)
-                    continue
-                focusList.push({
-                    kind: "focus_mission",
-                    label: "待选当前任务",
-                    buttonText: "选为当前任务",
-                    projectId: board.project_id || "",
-                    projectName: board.project_name || board.project_id || "项目",
-                    title: mission.title || mission.mission_id,
-                    detail: mission.note || mission.state_label || "",
-                    actionable: true,
-                    blockedReason: "",
-                    focusChoice: {
-                        project: board.project_id,
-                        target: mission.mission_id,
-                        targetTitle: mission.title,
-                        targetVersion: mission.version,
-                        prior: prior ? prior.mission_id : "",
-                        priorVersion: prior ? prior.version : 0,
-                        priorTitle: prior ? prior.title : ""
-                    }
-                })
-            }
+            rawList.push({
+                kind: "raw_note",
+                label: "待整理原话",
+                buttonText: "",
+                projectId: note.project_id || root.selectedProjectId || "",
+                projectName: note.project_id || root.selectedProjectId || "当前工程",
+                title: note.title || note.original_words || note.note_id || "未整理原话",
+                detail: "请在下方收件箱点「继续分诊」完成整理",
+                actionable: false,
+                blockedReason: ""
+            })
         }
 
-        var ordered = acceptList.concat(scopeList, triageList, focusList)
+        var combined = acceptList.concat(scopeList, triageList, rawList, focusList)
+        var actionableItems = []
+        var passiveItems = []
+        for (var x = 0; x < combined.length; x++) {
+            if (combined[x].actionable)
+                actionableItems.push(combined[x])
+            else
+                passiveItems.push(combined[x])
+        }
+        var ordered = actionableItems.concat(passiveItems)
         return {
             acceptCount: acceptList.length,
             scopeCount: scopeList.length,
             triageCount: triageList.length,
+            rawNoteCount: rawList.length,
             focusCount: focusList.length,
             total: ordered.length,
             primary: ordered.length > 0 ? ordered[0] : null
@@ -188,6 +216,7 @@ Rectangle {
                 text: "待验收 " + root.summary.acceptCount
                       + " · 待批范围 " + root.summary.scopeCount
                       + " · 待确分诊 " + root.summary.triageCount
+                      + " · 待整理原话 " + root.summary.rawNoteCount
                       + " · 待选聚焦 " + root.summary.focusCount
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSizeSm
@@ -228,7 +257,7 @@ Rectangle {
             }
             PrimaryButton {
                 objectName: "bossAttentionPrimaryButton"
-                visible: !!root.primaryItem
+                visible: !!root.primaryItem && !!root.primaryItem.buttonText
                 enabled: !!root.primaryItem && root.primaryItem.actionable && !root.primaryBusy
                 loading: root.primaryBusy
                 type: root.primaryItem && root.primaryItem.kind === "accept" ? "accent" : "primary"
