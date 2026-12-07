@@ -220,6 +220,9 @@ class PmCockpitBoardCard(BaseModel):
     stale: bool = False
     version: int = 0
     can_focus: bool = False
+    acceptance_pending: bool = False
+    can_accept: bool = False
+    acceptance_pin_required: bool = False
 
 
 class PmCockpitMissionBoard(BaseModel):

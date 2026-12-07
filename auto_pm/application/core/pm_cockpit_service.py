@@ -208,6 +208,7 @@ class PmCockpitService:
                         self._store.list_missions_by_board(
                             mapping.project_id, closed_limit=_BOARD_CLOSED_SHOWN
                         ),
+                        facts,
                         proof,
                     )
                 )
@@ -226,7 +227,11 @@ class PmCockpitService:
         )
 
     def _board(
-        self, mapping: WorkspaceProjectMapping, board: MissionBoard, proof: HumanProofReadiness
+        self,
+        mapping: WorkspaceProjectMapping,
+        board: MissionBoard,
+        facts: _ProjectFacts,
+        proof: HumanProofReadiness,
     ) -> PmCockpitMissionBoard:
         """The four columns, read-only (TD-071 card 4): who is in hand, who waits for you, who is put down and why."""
 
@@ -247,6 +252,9 @@ class PmCockpitService:
             label = self._milestone(mission)
             note = ""
             can_focus = False
+            acceptance_pending = False
+            can_accept = False
+            acceptance_pin_required = False
             if providers and mission.state is MissionState.AWAITING_APPROVAL:
                 label = "已批准，待选择当前任务"
                 problem = focus_problem
@@ -259,11 +267,32 @@ class PmCockpitService:
             elif providers and mission.state is MissionState.ACTIVE:
                 label = "当前任务"
                 note = "授权主办：" + "、".join(providers)
-            elif proof.status == "BLOCKED" and mission.state is MissionState.ACCEPTANCE_PENDING:
-                label = "终验签署暂不可用，待环境维护者处理"
+            elif mission.state is MissionState.ACCEPTANCE_PENDING:
+                acceptance_pending = True
+                work = self._primary_work(mission, facts.works)
+                if self._is_blocked(mission, work, facts.runs_by_work):
+                    note = "存在需要您决策的阻塞事项，暂不可直接验收。"
+                elif proof.status == "BLOCKED":
+                    label = "终验签署暂不可用，待环境维护者处理"
+                    note = proof.reason
+                else:
+                    currency, reason = self._evidence_currency(mission)
+                    if currency is not PmCockpitEvidenceCurrency.CURRENT:
+                        note = reason
+                    else:
+                        can_accept = True
+                        acceptance_pin_required = proof.status == "PIN_REQUIRED"
+                        note = "本人输入口令，确认最终验收" if acceptance_pin_required else "确认最终验收"
             return PmCockpitBoardCard(
-                mission_id=mission.mission_id, version=mission.version, title=mission.title,
-                state_label=label, note=note, can_focus=can_focus,
+                mission_id=mission.mission_id,
+                version=mission.version,
+                title=mission.title,
+                state_label=label,
+                note=note,
+                can_focus=can_focus,
+                acceptance_pending=acceptance_pending,
+                can_accept=can_accept,
+                acceptance_pin_required=acceptance_pin_required,
             )
 
         parked = []

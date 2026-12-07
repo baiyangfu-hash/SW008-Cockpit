@@ -18,6 +18,11 @@ from auto_pm import __version__
 from auto_pm.app_context import AppContext
 from auto_pm.application.core.acceptance_runner import refusal_reason
 from auto_pm.application.core.agent_worktree_service import caller_agent
+from auto_pm.application.core.boss_today_service import (
+    BossTodayError,
+    BossTodayService,
+    format_boss_today_text,
+)
 from auto_pm.application.core.claim_service import ClaimService, claim_overlap
 from auto_pm.application.core.control_root_sync import (
     ControlRootSyncService,
@@ -841,6 +846,26 @@ def drafts_pm(ctx: click.Context, project_id: str) -> None:
             indent=2,
         )
     )
+
+
+@pm_group.command(name="today")
+@click.option("--project-id", "--pid", "project_id", default="", help="只看指定项目 PID（默认查看工作区全部项目）")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 格式输出今日待你拍板与验收汇总")
+@click.pass_context
+def today_pm(ctx: click.Context, project_id: str, as_json: bool) -> None:
+    """老板一屏概览：按优先级汇总待你验收、待你拍板范围、待确认分诊与当前在干任务（只读）。"""
+    app_ctx: AppContext = ctx.find_root().obj
+    try:
+        report = BossTodayService(
+            app_ctx.workspace_root,
+            control_root=app_ctx.control_root,
+        ).report(project_id=project_id)
+    except BossTodayError as error:
+        raise click.ClickException(str(error)) from error
+    if as_json:
+        click.echo(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        click.echo(format_boss_today_text(report))
 
 
 @pm_group.command(name="pending")
