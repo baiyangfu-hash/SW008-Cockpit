@@ -146,3 +146,36 @@ jobs:
             ${{ runner.temp }}/kit/acceptance/*.json
           if-no-files-found: error
           retention-days: 90
+
+  draft-row-accessibility:
+    needs: windows-desktop
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.product_commit }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.windows-desktop.outputs.kit_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/kit
+      - name: Collect visible, minimized and scrolled Qt rows from the archived package
+        env:
+          PRODUCT_COMMIT: ${{ inputs.product_commit }}
+        shell: pwsh
+        run: ./tests/desktop_row_probe/observe.ps1
+      - name: Compare full visible row identities with the independently installed CLI
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: python -I -X utf8 tests/desktop_row_probe/evaluate.py "$env:RUNNER_TEMP/rows"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qt-draft-row-accessibility
+          path: ${{ runner.temp }}/rows
+          if-no-files-found: error
