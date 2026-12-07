@@ -9,7 +9,7 @@ import click
 import pytest
 from click.testing import CliRunner
 
-from auto_pm.application.core.role_pack_service import RolePackService
+from auto_pm.application.core.role_pack_service import RolePackService, bundled_roles_dir
 from auto_pm.ui.cli.__main__ import cli
 
 EXPECTED_ROLES = [
@@ -86,10 +86,11 @@ def _cli_command_exists(tokens: list[str]) -> bool:
 
 def test_role_pack_cli_commands_exist_in_current_cli_tree() -> None:
     root = _repo_root()
-    if root is None:
-        pytest.skip("Repository roles/ directory is not present outside source checkout.")
+    roles_root = (root / "roles") if root is not None else bundled_roles_dir()
+    if not roles_root.is_dir():
+        pytest.skip("Neither source roles/ nor bundled_roles/ is available in this environment.")
 
-    for role_file in sorted((root / "roles").glob("*/role.json")):
+    for role_file in sorted(roles_root.glob("*/role.json")):
         data = json.loads(role_file.read_text(encoding="utf-8"))
         for field in ("allowed_commands", "gates"):
             for entry in data.get(field, []):
@@ -98,3 +99,25 @@ def test_role_pack_cli_commands_exist_in_current_cli_tree() -> None:
                     assert _cli_command_exists(tokens[1:]), (
                         f"{role_file.parent.name}.{field} references unavailable CLI command: {entry!r}"
                     )
+
+
+def test_role_cli_resolves_bundled_role_library_outside_source_tree(tmp_path: Path) -> None:
+    if not bundled_roles_dir().is_dir():
+        pytest.skip("Bundled roles are packaged into built wheels (auto_pm/bundled_roles).")
+
+    empty_workspace = tmp_path / "plain-user-folder"
+    empty_workspace.mkdir()
+    runner = CliRunner()
+
+    listed = runner.invoke(cli, ["-w", str(empty_workspace), "role", "list"])
+    assert listed.exit_code == 0, listed.output
+    assert listed.output.strip().splitlines() == EXPECTED_ROLES
+
+    checked = runner.invoke(cli, ["-w", str(empty_workspace), "role", "check", "--json"])
+    assert checked.exit_code == 0, checked.output
+    payload = json.loads(checked.output)
+    assert payload["ok"] is True
+    assert payload["roles"] == EXPECTED_ROLES
+    assert payload["findings"] == []
+    # Must never copy role packs or rule files into the user's folder.
+    assert list(empty_workspace.iterdir()) == []
