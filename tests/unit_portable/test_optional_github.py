@@ -481,6 +481,60 @@ def test_fault_a_default_worktree_open_degrades_to_local_baseline_without_manual
         AgentWorktreeService(bare_head, measure_size=False).open("codex", "45")
 
 
+def test_full_floor_make_room_skips_auto_cleanup_on_fetch_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the floor is full in default auto mode and remote refresh times out/fails,
+    `_make_room` must not auto-remove any existing station; `open` must refuse via capacity limit.
+    """
+    from auto_pm.application.core.agent_worktree_service import MAX_STATIONS
+
+    config = tmp_path / "config" / ".auto-pm-workspace"
+    monkeypatch.setattr(integration, "get_config_file_path", lambda: str(config))
+    repo = _init_git_repo(tmp_path / "full-floor", origin="https://github.com/example/synthetic.git")
+    assert integration.github_preference(repo) is None
+    assert integration.github_enabled(repo) is True
+
+    service = AgentWorktreeService(repo, measure_size=False)
+    # Create one clean, merged session-alias station that provably satisfies every auto-make-room sweep rule.
+    alias = "claude-a1b2c3"
+    stale_station = service.open(alias, "90", fetch=False)
+    (stale_station.path / "merged_work.txt").write_text("done\n", encoding="utf-8")
+    _git(stale_station.path, "add", "merged_work.txt")
+    _git(stale_station.path, "commit", "-qm", "merged alias work")
+    _git(repo, "merge", "--ff-only", stale_station.branch)
+    # Mark refs/remotes/origin/main at the same commit so `unpushed == 0` and `_sweep_verdict().remove` is True.
+    merged_sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    _git(repo, "update-ref", "refs/remotes/origin/main", merged_sha)
+    assert service._sweep_verdict(service.stations(only=alias)[0], None).remove is True
+    # Fill the remaining slots up to MAX_STATIONS so `_make_room` triggers on the next `open`.
+    for idx in range(MAX_STATIONS - 1):
+        (service.stations_dir / f"filler-{idx}").mkdir(parents=True, exist_ok=True)
+    assert service.count() == MAX_STATIONS
+
+    monkeypatch.setattr(service, "stale_aliases", lambda: [(alias, "holder process exited")])
+
+    real_run = subprocess.run
+    seen_fetch_timeouts: list[float] = []
+
+    def timeout_fetch(args: list[str], *pos: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd = [str(part) for part in args] if isinstance(args, (list, tuple)) else [str(args)]
+        if cmd[:1] == ["git"] and "fetch" in cmd:
+            seen_fetch_timeouts.append(float(kwargs.get("timeout", 999)))
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 10))
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", timeout_fetch)
+    with pytest.raises(StationRefusedError, match=f"上限 {MAX_STATIONS}"):
+        service.open("codex", "91")
+
+    assert seen_fetch_timeouts and all(t <= 10.0 for t in seen_fetch_timeouts)
+    assert stale_station.path.is_dir(), "Full-floor fetch timeout must not auto-remove existing station"
+    assert service.count() == MAX_STATIONS
+
+
 _GUI_PROBE_SCRIPT = r"""
 from __future__ import annotations
 

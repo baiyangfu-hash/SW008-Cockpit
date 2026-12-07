@@ -1095,7 +1095,8 @@ class AgentWorktreeService:
         try:
             candidates = self.stale_aliases()
             if candidates and fetch and not self._github_off():
-                self._fetch_prune()  # "merged into main" must be judged on what GitHub has now
+                if self._fetch_prune():  # "merged into main" must be judged on what GitHub has now
+                    return
         except OSError:
             return
         for name, _reason in candidates:
