@@ -284,6 +284,7 @@ class WorkspaceContextService:
         if not self._registry_path.is_file():
             raise WorkspaceContextError(
                 f"Workspace Registry 不存在: {self._relative(self._registry_path)}"
+                "（个人单工程请先运行 `auto-pm -w <工程目录> studio open` 绑定个人工作区，或在桌面端选择该工程目录）"
             )
         return self._parse_registry(self._read_text(self._registry_path))
 

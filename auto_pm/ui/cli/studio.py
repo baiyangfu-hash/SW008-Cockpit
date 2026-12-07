@@ -3,15 +3,31 @@
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
 
 import click
 
+from auto_pm.application.core.personal_project import (
+    REGISTRY,
+    personal_project_mapping,
+    require_not_deleted_team_registry,
+)
 from auto_pm.application.core.studio_state_service import (
     StudioStateError,
     require_owner_session,
     studio_history,
     studio_status,
     transition,
+)
+from auto_pm.application.core.workspace_context_service import (
+    WorkspaceContextError,
+    WorkspaceContextService,
+)
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    has_git_boundary,
+    register_personal_workspace,
 )
 from auto_pm.ui.cli.approval_pin import control_root, read_approval_pin
 
@@ -27,6 +43,62 @@ def _show(ctx, query):
     except StudioStateError as error:
         raise click.ClickException(str(error)) from error
     click.echo(json.dumps(value, ensure_ascii=False))
+
+
+@studio_group.command("open")
+@click.pass_context
+def open_workspace(ctx: click.Context) -> None:
+    """本人显式绑定当前本地工程目录为个人工作区（不修改工程内文件）。"""
+    app_ctx = ctx.find_root().obj
+    workspace = Path(app_ctx.workspace_root).resolve()
+    root = control_root(ctx).resolve()
+    if workspace != root:
+        raise click.ClickException("请直接对原工程目录执行 studio open，不要拆分 --control-root。")
+    try:
+        require_owner_session()
+        if not root.is_dir():
+            raise PersonalWorkspaceError(f"工程目录不存在：{root}")
+        if os.path.lexists(root / REGISTRY):
+            ids = list(WorkspaceContextService(str(root)).registered_project_ids())
+            payload: dict[str, object] = {
+                "schema_version": "studio-open.v1",
+                "mode": "team_registered",
+                "workspace_root": str(root),
+                "personal_state_root": "",
+                "project_id": ids[0] if len(ids) == 1 else "",
+                "project_ids": ids,
+                "has_git": has_git_boundary(root),
+            }
+            click.echo(json.dumps(payload, ensure_ascii=False))
+            return
+        require_not_deleted_team_registry(root)
+        if not os.path.lexists(root / ".git") and has_git_boundary(root):
+            raise PersonalWorkspaceError("此目录位于已有 Git 仓库内部，请直接对 Git 仓库根目录执行 studio open。")
+        slot = register_personal_workspace(root)
+        mapping = personal_project_mapping(root)
+        if mapping is None:
+            raise PersonalWorkspaceError("个人工作区绑定完成后未能识别本地工程编号。")
+    except (StudioStateError, PersonalWorkspaceError, WorkspaceContextError, OSError) as error:
+        raise click.ClickException(str(error)) from error
+    has_git = (root / ".git").is_dir()
+    mode = "personal_git" if has_git else "personal_plain_draft_only"
+    next_command = (
+        f'auto-pm -w "{root}" pm inbox note --project-id {mapping.project_id}'
+        ' --title "<一句话需求>" --original-words "<原话>"'
+        if has_git
+        else f'auto-pm -w "{root}" pm drafts --project-id {mapping.project_id}'
+    )
+    payload = {
+        "schema_version": "studio-open.v1",
+        "mode": mode,
+        "workspace_root": str(root),
+        "personal_state_root": str(slot),
+        "project_id": mapping.project_id,
+        "project_ids": [mapping.project_id],
+        "has_git": has_git,
+        "next_command": next_command,
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False))
 
 
 @studio_group.command("status")

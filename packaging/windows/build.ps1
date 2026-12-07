@@ -52,7 +52,7 @@ $source = (Get-Item -LiteralPath (Join-Path $PSScriptRoot 'Launch.cs')).FullName
 $exe = [IO.Path]::Combine($bundle, 'SW008-Cockpit-Trial.exe')
 & $compiler /nologo /target:winexe /platform:x64 /optimize+ "/out:$exe" /reference:System.Windows.Forms.dll $source
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Launcher compilation failed ($LASTEXITCODE)." }
-$version = & (Join-Path $runtime 'python.exe') -I -B -X utf8 -c 'import sys, auto_pm, PySide6; from importlib.metadata import version; assert auto_pm.__version__ == version(auto_pm.__app_name__); print(sys.version.split()[0], auto_pm.__version__, PySide6.__version__)'
+$version = & (Join-Path $runtime 'python.exe') -I -B -X utf8 -c 'import importlib.util, sys, auto_pm, PySide6, pytest, mypy; from importlib.metadata import version; assert importlib.util.find_spec("ruff") is not None; assert auto_pm.__version__ == version(auto_pm.__app_name__); print(sys.version.split()[0], auto_pm.__version__, PySide6.__version__)'
 if ($LASTEXITCODE -ne 0) { throw 'Bundled Python failed its import check.' }
 $packagingCommit = & git -C $repo rev-parse HEAD
 if ($LASTEXITCODE -ne 0) { throw 'Cannot establish packaging revision.' }
