@@ -26,6 +26,22 @@ def _identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
 
 
+def _same_output(current: os.stat_result, created: os.stat_result, kind: int) -> bool:
+    # Some filesystems return placeholder IDs. Equal placeholders cannot prove ownership.
+    return (current.st_ino > 0 and current.st_dev > 0
+            and stat.S_IFMT(current.st_mode) == stat.S_IFMT(created.st_mode) == kind
+            and os.path.samestat(current, created))
+
+
+class _UnknownOutput(ContinuityBackupError):
+    """Keep the output for inspection when its identity cannot be established."""
+
+
+def _require_output(path: Path, created: os.stat_result, kind: int) -> None:
+    if not _same_output(_checked(path).lstat(), created, kind):
+        raise _UnknownOutput(f"无法确认核验输出的身份，已停止操作并保留现场：{path}")
+
+
 def _check_source(source: Path, original: os.stat_result) -> None:
     current = _checked(source).stat()
     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1 or not current.st_ino:
@@ -74,7 +90,8 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
                 raise ContinuityBackupError("需要封存的独立 SQLite 备份，文件头损坏或仍采用 WAL 格式。")
             reader.seek(0)
             target.mkdir(mode=0o700)
-            directory = target.stat()
+            directory = target.lstat()
+            _require_output(target, directory, stat.S_IFDIR)
             staging = target / ".unverified.partial"
             copy = target / "verified-backup.db"
             # O_EXCL on both creations: never open an existing destination for writing.
@@ -82,6 +99,7 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
             try:
                 with staging.open("xb") as writer:
                     created = os.fstat(writer.fileno())
+                    _require_output(staging, created, stat.S_IFREG)
                     remaining = original.st_size
                     digest = hashlib.sha256()
                     while remaining:
@@ -93,7 +111,9 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
                         remaining -= len(block)
                     writer.flush()
                     os.fsync(writer.fileno())
-                sealed = staging.stat()
+                sealed = staging.lstat()
+                _require_output(target, directory, stat.S_IFDIR)
+                _require_output(staging, created, stat.S_IFREG)
                 if reader.read(1) or digest.hexdigest() != expected_sha256.lower():
                     raise ContinuityBackupError("所选文件与给定 SHA-256 不符或复制期间发生变化。")
                 _check_source(source, original)
@@ -108,21 +128,29 @@ def inspect_backup_copy(source: Path, target: Path, expected_sha256: str, *,
                 _check_source(source, original)
                 if _identity(os.fstat(reader.fileno())) != _identity(opened):
                     raise ContinuityBackupError("核验期间已打开的源文件发生变化。")
-                if (not os.path.samestat(_checked(target).stat(), directory)
-                        or not os.path.samestat(sealed, created)
-                        or _identity(_checked(staging).stat()) != _identity(sealed)):
-                    raise ContinuityBackupError("核验目录或副本的身份发生变化。")
+                _require_output(target, directory, stat.S_IFDIR)
+                _require_output(staging, created, stat.S_IFREG)
+                if _identity(_checked(staging).lstat()) != _identity(sealed):
+                    raise _UnknownOutput("核验副本元数据发生变化，已保留现场。")
                 # Publish only checked bytes. link() refuses a concurrent destination;
                 # an interrupted copy remains visibly unverified until this point.
                 os.link(staging, copy)
+                _require_output(target, directory, stat.S_IFDIR)
+                _require_output(copy, created, stat.S_IFREG)
+                _require_output(staging, created, stat.S_IFREG)
                 staging.unlink()
                 return replace(report, path=copy)
+            except _UnknownOutput:
+                raise
             except BaseException:
                 # Never recursively clean a directory or unlink someone else's replacement.
-                if target.exists() and os.path.samestat(_checked(target).stat(), directory):
-                    if created is not None and staging.exists() and os.path.samestat(staging.lstat(), created):
+                if target.exists():
+                    _require_output(target, directory, stat.S_IFDIR)
+                    if created is not None and os.path.lexists(staging):
+                        _require_output(staging, created, stat.S_IFREG)
                         staging.unlink()
                     if not any(target.iterdir()):
+                        _require_output(target, directory, stat.S_IFDIR)
                         target.rmdir()
                 raise
     except (OSError, ControlRootGuardError, PersonalWorkspaceError) as error:

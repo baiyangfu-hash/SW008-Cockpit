@@ -7,11 +7,13 @@ import json
 import os
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import sysconfig
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -99,6 +101,11 @@ def test_two_same_named_seals_have_distinct_chains_and_unknown_origin(sample, tm
         assert sha(copy) == report.sha256 == data["sha256"] and data["integrity"] == "ok" and data["ok"]
         assert data["events"] == report.events and data["head_event_hash"] == report.head_event_hash
         assert data["origin"] == data["freshness"] == "unknown"
+        with source.open("rb") as reader:
+            def metadata(info):
+                return {k: getattr(info, k) for k in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns", "st_nlink")}
+            data["source_path_stat"] = metadata(source.stat())
+            data["source_handle_stat"] = metadata(os.fstat(reader.fileno()))
         receipts.append(data)
     human = cli(*options(root, second, tmp_path / "human", b.sha256), cwd=tmp_path)
     assert human.returncode == 0 and "来源未知" in human.stdout and "最新备份未知" in human.stdout
@@ -179,6 +186,51 @@ def test_changed_input_during_real_copy(sample, tmp_path, request):
     assert before[0] == after[0] and before[1] != after[1] and not dest.exists()
     recorded(request, dict(before=before, after=after, exit=done.returncode, message=done.stderr,
                            writer="test subprocess appended to selected synthetic input"))
+
+
+@pytest.mark.parametrize("phase", ["publish", "cleanup"])
+@pytest.mark.parametrize("kind", [stat.S_IFDIR, stat.S_IFREG], ids=["directory", "staging"])
+@pytest.mark.parametrize("reason", ["unknown-inode", "unknown-device", "mismatch"])
+def test_unproven_output_is_preserved(sample, tmp_path, monkeypatch, request, phase, kind, reason):
+    from auto_pm.infrastructure import isolated_backup as backup
+
+    root, live, source, report = sample("OUTPUT")
+    dest = tmp_path / "isolated"
+    before = [snapshot(live), snapshot(source)]
+    verification_reached = False
+    verify_file = backup.verify_backup_file
+    same_output = backup._same_output
+    observed = []
+
+    def verify(path):
+        nonlocal verification_reached
+        result = verify_file(path)
+        verification_reached = True
+        if phase == "cleanup":
+            raise backup.ContinuityBackupError("synthetic verification error")
+        return result
+
+    def compare(current, created, file_kind):
+        if verification_reached and file_kind == kind:
+            fields = dict(st_dev=current.st_dev, st_ino=current.st_ino, st_mode=current.st_mode)
+            attr = "st_dev" if reason == "unknown-device" else "st_ino"
+            fields[attr] = created.st_ino + 1 if reason == "mismatch" else 0
+            current = SimpleNamespace(**fields)
+            if reason != "mismatch":
+                # Equal placeholders on both observations must still refuse.
+                created = SimpleNamespace(**fields)
+            observed.append(reason)
+        return same_output(current, created, file_kind)
+
+    monkeypatch.setattr(backup, "verify_backup_file", verify)
+    monkeypatch.setattr(backup, "_same_output", compare)
+    with pytest.raises(backup.ContinuityBackupError, match="无法确认核验输出的身份"):
+        backup.inspect_backup_copy(source, dest, report.sha256, workspace=root, control_root=root)
+    assert verification_reached and observed == [reason]
+    partial = dest / ".unverified.partial"
+    assert list(dest.iterdir()) == [partial] and sha(partial) == report.sha256
+    assert before == [snapshot(live), snapshot(source)]
+    recorded(request, dict(phase=phase, kind=kind, reason=reason, partial_preserved=True, published=False))
 
 
 if __name__ == "__main__":
