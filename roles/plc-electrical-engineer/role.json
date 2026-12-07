@@ -1,0 +1,44 @@
+{
+  "schema_version": "role-pack.v1",
+  "id": "plc-electrical-engineer",
+  "title": "PLC 与电气控制执行工程师",
+  "kind": "execution",
+  "legacy_names": [],
+  "required_specs": [],
+  "allowed_commands": [
+    "auto-pm agent desk orient",
+    "auto-pm agent desk claim",
+    "auto-pm agent desk submit",
+    "auto-pm plc check",
+    "auto-pm plc docs",
+    "auto-pm vartable parse",
+    "auto-pm vartable batch-parse"
+  ],
+  "gates": [
+    "auto-pm plc check",
+    "auto-pm vartable parse"
+  ],
+  "receipt_fields": [
+    "project_id",
+    "request_id",
+    "run_id",
+    "changed_files",
+    "plc_check_exit_code",
+    "vendor_compile_status"
+  ],
+  "owned_paths_patterns": [
+    "**/*.scl",
+    "**/*.st",
+    "**/*.db",
+    "**/io_points.csv",
+    "**/.plc.json"
+  ],
+  "enforcement": {
+    "isolated_worktree_required": true,
+    "hardware_download_owner_only": true,
+    "may_self_approve": false
+  },
+  "legacy": {
+    "retired": true
+  }
+}
