@@ -54,6 +54,7 @@ from auto_pm.domain.spec.core.vault import (
 
 ROLE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9]*(-[a-z0-9]+)*$")
 ROLES_DIRNAME = "roles"
+BUNDLED_ROLES_DIRNAME = "bundled_roles"
 SHARED_DIR = "shared"
 REQUIRED_KEYS = (
     "schema_version",
@@ -197,6 +198,33 @@ def default_roles_dir(workspace_root: Path) -> Path:
     return Path(workspace_root) / ROLES_DIRNAME
 
 
+def bundled_roles_dir() -> Path:
+    """The read-only generic role library bundled inside the installed ``auto_pm`` wheel."""
+    return Path(__file__).resolve().parents[2] / BUNDLED_ROLES_DIRNAME
+
+
+def resolve_roles_dir(
+    workspace_root: Path | None = None,
+    *,
+    roles_dir: Path | None = None,
+    allow_bundled: bool = False,
+) -> tuple[Path | None, str]:
+    """Resolve the active role library directory without copying files into user workspaces."""
+    if roles_dir is not None:
+        return Path(roles_dir), "explicit"
+    if workspace_root is not None:
+        workspace_roles = default_roles_dir(workspace_root)
+        if workspace_roles.is_dir():
+            return workspace_roles, "workspace"
+    if allow_bundled:
+        bundled = bundled_roles_dir()
+        if bundled.is_dir():
+            return bundled, "bundled"
+    if workspace_root is not None:
+        return default_roles_dir(workspace_root), "missing"
+    return None, "missing"
+
+
 def split_front_matter(text: str) -> tuple[dict[str, str], str]:
     """Return (front matter key/value pairs, body) of a SKILL.md; no front matter gives ({}, text)."""
     normalized = text.replace("\r\n", "\n")
@@ -220,12 +248,104 @@ def _read(path: Path) -> str:
 class RolePackService:
     """Check the role packs of one cockpit against themselves, the spec registry and the old skills."""
 
-    def __init__(self, roles_dir: Path | None = None, workspace_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        roles_dir: Path | None = None,
+        workspace_root: Path | None = None,
+        *,
+        allow_bundled: bool = False,
+    ) -> None:
         self.workspace_root = Path(workspace_root) if workspace_root else None
-        if roles_dir:
-            self.roles_dir: Path | None = Path(roles_dir)
-        else:
-            self.roles_dir = default_roles_dir(self.workspace_root) if self.workspace_root else None
+        self.roles_dir, self.roles_source = resolve_roles_dir(
+            self.workspace_root,
+            roles_dir=roles_dir,
+            allow_bundled=allow_bundled,
+        )
+
+    def describe_role(self, role_id: str) -> dict[str, Any]:
+        """Resolve one role pack into read-only advisory guidance; never guess or switch roles."""
+        normalized = role_id.strip()
+        empty: dict[str, Any] = {
+            "status": "missing_pack",
+            "role_id": normalized,
+            "title": "",
+            "kind": "",
+            "source": "missing",
+            "skill_path": "",
+            "manifest_path": "",
+            "shared_refs": [],
+            "allowed_commands": [],
+            "gates": [],
+            "receipt_fields": [],
+            "advisory_only": True,
+            "reason": "",
+        }
+        if not normalized or not ROLE_ID_PATTERN.match(normalized):
+            empty["status"] = "unresolved"
+            empty["reason"] = f"岗位编号无效（{role_id!r}）；未猜测或静默换岗。"
+            return empty
+        if self.roles_dir is None or not self.roles_dir.is_dir():
+            empty["reason"] = (
+                f"缺失角色包 {normalized}：角色库目录不存在（{self.roles_dir or '未定位'}）；"
+                "未猜测或静默换岗。"
+            )
+            return empty
+
+        pack = self.roles_dir / normalized
+        skill_path = pack / "SKILL.md"
+        manifest_path = pack / "role.json"
+        if not pack.is_dir():
+            empty["reason"] = (
+                f"缺失角色包 {normalized}（已查目录：{self.roles_dir}）；未猜测或静默换岗。"
+            )
+            return empty
+        missing = [name for name, path in (("SKILL.md", skill_path), ("role.json", manifest_path)) if not path.is_file()]
+        if missing:
+            empty["reason"] = (
+                f"角色包 {normalized} 不完整，缺少 {', '.join(missing)}（目录：{pack}）；未猜测或静默换岗。"
+            )
+            return empty
+        try:
+            config = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            empty["reason"] = f"角色包 {normalized} 的 role.json 无法读取：{error}；未猜测或静默换岗。"
+            return empty
+        if not isinstance(config, dict) or str(config.get("id", "")) != normalized:
+            empty["reason"] = f"角色包 {normalized} 的 role.json 身份与目录不一致；未猜测或静默换岗。"
+            return empty
+        missing_keys = [key for key in REQUIRED_KEYS if key not in config]
+        if missing_keys:
+            empty["reason"] = (
+                f"角色包 {normalized} 的 role.json 缺少必需键 {', '.join(missing_keys)}；未猜测或静默换岗。"
+            )
+            return empty
+        if not all(
+            isinstance(config.get(key), list) for key in ("allowed_commands", "gates", "receipt_fields")
+        ):
+            empty["reason"] = f"角色包 {normalized} 的 role.json 门禁/命令/回执字段格式无效；未猜测或静默换岗。"
+            return empty
+
+        shared_refs_dir = self.roles_dir / SHARED_DIR / "refs"
+        shared_refs = (
+            [str(ref.resolve()) for ref in sorted(shared_refs_dir.glob("*.md")) if ref.is_file()]
+            if shared_refs_dir.is_dir()
+            else []
+        )
+        return {
+            "status": "resolved",
+            "role_id": normalized,
+            "title": str(config.get("title", "")),
+            "kind": str(config.get("kind", "")),
+            "source": self.roles_source,
+            "skill_path": str(skill_path.resolve()),
+            "manifest_path": str(manifest_path.resolve()),
+            "shared_refs": shared_refs,
+            "allowed_commands": [str(item) for item in config.get("allowed_commands", [])],
+            "gates": [str(item) for item in config.get("gates", [])],
+            "receipt_fields": [str(item) for item in config.get("receipt_fields", [])],
+            "advisory_only": True,
+            "reason": "",
+        }
 
     def role_dirs(self) -> list[Path]:
         """Pack directories, sorted by name; ``shared`` is not a role."""
