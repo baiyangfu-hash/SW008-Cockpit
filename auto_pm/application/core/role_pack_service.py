@@ -203,25 +203,50 @@ def bundled_roles_dir() -> Path:
     return Path(__file__).resolve().parents[2] / BUNDLED_ROLES_DIRNAME
 
 
+def _has_role_packs(roles_dir: Path) -> bool:
+    if not roles_dir.is_dir():
+        return False
+    try:
+        return any(
+            child.is_dir() and child.name != SHARED_DIR and (child / "role.json").is_file()
+            for child in roles_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _is_cockpit_role_library_root(workspace_root: Path) -> bool:
+    """True only for a recognized cockpit repository/control root hosting canonical ``roles/``."""
+    return (workspace_root / "AGENTS.md").is_file() and _has_role_packs(default_roles_dir(workspace_root))
+
+
 def resolve_roles_dir(
     workspace_root: Path | None = None,
     *,
     roles_dir: Path | None = None,
     allow_bundled: bool = False,
 ) -> tuple[Path | None, str]:
-    """Resolve the active role library directory without copying files into user workspaces."""
+    """Resolve the active role library directory without copying files into user workspaces.
+
+    In installed-wheel mode (``allow_bundled=True`` and bundled packs present), default to the
+    read-only bundled role library and read a local ``roles/`` directory only when
+    ``workspace_root`` is a recognized cockpit role-library root (or ``roles_dir`` is explicit).
+    This prevents an unrelated ``roles/`` folder inside a normal user project from shadowing
+    bundled role packs.
+    """
     if roles_dir is not None:
         return Path(roles_dir), "explicit"
+    if allow_bundled:
+        bundled = bundled_roles_dir()
+        if bundled.is_dir():
+            if workspace_root is not None and _is_cockpit_role_library_root(workspace_root):
+                return default_roles_dir(workspace_root), "workspace"
+            return bundled, "bundled"
     if workspace_root is not None:
         workspace_roles = default_roles_dir(workspace_root)
         if workspace_roles.is_dir():
             return workspace_roles, "workspace"
-    if allow_bundled:
-        bundled = bundled_roles_dir()
-        if bundled.is_dir():
-            return bundled, "bundled"
-    if workspace_root is not None:
-        return default_roles_dir(workspace_root), "missing"
+        return workspace_roles, "missing"
     return None, "missing"
 
 
@@ -308,13 +333,16 @@ class RolePackService:
         try:
             config = json.loads(manifest_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            empty["status"] = "invalid_pack"
             empty["reason"] = f"角色包 {normalized} 的 role.json 无法读取：{error}；未猜测或静默换岗。"
             return empty
         if not isinstance(config, dict) or str(config.get("id", "")) != normalized:
+            empty["status"] = "invalid_pack"
             empty["reason"] = f"角色包 {normalized} 的 role.json 身份与目录不一致；未猜测或静默换岗。"
             return empty
         missing_keys = [key for key in REQUIRED_KEYS if key not in config]
         if missing_keys:
+            empty["status"] = "invalid_pack"
             empty["reason"] = (
                 f"角色包 {normalized} 的 role.json 缺少必需键 {', '.join(missing_keys)}；未猜测或静默换岗。"
             )
@@ -322,7 +350,26 @@ class RolePackService:
         if not all(
             isinstance(config.get(key), list) for key in ("allowed_commands", "gates", "receipt_fields")
         ):
+            empty["status"] = "invalid_pack"
             empty["reason"] = f"角色包 {normalized} 的 role.json 门禁/命令/回执字段格式无效；未猜测或静默换岗。"
+            return empty
+
+        try:
+            skill_text = skill_path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            empty["status"] = "invalid_pack"
+            empty["reason"] = f"角色包 {normalized} 的 SKILL.md 无法按 UTF-8 读取：{error}；未猜测或静默换岗。"
+            return empty
+        meta, _ = split_front_matter(skill_text)
+        if meta.get("name") != normalized:
+            empty["status"] = "invalid_pack"
+            empty["reason"] = (
+                f"角色包 {normalized} 的 SKILL.md 岗位名（{meta.get('name')!r}）与目录/清单不一致；未猜测或静默换岗。"
+            )
+            return empty
+        if not meta.get("description"):
+            empty["status"] = "invalid_pack"
+            empty["reason"] = f"角色包 {normalized} 的 SKILL.md 缺少 description；未猜测或静默换岗。"
             return empty
 
         shared_refs_dir = self.roles_dir / SHARED_DIR / "refs"

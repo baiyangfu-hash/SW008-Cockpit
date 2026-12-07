@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from click.testing import CliRunner
 
+import auto_pm
 import auto_pm.application.core.role_pack_service as role_pack_module
 from auto_pm.application.core.agent_registry import AgentRegistryService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
@@ -24,6 +25,25 @@ from auto_pm.application.core.role_pack_service import bundled_roles_dir
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.ui.cli.__main__ import cli
+
+EXPECTED_ROLES = [
+    "fullstack-engineer",
+    "plc-electrical-engineer",
+    "product-pm",
+    "test-engineer",
+    "ui-designer",
+]
+
+
+def _require_bundled_roles() -> Path:
+    """Assert bundled roles exist in installed wheels; skip only in uninstalled source checkouts."""
+    bundled = bundled_roles_dir()
+    if bundled.is_dir():
+        return bundled
+    source_roles = Path(auto_pm.__file__).resolve().parents[1] / "roles"
+    if source_roles.is_dir():
+        pytest.skip("Running directly from uninstalled source checkout; built wheel bundles auto_pm/bundled_roles.")
+    raise AssertionError(f"Installed wheel is missing bundled role library at {bundled}")
 
 
 @pytest.fixture
@@ -57,11 +77,18 @@ def _init_registered_project(
     pid: str,
     pin: str,
     stack: str,
+    include_unrelated_roles_dir: bool = False,
 ) -> Path:
     repo.mkdir(parents=True, exist_ok=True)
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Synthetic Owner")
     _git(repo, "config", "user.email", "owner@example.invalid")
+
+    if include_unrelated_roles_dir:
+        # Simulate an ordinary user project that already has its own unrelated `roles/` folder.
+        unrelated = repo / "roles"
+        unrelated.mkdir(parents=True, exist_ok=True)
+        (unrelated / "rbac.py").write_bytes(b"ROLES = ('admin', 'operator')\n")
 
     project_dir = repo / pid
     project_dir.mkdir(parents=True, exist_ok=True)
@@ -131,20 +158,55 @@ def _bind_synthetic_spec_vault(root: Path) -> Path:
     return vault
 
 
+def test_installed_role_cli_works_and_unrelated_roles_dir_does_not_shadow_bundled(
+    isolated_env: Path,
+) -> None:
+    """Installed wheel must expose bundled roles and ignore unrelated user `roles/` directories."""
+    bundled = _require_bundled_roles()
+    assert sorted(p.name for p in bundled.iterdir() if p.is_dir() and p.name != "shared") == EXPECTED_ROLES
+
+    runner = CliRunner()
+    for folder_name, setup_roles in (
+        ("empty-user-folder", False),
+        ("user-folder-with-empty-roles", True),
+    ):
+        workspace = isolated_env / folder_name
+        workspace.mkdir()
+        if setup_roles:
+            (workspace / "roles").mkdir()
+        before = sorted(p.relative_to(workspace).as_posix() for p in workspace.rglob("*"))
+
+        listed = runner.invoke(cli, ["-w", str(workspace), "role", "list"])
+        assert listed.exit_code == 0, listed.output
+        assert listed.output.strip().splitlines() == EXPECTED_ROLES
+
+        checked = runner.invoke(cli, ["-w", str(workspace), "role", "check", "--json"])
+        assert checked.exit_code == 0, checked.output
+        payload = json.loads(checked.output)
+        assert payload["ok"] is True
+        assert payload["roles"] == EXPECTED_ROLES
+        assert payload["findings"] == []
+
+        after = sorted(p.relative_to(workspace).as_posix() for p in workspace.rglob("*"))
+        assert after == before
+
+
 def test_installed_orient_resolves_bundled_role_and_completes_synthetic_delivery_and_acceptance(
     isolated_env: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """End-to-end installed-wheel test without source repo: orient -> read role -> deliver -> accept + missing pack."""
-    if not bundled_roles_dir().is_dir():
-        pytest.skip("Requires built wheel with auto_pm/bundled_roles packaged.")
+    """End-to-end installed-wheel test without source repo:
+    unrelated `roles/` does not shadow bundled roles; orient -> read role -> missing/mismatched pack checks
+    -> isolated claim/submit -> owner accept on the same work order.
+    """
+    bundled = _require_bundled_roles()
 
     runner = CliRunner()
     pin = "RoleOrientPin01"
     pid = "SW-2099-951"
     req_id = "REQ-ROLE-PY-001"
     repo = isolated_env / "user-python-project"
-    _init_registered_project(repo, pid=pid, pin=pin, stack="python")
+    _init_registered_project(repo, pid=pid, pin=pin, stack="python", include_unrelated_roles_dir=True)
     _bind_synthetic_spec_vault(isolated_env)
 
     ContinuityStore(repo).initialize("2026-12-07T00:00:00Z", "synthetic")
@@ -226,7 +288,8 @@ def test_installed_orient_resolves_bundled_role_and_completes_synthetic_delivery
             monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
             monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
 
-    # 1. Agent runs real handoff entry `agent desk orient` using the original request_id.
+    # 1. Even though repo already has an unrelated `roles/rbac.py`, orient resolves the bundled role pack!
+    assert (repo / "roles" / "rbac.py").is_file()
     oriented = invoke_desk("orient")
     assert oriented["next_action"] == "CLAIM"
     assert oriented["specifications"][0]["spec_id"] == "PY-101"
@@ -244,15 +307,16 @@ def test_installed_orient_resolves_bundled_role_and_completes_synthetic_delivery
     skill_path = Path(role["skill_path"])
     manifest_path = Path(role["manifest_path"])
     assert skill_path.is_file() and manifest_path.is_file()
+    assert skill_path.resolve().is_relative_to(bundled.resolve())
     assert "fullstack-engineer" in skill_path.read_text(encoding="utf-8")
     assert json.loads(manifest_path.read_text(encoding="utf-8"))["id"] == "fullstack-engineer"
-    # Bundled roles must stay separate from the user's repo (never copied into user project).
-    assert not (repo / "roles").exists()
+    # Bundled roles must never be copied into the user's project directory.
+    assert not (repo / "roles" / "fullstack-engineer").exists()
     assert not (repo / pid / "roles").exists()
 
     # 2. Missing-pack negative verification on the EXACT SAME work order!
     incomplete_roles = isolated_env / "bundled-missing-fullstack"
-    shutil.copytree(bundled_roles_dir(), incomplete_roles)
+    shutil.copytree(bundled, incomplete_roles)
     shutil.rmtree(incomplete_roles / "fullstack-engineer")
     with monkeypatch.context() as missing_ctx:
         missing_ctx.setattr(role_pack_module, "bundled_roles_dir", lambda: incomplete_roles)
@@ -268,7 +332,25 @@ def test_installed_orient_resolves_bundled_role_and_completes_synthetic_delivery
     assert missing_orient["scope_paths"] == [f"{pid}/app.py", f"{pid}/test_app.py"]
     assert missing_orient["next_action"] == "CLAIM"
 
-    # 3. Complete real isolated claim -> edit -> submit (independent QC) -> owner accept on the same order.
+    # 3. Mismatched SKILL.md front matter vs role.json (RP-004) must NOT report `resolved`!
+    mismatched_roles = isolated_env / "bundled-mismatched-skill"
+    shutil.copytree(bundled, mismatched_roles)
+    (mismatched_roles / "fullstack-engineer" / "SKILL.md").write_bytes(
+        b"---\nname: wrong-role-id\ndescription: mismatched skill\n---\n# Wrong\n"
+    )
+    with monkeypatch.context() as mismatch_ctx:
+        mismatch_ctx.setattr(role_pack_module, "bundled_roles_dir", lambda: mismatched_roles)
+        mismatched_orient = invoke_desk("orient")
+    mismatched_role = mismatched_orient["role"]
+    assert mismatched_role["status"] == "invalid_pack"
+    assert mismatched_role["role_id"] == "fullstack-engineer"
+    assert mismatched_role["skill_path"] == ""
+    assert mismatched_role["advisory_only"] is True
+    assert "SKILL.md" in mismatched_role["reason"] and "wrong-role-id" in mismatched_role["reason"]
+    assert mismatched_orient["mission_id"] == approved.mission_id
+    assert mismatched_orient["next_action"] == "CLAIM"
+
+    # 4. Complete real isolated claim -> edit -> submit (independent QC) -> owner accept on the same order.
     claimed = invoke_desk("claim")
     station = Path(claimed["workstation"])
     (station / pid / "app.py").write_bytes(b"VALUE = 2\n")
