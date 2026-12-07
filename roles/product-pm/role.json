@@ -1,0 +1,44 @@
+{
+  "schema_version": "role-pack.v1",
+  "id": "product-pm",
+  "title": "产品型项目经理",
+  "kind": "governance",
+  "legacy_names": [],
+  "required_specs": [],
+  "allowed_commands": [
+    "auto-pm pm today",
+    "auto-pm pm inbox note",
+    "auto-pm pm inbox list",
+    "auto-pm pm inbox add",
+    "auto-pm pm plan",
+    "auto-pm pm pending",
+    "auto-pm pm missions",
+    "auto-pm pm orient",
+    "auto-pm project list",
+    "auto-pm spec vault show",
+    "auto-pm role check"
+  ],
+  "gates": [
+    "auto-pm role check"
+  ],
+  "receipt_fields": [
+    "project_id",
+    "request_id",
+    "plan_hash",
+    "scope_paths",
+    "risks",
+    "next_user_decision"
+  ],
+  "owned_paths_patterns": [
+    "docs/**",
+    "AGENTS.md",
+    "roles/**"
+  ],
+  "enforcement": {
+    "requires_owner_approval_before_execution": true,
+    "may_self_approve": false
+  },
+  "legacy": {
+    "retired": true
+  }
+}

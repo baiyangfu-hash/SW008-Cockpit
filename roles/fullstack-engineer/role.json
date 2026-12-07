@@ -1,0 +1,42 @@
+{
+  "schema_version": "role-pack.v1",
+  "id": "fullstack-engineer",
+  "title": "Python 与桌面全栈执行工程师",
+  "kind": "execution",
+  "legacy_names": [],
+  "required_specs": [],
+  "allowed_commands": [
+    "auto-pm agent desk orient",
+    "auto-pm agent desk claim",
+    "auto-pm agent desk submit",
+    "auto-pm python check",
+    "pytest",
+    "ruff check",
+    "mypy"
+  ],
+  "gates": [
+    "pytest",
+    "ruff check --no-cache",
+    "mypy --no-incremental"
+  ],
+  "receipt_fields": [
+    "project_id",
+    "request_id",
+    "run_id",
+    "changed_files",
+    "quality_gate_results",
+    "rollback_plan"
+  ],
+  "owned_paths_patterns": [
+    "auto_pm/**/*.py",
+    "auto_pm/ui/qml/**/*.qml",
+    "tests/**/*.py"
+  ],
+  "enforcement": {
+    "isolated_worktree_required": true,
+    "may_self_approve": false
+  },
+  "legacy": {
+    "retired": true
+  }
+}
