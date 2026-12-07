@@ -223,6 +223,29 @@ Item {
                 Layout.fillWidth: true
             }
 
+            Components.BossAttentionStrip {
+                Layout.fillWidth: true
+                cards: root.cards
+                pendingCards: root.pendingCards
+                dailyQueue: root.dailyQueue
+                boards: root.boards
+                selectedProjectId: root.selectedProjectId
+                approveBusyByRequest: root.approveBusyByRequest
+                startBusyByMission: root.startBusyByMission
+                onAcceptRequested: function(missionId, pinRequired) {
+                    root.acceptanceConfirmed(missionId, pinRequired)
+                }
+                onApproveScopeRequested: function(requestId, planHash, pinRequired) {
+                    root.requestScopeApproval(requestId, planHash, pinRequired)
+                }
+                onConfirmTriageRequested: function(projectId, itemId, ticketHash) {
+                    root.dailyDecisionRequested(projectId, itemId, ticketHash, false)
+                }
+                onFocusRequested: function(choice) {
+                    root.focusRequested(choice)
+                }
+            }
+
             GroupBox {
                 title: "提出一件事"
                 Layout.fillWidth: true
