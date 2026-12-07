@@ -218,6 +218,13 @@ internal static class TrialDesktop
                 for (int i = 0; i < 8; ++i)
                 {
                     var title = "Viewport fixture item " + i;
+                    // These plain clones have no declared stack. Supply the domain
+                    // in the real form for each new item (the form resets on success).
+                    var options = (TogglePattern)Control(root, "dailyOptions").GetCurrentPattern(TogglePattern.Pattern);
+                    if (options.Current.ToggleState != ToggleState.On) options.Toggle();
+                    Named(root, "技术域");
+                    var domainField = Elements(root).Single(e => e.Current.AutomationId.EndsWith(".dailyDomain"));
+                    Type(window, domainField, "SCPT");
                     Type(window, Control(root, "planningObjective"), title);
                     Press(window, Control(root, "submitDailyNote"));
                     var deadline = DateTime.UtcNow.AddSeconds(8);
