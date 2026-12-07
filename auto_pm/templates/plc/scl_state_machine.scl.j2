@@ -1,0 +1,161 @@
+// ==============================================================================
+// 模块名称: {{ fb_number }}_{{ fb_name }}_{{ station_name }}
+// 遵守规范: Siemens S7-1200/1500 SCL 编程规范 (IEC 61131-3)
+// 自动生成: 离线工艺矩阵 SCL 代码生成器
+// 注意事项: 本文件为离线生成起步样例，非经现场/TIA 实测认证的设备安全逻辑；
+//          上线前须由电气工程师在目标 PLC/TIA 环境中核对实际调用周期 (dCycleMs)、
+//          执行编译、联锁验证与独立硬件安全回路测试。
+// 生成时间: {{ generated_at }}
+// ==============================================================================
+
+FUNCTION_BLOCK "{{ fb_number }}_{{ fb_name }}_{{ station_name }}"
+{ S7_Optimized_Block := 'TRUE' }
+VERSION : 1.0
+
+VAR_IN_OUT
+    io_stStation : ST_{{ station_name }}; // 工站全局结构体交互 (结构体整块传递)
+END_VAR
+
+VAR
+    s_iStep          : DINT := 0;      // 内部当前状态机步序
+    s_bRunning       : BOOL := FALSE;  // 运行中状态
+    s_bDone          : BOOL := FALSE;  // 本周期动作完成脉冲
+    s_bAlarm         : BOOL := FALSE;  // 站级异常报警标志
+    s_iAlarmCode     : DINT := 0;      // 异常报警代码
+    s_dStepTimer     : DINT := 0;      // 工步计时累加器 (ms, 需传入与 OB 周期一致的 dCycleMs)
+    s_dDebounceTimer : DINT := 0;      // 光电消抖计时器 (ms)
+END_VAR
+
+VAR_TEMP
+    t_bAutoEnable    : BOOL;
+    t_bReset         : BOOL;
+    t_bInPos         : BOOL;
+    t_bWorkPos       : BOOL;
+    t_bCylRetracted  : BOOL;
+    t_bCylExtended   : BOOL;
+    t_dCycleMs       : DINT;
+    t_dCylTimeout    : DINT;
+    t_dProcessTime   : DINT;
+END_VAR
+
+CONST
+    STEP_IDLE        : DINT := 0;      // 0: 准备/待命状态
+    STEP_FAULT       : DINT := 99;     // 99: 故障保护状态
+END_CONST
+
+BEGIN
+    // --------------------------------------------------------------------------
+    // 1. 结构体解包至局部临时变量
+    // --------------------------------------------------------------------------
+    t_bAutoEnable   := io_stStation.stControl.bAutoEnable;
+    t_bReset        := io_stStation.stControl.bReset;
+    t_bInPos        := io_stStation.stSensors.bInPosSensor;
+    t_bWorkPos      := io_stStation.stSensors.bWorkPosSensor;
+    t_bCylRetracted := io_stStation.stSensors.bCylRetracted;
+    t_bCylExtended  := io_stStation.stSensors.bCylExtended;
+
+    t_dCycleMs      := io_stStation.stConfig.dCycleMs;
+    IF t_dCycleMs <= 0 THEN
+        t_dCycleMs := 10; // 默认按 10ms 周期占位，实机接入前须配置为实际 OB 调用周期
+    END_IF;
+
+    t_dCylTimeout   := io_stStation.stConfig.dCylTimeoutMs;
+    IF t_dCylTimeout <= 0 THEN
+        t_dCylTimeout := 5000;
+    END_IF;
+
+    t_dProcessTime  := io_stStation.stConfig.dProcessTimeMs;
+    IF t_dProcessTime <= 0 THEN
+        t_dProcessTime := 2000;
+    END_IF;
+
+    // --------------------------------------------------------------------------
+    // 2. 故障复位检查
+    // --------------------------------------------------------------------------
+    IF t_bReset THEN
+        s_bAlarm := FALSE;
+        s_iAlarmCode := 0;
+        IF s_iStep <> STEP_IDLE AND NOT t_bAutoEnable THEN
+            s_iStep := STEP_IDLE;
+        END_IF;
+    END_IF;
+
+    // --------------------------------------------------------------------------
+    // 3. 核心状态机逻辑 (按工艺矩阵展开)
+    // --------------------------------------------------------------------------
+    IF t_bAutoEnable AND NOT s_bAlarm THEN
+        s_bRunning := TRUE;
+
+        CASE s_iStep OF
+            STEP_IDLE: // 0: 待命准备状态
+                s_bDone := FALSE;
+                s_dStepTimer := 0;
+                IF t_bAutoEnable THEN
+                    s_iStep := 10;
+                END_IF;
+
+            {% for step in steps %}
+            {{ step.step_id }}: // {{ step.name }}
+                s_dStepTimer := s_dStepTimer + t_dCycleMs;
+                // 动作输出
+                {% for act in step.actions %}
+                {{ act }};
+                {% endfor %}
+
+                // 转移条件判定
+                IF {{ step.trigger }} THEN
+                    {% if step.interlock %}
+                    IF {{ step.interlock }} THEN
+                        s_iStep := {{ step.next_step }};
+                        s_dStepTimer := 0;
+                    ELSE
+                        s_bAlarm := TRUE;
+                        s_iAlarmCode := {{ step.step_id }}01; // 联锁违规报警
+                        s_iStep := STEP_FAULT;
+                    END_IF;
+                    {% else %}
+                    s_iStep := {{ step.next_step }};
+                    s_dStepTimer := 0;
+                    {% endif %}
+                ELSIF s_dStepTimer > {% if step.timeout_ms > 0 %}{{ step.timeout_ms }}{% else %}t_dCylTimeout{% endif %} THEN
+                    s_bAlarm := TRUE;
+                    s_iAlarmCode := {{ step.step_id }}02; // 超时报警
+                    s_iStep := STEP_FAULT;
+                END_IF;
+
+            {% endfor %}
+
+            STEP_FAULT: // 99: 故障保护状态
+                s_bRunning := FALSE;
+                s_bAlarm := TRUE;
+
+            ELSE // 防死锁兜底分支
+                s_bAlarm := TRUE;
+                s_iAlarmCode := 9999;
+                s_iStep := STEP_IDLE;
+                s_dStepTimer := 0;
+        END_CASE;
+    END_IF;
+
+    // --------------------------------------------------------------------------
+    // 4. 故障或未使能时的同周期样例输出复位 (置于状态机后，避免故障首周期滞后；
+    //    仅作软件样例逻辑，不可替代硬件安全回路与独立安全继电器)
+    // --------------------------------------------------------------------------
+    IF NOT t_bAutoEnable OR s_bAlarm THEN
+        s_bRunning := FALSE;
+        s_bDone := FALSE;
+        io_stStation.stActuators.bMotorFwd   := FALSE;
+        io_stStation.stActuators.bCylExtend  := FALSE;
+        io_stStation.stActuators.bCylRetract := TRUE;
+    END_IF;
+
+    // --------------------------------------------------------------------------
+    // 5. 统一末尾状态封包回写
+    // --------------------------------------------------------------------------
+    io_stStation.stStatus.iStep      := s_iStep;
+    io_stStation.stStatus.bRunning   := s_bRunning;
+    io_stStation.stStatus.bDone      := s_bDone;
+    io_stStation.stStatus.bAlarm     := s_bAlarm;
+    io_stStation.stStatus.iAlarmCode := s_iAlarmCode;
+
+END_FUNCTION_BLOCK

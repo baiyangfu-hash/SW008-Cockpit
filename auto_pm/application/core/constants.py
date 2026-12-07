@@ -49,6 +49,15 @@ DEFAULT_PLC_MODE: Final[str] = "standard-project"
 #: 默认模板名（技术栈未知时使用）
 DEFAULT_TEMPLATE_NAME: Final[str] = "unknown"
 
+#: 内置通用 PLC 起步模板（plc-starter）仅包含 Siemens SCL 样例，仅允许该品牌回退
+SIEMENS_PLC_STARTER_VENDORS: Final[frozenset[str]] = frozenset({"siemens", "西门子"})
+
+
+def is_siemens_plc_vendor(plc_vendor: str = "") -> bool:
+    """判断 PLC 品牌是否适用内置 Siemens SCL 起步模板（未指定时默认 Siemens）。"""
+    normalized = plc_vendor.strip().lower()
+    return not normalized or normalized in SIEMENS_PLC_STARTER_VENDORS
+
 
 def get_plc_template_name(mode: str = DEFAULT_PLC_MODE) -> str:
     """根据 PLC 项目模式获取模板名
@@ -62,21 +71,38 @@ def get_plc_template_name(mode: str = DEFAULT_PLC_MODE) -> str:
     return PLC_MODE_TEMPLATE_MAP.get(mode, PLC_MODE_TEMPLATE_MAP[DEFAULT_PLC_MODE])
 
 
-def get_template_name(stack: str, mode: str = "", *, available: Collection[str] = ()) -> str:
+def get_template_name(
+    stack: str,
+    mode: str = "",
+    *,
+    available: Collection[str] = (),
+    plc_vendor: str = "",
+) -> str:
     """根据技术栈获取模板名
 
     Args:
         stack: 技术栈标识 (plc/python/unknown)
         mode: PLC 项目模式（仅 stack=="plc" 时有效）
+        available: 已安装的模板名称集合
+        plc_vendor: PLC 品牌（非 Siemens 品牌不会回退到内置 Siemens SCL 起步模板）
 
     Returns:
         模板名，未知技术栈返回 DEFAULT_TEMPLATE_NAME
     """
     if stack == "plc" and mode:
-        return get_plc_template_name(mode)
-    name = STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
+        name = get_plc_template_name(mode)
+    else:
+        name = STACK_TEMPLATE_MAP.get(stack, DEFAULT_TEMPLATE_NAME)
     if stack == "python" and name not in available and "python-starter" in available:
         return "python-starter"
+    if (
+        stack == "plc"
+        and mode in ("", DEFAULT_PLC_MODE)
+        and is_siemens_plc_vendor(plc_vendor)
+        and name not in available
+        and "plc-starter" in available
+    ):
+        return "plc-starter"
     return name
 
 

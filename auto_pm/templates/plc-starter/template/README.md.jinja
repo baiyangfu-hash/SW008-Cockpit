@@ -1,0 +1,16 @@
+# {{ project_id }} {{ project_name }}
+
+{{ description }}
+
+- 技术栈：`plc`（内置 Siemens SCL 起步骨架 `plc-starter`，非完整专标模板）
+- 目标平台：{{ plc_vendor }} / {{ plc_model }}
+- 初始工位：{{ station_instances | join(', ') }}
+- 初始版本：{{ version }}
+
+> 注意：本骨架仅提供离线起步文件样例，未经过目标 PLC/TIA Portal 现场编译或设备安全认证；上线前须由电气工程师在目标工程中完成编译、联锁与安全回路验证。
+
+## 目录说明
+
+- `02_PLC程序/工程资产/io_points.csv`：通用 7 列 I/O 点表样例（可用 `auto-pm vartable parse` 校验）
+- `02_PLC程序/PLC_ST/05_公共报警/ST_2001_CommonAlarm.scl`：通用站级报警汇总 UDT 样例
+- `02_PLC程序/PLC_ST/06_公共函数/FC_4001_ScaleAnalog.scl`：Siemens SCL 纯函数模拟量换算样例
