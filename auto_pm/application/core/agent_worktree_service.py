@@ -137,6 +137,7 @@ RUN_PLAN_NAME = re.compile(r"^run-plan-[0-9a-f]{16}$")
 TERMINAL_RUN_STATES = frozenset({"SUCCEEDED", "FAILED", "CANCELLED"})
 MAIN_REF = "refs/remotes/origin/main"
 LOCAL_MAIN_REF = "refs/heads/main"
+_FETCH_TIMEOUT_SECONDS = 10.0
 _STATIONS_LOCK_SECONDS = 60.0  # 等别的对话开/收工位的最长时间
 # WS-001 / problem pool item 33 rule 4: at most this many directories under ``.auto-pm/worktrees`` at one time.
 # Counted by directory, not by roster: the unregistered shells and ``m3-*`` leftovers are exactly what piles up.
@@ -447,6 +448,7 @@ class Station:
     )
     broken: str = ""  # why this directory is no longer a usable work tree (empty: it is one)
     idle_seconds: int | None = None  # since the last commit / branch switch / opening; None: could not be read
+    fetch_warning: str = ""  # non-empty when default auto fetch degraded to a verifiable local baseline
 
     @property
     def agent(self) -> str:
@@ -674,11 +676,16 @@ class AgentWorktreeService:
         do_fetch = fetch and not self._github_off()
         self._make_room(fetch=do_fetch)
         self._require_room_for_a_station()
+        fetch_warning = ""
         if do_fetch:
-            fetched = self._git("fetch", "origin", "main")
-            if fetched.returncode != 0:
-                raise AgentWorktreeError(
-                    f"`git fetch origin main` 失败：{_detail(fetched)}；断网时可加 --no-fetch，用本机现有的 main / origin/main"
+            fetched_ok, fetch_detail = self._fetch_bounded("fetch", "origin", "main")
+            if not fetched_ok:
+                if not (self._ref_exists(LOCAL_MAIN_REF) or self._ref_exists(MAIN_REF)):
+                    raise AgentWorktreeError(
+                        f"`git fetch origin main` 失败：{fetch_detail}；且本机既没有 main 也没有 origin/main，无法确认起点"
+                    )
+                fetch_warning = (
+                    f"远端同步失败（{fetch_detail}），已按本机已有可核对基线继续开本地工位（未同步远端、未核验远端门禁）"
                 )
         base_ref = self._open_base_ref()
         if self._git("check-ref-format", "--branch", branch).returncode != 0:
@@ -698,9 +705,10 @@ class AgentWorktreeService:
             raise AgentWorktreeError(f"建工位失败：{_detail(added)}")
         self._record_borrow(agent, branch)
         self._write_holder_note(agent)
-        return self._inspect(
+        station = self._inspect(
             path, registered=True, branch=branch, head=self._out("rev-parse", base_ref)
         )
+        return replace(station, fetch_warning=fetch_warning) if fetch_warning else station
 
     # ── borrowing (D-58) ─────────────────────────────────────────────
 
@@ -1861,10 +1869,29 @@ class AgentWorktreeService:
             if track == "[gone]"
         ]
 
-    def _fetch_prune(self) -> str:
-        fetched = self._git("fetch", "--prune", "origin")
+    def _fetch_bounded(self, *args: str) -> tuple[bool, str]:
+        """Run a short-bounded non-interactive git fetch so an unreachable GitHub remote cannot stall local work."""
+        env = {**clean_git_environment(), "GIT_TERMINAL_PROMPT": "0"}
+        try:
+            fetched = run_git_bounded_text(
+                ["git", "-C", str(self._root), *args],
+                default_timeout=_FETCH_TIMEOUT_SECONDS,
+                error_cls=AgentWorktreeError,
+                where=self._root,
+                capture_output=True,
+                check=False,
+                env=env,
+            )
+        except AgentWorktreeError as error:
+            return False, str(error)
         if fetched.returncode != 0:
-            return f"联网核对失败（{_detail(fetched)}），按本机已知的远程分支判断"
+            return False, _detail(fetched)
+        return True, ""
+
+    def _fetch_prune(self) -> str:
+        ok, detail = self._fetch_bounded("fetch", "--prune", "origin")
+        if not ok:
+            return f"联网核对失败（{detail}），按本机已知的远程分支判断（未核验远端状态）"
         return ""
 
     def _github_off(self) -> bool:

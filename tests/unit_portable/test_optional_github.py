@@ -18,7 +18,11 @@ from click.testing import CliRunner
 import auto_pm
 from auto_pm.application.core import github_integration as integration
 from auto_pm.application.core import release_ship
-from auto_pm.application.core.agent_worktree_service import AgentWorktreeService
+from auto_pm.application.core.agent_worktree_service import (
+    AgentWorktreeError,
+    AgentWorktreeService,
+    StationRefusedError,
+)
 from auto_pm.application.core.gate_task_service import GateCandidate, GitHubGateExecutor
 from auto_pm.infrastructure.gate_task_store import GateAttempt
 from auto_pm.ui.cli.__main__ import cli
@@ -383,6 +387,98 @@ def test_fault_b_machine_completely_offline(
     assert ship_report.gate["state"] != "pass"
     assert ship_report.can_switch is False
     assert ship_report.deployed is False
+
+
+def test_fault_a_default_worktree_open_degrades_to_local_baseline_without_manual_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P1 regression: in default auto mode (configured GitHub origin, NO manual offline, NO --no-fetch),
+    an unreachable or timed-out GitHub fetch degrades boundedly to a verifiable local baseline while
+    still refusing diverged or missing local baselines.
+    """
+    config = tmp_path / "config" / ".auto-pm-workspace"
+    monkeypatch.setattr(integration, "get_config_file_path", lambda: str(config))
+    repo = _init_git_repo(tmp_path / "auto-worktree", origin="https://github.com/example/synthetic.git")
+    (repo / ".copier-answers.yml").write_text(
+        json.dumps(
+            {"project_id": "SW-2099-904", "project_name": "Synthetic", "stack": "python", "business_line": "SW"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    reg = repo / "SYS-2026-001_WorkspaceGovernance" / "workspace_registry.json"
+    reg.parent.mkdir(parents=True)
+    reg.write_text(
+        json.dumps(
+            {
+                "schema_version": "workspace-registry.v1",
+                "projects": [{"project_id": "SW-2099-904", "project_root": ".", "development_root": "."}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "register project for worktree open")
+
+    # Confirm default auto mode: no explicit preference file, GitHub origin enabled.
+    assert integration.github_preference(repo) is None
+    assert integration.github_enabled(repo) is True
+
+    real_run = subprocess.run
+    seen_timeouts: list[float] = []
+
+    def fail_git_fetch(args: list[str], *pos: Any, **kwargs: Any) -> subprocess.CompletedProcess[Any]:
+        cmd = [str(part) for part in args] if isinstance(args, (list, tuple)) else [str(args)]
+        if cmd[:1] == ["git"] and "fetch" in cmd:
+            seen_timeouts.append(float(kwargs.get("timeout", 999)))
+            if len(seen_timeouts) == 1:
+                return subprocess.CompletedProcess(
+                    args, 128, "", "fatal: unable to access 'https://github.com/example/synthetic.git/': Failed to connect"
+                )
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout", 10))
+        return real_run(args, *pos, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fail_git_fetch)
+
+    # 1. Service default open (fetch=True, no manual offline) degrades on unreachable GitHub error.
+    service = AgentWorktreeService(repo, measure_size=False)
+    station_a = service.open("codex", "42")
+    assert station_a.path.is_dir()
+    assert station_a.branch == "codex/42"
+    assert "未同步远端" in station_a.fetch_warning and "未核验远端门禁" in station_a.fetch_warning
+    assert seen_timeouts and seen_timeouts[0] <= 10.0
+
+    # 2. Default CLI `worktree open` (without --no-fetch) degrades cleanly on bounded GitHub fetch timeout.
+    runner = CliRunner()
+    opened = runner.invoke(cli, ["-w", str(repo), "worktree", "open", "claude", "43"])
+    assert opened.exit_code == 0, opened.output
+    compact_out = "".join(opened.output.splitlines())
+    assert "已开工位" in compact_out
+    assert "未同步远端" in compact_out and "未核验远端门禁" in compact_out
+    assert len(seen_timeouts) >= 2 and all(t <= 10.0 for t in seen_timeouts)
+
+    # 3. Negative guard: when local main and origin/main diverge, offline degradation MUST still refuse.
+    _git(repo, "checkout", "-q", "-b", "temp-remote")
+    (repo / "remote_only.txt").write_text("remote\n", encoding="utf-8")
+    _git(repo, "add", "remote_only.txt")
+    _git(repo, "commit", "-qm", "remote commit")
+    remote_sha = real_run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    _git(repo, "update-ref", "refs/remotes/origin/main", remote_sha)
+    _git(repo, "checkout", "-q", "main")
+    (repo / "local_only.txt").write_text("local\n", encoding="utf-8")
+    _git(repo, "add", "local_only.txt")
+    _git(repo, "commit", "-qm", "local diverged commit")
+    with pytest.raises(StationRefusedError, match="已分叉"):
+        service.open("cursor", "44")
+
+    # 4. Negative guard: when neither local main nor origin/main exists, offline fetch failure MUST still refuse.
+    bare_head = _init_git_repo(tmp_path / "no-main-repo", origin="https://github.com/example/synthetic.git")
+    _git(bare_head, "branch", "-m", "main", "feature-only")
+    with pytest.raises(AgentWorktreeError, match="既没有 main 也没有 origin/main"):
+        AgentWorktreeService(bare_head, measure_size=False).open("codex", "45")
 
 
 _GUI_PROBE_SCRIPT = r"""
