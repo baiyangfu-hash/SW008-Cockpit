@@ -10,7 +10,7 @@
     "auto-pm plc check",
     "auto-pm vartable parse",
     "auto-pm prototype check",
-    "auto-pm pm today",
+    "auto-pm pm missions",
     "pytest",
     "ruff check",
     "mypy"

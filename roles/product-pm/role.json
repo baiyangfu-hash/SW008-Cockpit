@@ -6,7 +6,6 @@
   "legacy_names": [],
   "required_specs": [],
   "allowed_commands": [
-    "auto-pm pm today",
     "auto-pm pm inbox note",
     "auto-pm pm inbox list",
     "auto-pm pm inbox add",

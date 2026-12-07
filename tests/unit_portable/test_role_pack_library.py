@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import click
 import pytest
 from click.testing import CliRunner
 
@@ -61,3 +62,39 @@ def test_agents_entry_and_role_packs_contain_no_legacy_private_paths() -> None:
         text = path.read_text(encoding="utf-8")
         for token in forbidden:
             assert token not in text, f"Forbidden legacy/private token {token!r} found in {path}"
+
+
+def _cli_command_exists(tokens: list[str]) -> bool:
+    cmd: click.Command = cli
+    ctx = click.Context(cli)
+    for idx, token in enumerate(tokens):
+        if isinstance(cmd, click.Group):
+            nxt = cmd.get_command(ctx, token)
+            if nxt is None:
+                return False
+            cmd = nxt
+            ctx = click.Context(cmd, parent=ctx)
+            continue
+        remaining = tokens[idx:]
+        positional = [param for param in cmd.params if isinstance(param, click.Argument)]
+        if len(remaining) != 1 or not positional:
+            return False
+        arg_type = positional[0].type
+        return isinstance(arg_type, click.Choice) and remaining[0] in arg_type.choices
+    return True
+
+
+def test_role_pack_cli_commands_exist_in_current_cli_tree() -> None:
+    root = _repo_root()
+    if root is None:
+        pytest.skip("Repository roles/ directory is not present outside source checkout.")
+
+    for role_file in sorted((root / "roles").glob("*/role.json")):
+        data = json.loads(role_file.read_text(encoding="utf-8"))
+        for field in ("allowed_commands", "gates"):
+            for entry in data.get(field, []):
+                tokens = [tok for tok in entry.split() if not tok.startswith("-")]
+                if tokens and tokens[0] == "auto-pm":
+                    assert _cli_command_exists(tokens[1:]), (
+                        f"{role_file.parent.name}.{field} references unavailable CLI command: {entry!r}"
+                    )
