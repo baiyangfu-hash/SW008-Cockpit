@@ -28,6 +28,7 @@ from auto_pm.application.core.gate_run_service import (
     sha256_file,
 )
 from auto_pm.application.core.gate_tier_policy import ALL_GATE_GROUPS, classify_gate_tier
+from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.infrastructure import memory_preflight
 from auto_pm.infrastructure.executable_lookup import find_on_path
 from auto_pm.infrastructure.gate_executors import run_command
@@ -476,8 +477,7 @@ class GitHubGateExecutor:
         return True, ""
 
     def _disabled(self) -> bool:
-        path = self.root / ".auto-pm/reports/local_merge/github_mode.json"
-        return path.is_file() and _json_file(path).get("mode") == "关"
+        return not github_enabled(self.root)
 
     def _repo(self) -> str:
         remote = git(self.root, "remote", "get-url", "origin").removesuffix(".git")
@@ -580,7 +580,7 @@ class GitHubGateExecutor:
 
     def inspect(self, attempt: GateAttempt, candidate: GateCandidate) -> Observation:
         if self._disabled():
-            return Observation(attempt.state, detail="GitHub 档位为关，保留现有执行状态")
+            return Observation(attempt.state, attempt.handle, attempt.detail)
         try:
             run = self._find(attempt, candidate)
             if run is None:

@@ -324,6 +324,7 @@ ApplicationWindow {
         planningWorkflow: root.snapshot.planning_workflow || []
         boards: root.snapshot.boards || []
         planningDraft: root.planningDraft
+        github: pmCockpitBridge.githubIntegration
         statusMessage: [root.statusMessage, root.snapshotProblem].filter(function(s) { return s !== "" }).join("\n")
         actionAlert: root.actionAlert
         onScopeError: function(message) {
@@ -461,7 +462,11 @@ ApplicationWindow {
         onCloseRequested: opened = false
     }
 
-    Component.onCompleted: pmCockpitBridge.startSnapshotRefresh()
+    Component.onCompleted: {
+        pmCockpitBridge.startSnapshotRefresh()
+        if (pmCockpitBridge.githubIntegration)
+            pmCockpitBridge.githubIntegration.refresh()
+    }
     onClosing: function(close) {
         if (root.closesBridgeOnDestruction)
             pmCockpitBridge.beginShutdown()

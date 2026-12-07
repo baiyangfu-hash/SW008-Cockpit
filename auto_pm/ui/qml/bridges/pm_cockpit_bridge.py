@@ -11,7 +11,7 @@ from typing import Any, cast
 from uuid import uuid4
 
 from pydantic import ValidationError
-from PySide6.QtCore import QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import Property, QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
@@ -39,6 +39,7 @@ from auto_pm.contracts.pm_facade import PmIntent
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_window import StudioWindowSession
 from auto_pm.ui.agent_handoff import installed_cli_argv
+from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
 
 log = logging.getLogger(__name__)
 
@@ -215,6 +216,7 @@ class PmCockpitBridge(QObject):
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
         self._studio_root = Path(control_root or workspace_root)
+        self._github = GithubIntegrationBridge(str(self._studio_root), self)
         self._window_session: StudioWindowSession | None = None
         self._cli_argv = installed_cli_argv(workspace_root, control_root or workspace_root)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
@@ -258,6 +260,10 @@ class PmCockpitBridge(QObject):
         self._snapshot_refresh_timer.setInterval(snapshot_interval_ms)
         self._snapshot_refresh_timer.timeout.connect(self.requestSnapshot)
         self.destroyed.connect(self._disable_snapshot_delivery)
+
+    @Property(QObject, constant=True)
+    def githubIntegration(self) -> QObject:
+        return self._github
 
     def open_studio_window(self) -> None:
         """Bind only a successfully loaded daily window in a registered workspace."""
@@ -362,6 +368,7 @@ class PmCockpitBridge(QObject):
     def beginShutdown(self) -> None:
         """Seal the cockpit for good: no new work from any entry and no start again; never waits, never deletes anything, safe to repeat."""
         self._closing = True
+        self._github.close()
         self._disable_snapshot_delivery()
         window = self._window_session
         if window is not None:
@@ -805,6 +812,7 @@ class PmCockpitBridge(QObject):
 
     def shutdown(self, timeout_ms: int = 60_000) -> bool:
         """Refuse new work, then wait (bounded) for the tasks already running; never touches the shared pool."""
+        deadline = time.monotonic() + timeout_ms / 1000
         self.beginShutdown()
         if self._owns_thread_pool:
             # A runnable publishes its result before Qt returns from its native
@@ -812,11 +820,15 @@ class PmCockpitBridge(QObject):
             if not self._thread_pool.waitForDone(timeout_ms):
                 return False
         else:
-            deadline = time.monotonic() + timeout_ms / 1000
             while self.pending_tasks():
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(0.02)
+        # Reap the cancelled optional GitHub probe child without blocking normal local operations.
+        while self._github.pending():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
         self._disable_snapshot_delivery()
         return True
 

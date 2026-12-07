@@ -19,6 +19,7 @@ from auto_pm.app_context import AppContext
 from auto_pm.application.core import release_deploy_check as check
 from auto_pm.application.core import release_ops as ops
 from auto_pm.application.core import release_wiring as wiring
+from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.application.core.memory_gate_arming import arm_for_heavy_job
 from auto_pm.application.core.release_deploy import DeployError
 from auto_pm.application.core.release_ledger import LedgerError
@@ -135,7 +136,11 @@ def release_ship(ctx: click.Context, commit: str, check_only: bool, confirm_ref:
         arm_for_heavy_job("deploy-gate")
     root = _root(ctx)
     report = ship_mod.ship(
-        root, commit, github=ship_mod.GhCli(root), confirm_ref="" if check_only else confirm_ref.strip(), approver=approver,
+        root,
+        commit,
+        github=ship_mod.GhCli(root) if github_enabled(root) else None,
+        confirm_ref="" if check_only else confirm_ref.strip(),
+        approver=approver,
     )
     data = report.to_dict()
     if as_json:
