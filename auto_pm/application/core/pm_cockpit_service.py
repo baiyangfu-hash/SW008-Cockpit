@@ -226,6 +226,82 @@ class PmCockpitService:
             notices=tuple(dict.fromkeys(notices)),
         )
 
+    def _project_workstation(
+        self,
+        mission: Mission,
+        facts: _ProjectFacts,
+        *,
+        currency: PmCockpitEvidenceCurrency | None = None,
+    ) -> tuple[str, str, str, str, str]:
+        """Authoritatively project workstation visibility from persisted Run + ExecutionIntent.
+
+        Never infers project or workstation ownership from branch names.
+        """
+        providers = mission.authority.routing.allowed_providers
+        work = self._primary_work(mission, facts.works)
+        runs: tuple[RunItem, ...] = (
+            facts.runs_by_work.get(work.work_id, ()) if work is not None else ()
+        )
+        active_runs = [
+            item
+            for item in runs
+            if item.state not in (RunState.CANCELLED,)
+        ]
+        latest_run: RunItem | None = active_runs[-1] if active_runs else (runs[-1] if runs else None)
+        intent = (
+            self._store.get_execution_intent("desk:" + mission.mission_id)
+            if self._store.db_path.is_file()
+            else None
+        )
+
+        run_id = (
+            latest_run.run_id
+            if latest_run is not None
+            else (intent.receipt.run_id if intent is not None else "")
+        )
+        workstation_path = (
+            latest_run.worktree_path
+            if latest_run is not None and latest_run.worktree_path
+            else (intent.receipt.worktree_path if intent is not None else "")
+        )
+        workstation_branch = intent.receipt.branch_name if intent is not None else ""
+        workstation_owner = (
+            intent.receipt.owner_id
+            if intent is not None
+            else (
+                f"{latest_run.adapter}:{latest_run.executor_id}"
+                if latest_run is not None
+                else ""
+            )
+        )
+
+        if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):
+            ws_status = "已人工签收"
+        elif mission.state is MissionState.ACCEPTANCE_PENDING:
+            if currency is PmCockpitEvidenceCurrency.CURRENT:
+                ws_status = "品控已通过，待人工签收"
+            else:
+                ws_status = "已交件，待品控复核"
+        elif mission.state is MissionState.ACTIVE:
+            if latest_run is not None and latest_run.state in (RunState.FAILED, RunState.BLOCKED):
+                ws_status = "已交件，独立品控阻塞"
+            elif latest_run is not None or intent is not None:
+                ws_status = "工位已开"
+            elif providers:
+                ws_status = "待领单"
+            else:
+                ws_status = "待启动工位"
+        elif mission.state is MissionState.AWAITING_APPROVAL and providers:
+            ws_status = "待领单"
+        elif mission.state is MissionState.BLOCKED:
+            ws_status = "工位阻塞，待决策"
+        elif mission.state is MissionState.PARKED:
+            ws_status = "工位已搁置"
+        else:
+            ws_status = ""
+
+        return ws_status, run_id, workstation_path, workstation_branch, workstation_owner
+
     def _board(
         self,
         mapping: WorkspaceProjectMapping,
@@ -255,6 +331,7 @@ class PmCockpitService:
             acceptance_pending = False
             can_accept = False
             acceptance_pin_required = False
+            currency: PmCockpitEvidenceCurrency | None = None
             if providers and mission.state is MissionState.AWAITING_APPROVAL:
                 label = "已批准，待选择当前任务"
                 problem = focus_problem
@@ -283,6 +360,9 @@ class PmCockpitService:
                         can_accept = True
                         acceptance_pin_required = proof.status == "PIN_REQUIRED"
                         note = "本人输入口令，确认最终验收" if acceptance_pin_required else "确认最终验收"
+            ws_status, run_id, ws_path, ws_branch, ws_owner = self._project_workstation(
+                mission, facts, currency=currency
+            )
             return PmCockpitBoardCard(
                 mission_id=mission.mission_id,
                 version=mission.version,
@@ -293,6 +373,11 @@ class PmCockpitService:
                 acceptance_pending=acceptance_pending,
                 can_accept=can_accept,
                 acceptance_pin_required=acceptance_pin_required,
+                workstation_status=ws_status,
+                run_id=run_id,
+                workstation_path=ws_path,
+                workstation_branch=ws_branch,
+                workstation_owner=ws_owner,
             )
 
         parked = []
@@ -305,6 +390,9 @@ class PmCockpitService:
             )
             if stale:
                 note += f"；已搁着超过 {PARKED_STALE_DAYS} 天，请决定拿回还是作废"
+            ws_status, run_id, ws_path, ws_branch, ws_owner = self._project_workstation(
+                item.mission, facts
+            )
             parked.append(
                 PmCockpitBoardCard(
                     mission_id=item.mission.mission_id,
@@ -312,6 +400,11 @@ class PmCockpitService:
                     state_label=self._milestone(item.mission),
                     note=note,
                     stale=stale,
+                    workstation_status=ws_status,
+                    run_id=run_id,
+                    workstation_path=ws_path,
+                    workstation_branch=ws_branch,
+                    workstation_owner=ws_owner,
                 )
             )
         shown_closed = board.closed[:_BOARD_CLOSED_SHOWN]

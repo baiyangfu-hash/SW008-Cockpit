@@ -129,6 +129,39 @@ Rectangle {
                                     Layout.fillWidth: true
                                 }
                                 Text {
+                                    objectName: "boardCardWorkstationStatus"
+                                    visible: !!modelData.workstation_status
+                                    text: "工位状态：" + (modelData.workstation_status || "")
+                                    textFormat: Text.PlainText
+                                    Accessible.name: text
+                                    color: Theme.textPrimary
+                                    font.pixelSize: Theme.fontSizeXs
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    objectName: "boardCardRunId"
+                                    visible: !!modelData.run_id
+                                    text: "运行号：" + (modelData.run_id || "")
+                                    textFormat: Text.PlainText
+                                    Accessible.name: text
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Theme.fontSizeXs
+                                    wrapMode: Text.WrapAnywhere
+                                    Layout.fillWidth: true
+                                }
+                                Text {
+                                    objectName: "boardCardWorkstationPath"
+                                    visible: !!modelData.workstation_path
+                                    text: "隔离工位：" + (modelData.workstation_path || "")
+                                    textFormat: Text.PlainText
+                                    Accessible.name: text
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Theme.fontSizeXs
+                                    wrapMode: Text.WrapAnywhere
+                                    Layout.fillWidth: true
+                                }
+                                Text {
                                     visible: !!modelData.note
                                     text: modelData.note || ""
                                     color: modelData.stale ? Theme.warning : Theme.textSecondary

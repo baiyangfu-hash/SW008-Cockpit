@@ -38,6 +38,7 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.contracts.continuity import RunItem, RunState
 from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.intake import OPEN_INTAKE_STATUSES, NoteStatus
 from auto_pm.contracts.mission import Mission, MissionState
@@ -387,12 +388,67 @@ class AgentOnboardService:
             open_items = store.list_items(project_id, OPEN_INTAKE_STATUSES)
 
             def mission_row(mission: Mission) -> dict[str, str]:
+                intent = store.get_execution_intent("desk:" + mission.mission_id)
+                runs: tuple[RunItem, ...] = (
+                    store.list_runs(mission.root_work_id, include_terminal=True)
+                    if mission.root_work_id
+                    else ()
+                )
+                non_cancelled = [item for item in runs if item.state is not RunState.CANCELLED]
+                latest_run: RunItem | None = (
+                    non_cancelled[-1] if non_cancelled else (runs[-1] if runs else None)
+                )
+                run_id = (
+                    latest_run.run_id
+                    if latest_run is not None
+                    else (intent.receipt.run_id if intent is not None else "")
+                )
+                workstation_path = (
+                    latest_run.worktree_path
+                    if latest_run is not None and latest_run.worktree_path
+                    else (intent.receipt.worktree_path if intent is not None else "")
+                )
+                workstation_branch = intent.receipt.branch_name if intent is not None else ""
+                workstation_owner = (
+                    intent.receipt.owner_id
+                    if intent is not None
+                    else (
+                        f"{latest_run.adapter}:{latest_run.executor_id}"
+                        if latest_run is not None
+                        else ""
+                    )
+                )
+                if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):
+                    ws_status = "已人工签收"
+                elif mission.state is MissionState.ACCEPTANCE_PENDING:
+                    ws_status = "品控已通过，待人工签收"
+                elif mission.state is MissionState.ACTIVE:
+                    if latest_run is not None and latest_run.state in (
+                        RunState.FAILED,
+                        RunState.BLOCKED,
+                    ):
+                        ws_status = "已交件，独立品控阻塞"
+                    elif latest_run is not None or intent is not None:
+                        ws_status = "工位已开"
+                    else:
+                        ws_status = "待领单"
+                elif mission.state is MissionState.AWAITING_APPROVAL:
+                    ws_status = "待领单"
+                elif mission.state is MissionState.PARKED:
+                    ws_status = "工位已搁置"
+                else:
+                    ws_status = "工位阻塞，待决策"
                 return {
                     "mission_id": mission.mission_id,
                     "change_id": mission.authority.change_id,
                     "title": mission.title,
                     "objective": mission.objective,
                     "state": mission.state.value,
+                    "run_id": run_id,
+                    "workstation_path": workstation_path,
+                    "workstation_branch": workstation_branch,
+                    "workstation_owner": workstation_owner,
+                    "workstation_status": ws_status,
                 }
 
             active_missions: list[dict[str, str]] = []
@@ -756,6 +812,41 @@ class AgentOnboardService:
             }
         )
 
+        resume_pointers = {
+            "pending_scope_cards": [
+                {
+                    "request_id": card["request_id"],
+                    "plan_hash": card["plan_hash"],
+                    "revision": card["revision"],
+                    "objective": card["objective"],
+                }
+                for card in orders["pending_scope_cards"]
+            ],
+            "missions": [
+                {
+                    "mission_id": m["mission_id"],
+                    "change_id": m["change_id"],
+                    "state": m["state"],
+                    "run_id": m["run_id"],
+                    "workstation_path": m["workstation_path"],
+                    "workstation_status": m["workstation_status"],
+                }
+                for m in (
+                    *orders["acceptance_pending_missions"],
+                    *orders["active_missions"],
+                    *orders["waiting_missions"],
+                )
+            ],
+            "open_notes": [
+                {"note_id": n["note_id"], "request_id": n["request_id"]}
+                for n in orders["raw_notes"]
+            ],
+            "open_triage_items": [
+                {"item_id": i["item_id"], "request_id": i["request_id"]}
+                for i in orders["triage_items"]
+            ],
+        }
+
         return {
             "schema_version": SCHEMA_VERSION,
             "read_only": True,
@@ -777,6 +868,7 @@ class AgentOnboardService:
             "next_action": next_action,
             "zero_orders": bool(orders["zero_orders"]),
             "orders": orders,
+            "resume_pointers": resume_pointers,
             "role": role_info,
             "checks": checks,
             "conflicts": conflicts,

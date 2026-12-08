@@ -223,6 +223,11 @@ class PmCockpitBoardCard(BaseModel):
     acceptance_pending: bool = False
     can_accept: bool = False
     acceptance_pin_required: bool = False
+    workstation_status: str = ""
+    run_id: str = ""
+    workstation_path: str = ""
+    workstation_branch: str = ""
+    workstation_owner: str = ""
 
 
 class PmCockpitMissionBoard(BaseModel):
