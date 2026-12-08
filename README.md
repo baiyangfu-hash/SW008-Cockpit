@@ -36,6 +36,16 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 & "$app\Scripts\python.exe" -m pip uninstall -y auto-pm
 ```
 
+## Linux 云端开发环境
+
+干净的 Linux 云工位（Python 3.12 + Git）可用仓库自带的单一入口一键建隔离虚拟环境、按锁安装依赖并执行只读自检（与 CI `quality-hygiene-gate` 共用同一份锁定依赖与检查入口；Linux 结果不替代 Windows 便携包或跨版本升级验收）：
+
+```bash
+python3 scripts/linux_dev_env.py setup --profile gui --venv .venv-linux-gui
+```
+
+无桌面且暂不安装 Qt 时可使用 `--profile cli` 轻量档。完整前提、分档锁依赖与缺库排障见 [Linux 云端开发环境指南](docs/linux-cloud-dev.md)。
+
 ## GitHub（可选）
 
 默认驾驶舱始终先打开本地工程，两种模式边界清晰：

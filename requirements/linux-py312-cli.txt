@@ -1,0 +1,15 @@
+# Locked Linux Python 3.12 CLI & static-quality development dependencies.
+# Keep exact version pins (==). GUI/Qt dependencies live in linux-py312-gui.txt.
+click==8.5.1
+copier==9.19.1
+editables==0.5
+hatchling==1.33.0
+Markdown==3.11.4
+mypy==2.4.1
+pydantic==2.14.4
+pydantic-settings==2.16.4
+pytest==9.2.0
+PyYAML==6.0.4
+rich==15.0.0
+ruff==0.16.10
+types-PyYAML==6.0.12.20261206

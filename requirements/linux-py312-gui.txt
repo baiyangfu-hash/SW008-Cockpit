@@ -1,0 +1,8 @@
+# Locked Linux Python 3.12 GUI & full quality-gate dependencies.
+# Pins the same PySide6 6.11.1 series as requirements/windows-py312.txt so
+# Linux cloud checks and CI verify Qt/QML imports and mypy stubs consistently.
+-r linux-py312-cli.txt
+PySide6==6.11.1
+PySide6-Addons==6.11.1
+PySide6-Essentials==6.11.1
+shiboken6==6.11.1
