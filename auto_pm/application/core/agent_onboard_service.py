@@ -33,6 +33,7 @@ from typing import Any, Literal
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.local_project_registration import local_registration_evidence
 from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.role_pack_service import RolePackService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
@@ -387,6 +388,25 @@ class AgentOnboardService:
             open_notes = store.list_notes(project_id, (NoteStatus.RAW,))
             open_items = store.list_items(project_id, OPEN_INTAKE_STATUSES)
 
+            def canonical_run_owner(run: RunItem) -> str:
+                executor = run.executor_id.strip()
+                if not executor:
+                    return ""
+                if ":" in executor or not run.adapter:
+                    return executor
+                return f"{run.adapter}:{executor}"
+
+            def acceptance_evidence_current(mission: Mission) -> bool:
+                try:
+                    facade = PmFacadeService(
+                        self._control_root,
+                        execution_root=self._workspace_root,
+                        store=store,
+                    )
+                    return facade.acceptance_gate_reason(mission.mission_id) == ""
+                except (PmFacadeError, ContinuityStoreError, sqlite3.Error, OSError, ValueError):
+                    return False
+
             def mission_row(mission: Mission) -> dict[str, str]:
                 raw_intent = store.get_execution_intent("desk:" + mission.mission_id)
                 runs: tuple[RunItem, ...] = (
@@ -424,20 +444,16 @@ class AgentOnboardService:
                 workstation_owner = (
                     intent.receipt.owner_id
                     if intent is not None
-                    else (
-                        f"{latest_run.adapter}:{latest_run.executor_id}"
-                        if latest_run is not None
-                        else ""
-                    )
+                    else (canonical_run_owner(latest_run) if latest_run is not None else "")
                 )
                 if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):
                     ws_status = "已人工签收"
                 elif mission.state is MissionState.ACCEPTANCE_PENDING:
-                    has_checkpoint = (
-                        latest_run is not None
-                        and store.latest_checkpoint(latest_run.run_id) is not None
+                    ws_status = (
+                        "品控已通过，待人工签收"
+                        if acceptance_evidence_current(mission)
+                        else "已交件，待品控复核"
                     )
-                    ws_status = "品控已通过，待人工签收" if has_checkpoint else "已交件，待品控复核"
                 elif mission.state is MissionState.ACTIVE:
                     if latest_run is not None and latest_run.state in (
                         RunState.FAILED,

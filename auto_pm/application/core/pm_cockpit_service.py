@@ -241,6 +241,16 @@ class PmCockpitService:
             or (runs[0] if runs else None)
         )
 
+    @staticmethod
+    def _canonical_run_owner(run: RunItem) -> str:
+        """Preserve canonical ``adapter:owner`` identity without double-prefixing."""
+        executor = run.executor_id.strip()
+        if not executor:
+            return ""
+        if ":" in executor or not run.adapter:
+            return executor
+        return f"{run.adapter}:{executor}"
+
     def _project_workstation(
         self,
         mission: Mission,
@@ -296,11 +306,7 @@ class PmCockpitService:
         workstation_owner = (
             intent.receipt.owner_id
             if intent is not None
-            else (
-                f"{latest_run.adapter}:{latest_run.executor_id}"
-                if latest_run is not None
-                else ""
-            )
+            else (self._canonical_run_owner(latest_run) if latest_run is not None else "")
         )
 
         if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):

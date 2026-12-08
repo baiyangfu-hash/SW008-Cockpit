@@ -423,6 +423,25 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     conv_waiting = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
     assert conv_waiting["resume_pointers"]["missions"][0]["workstation_status"] == "品控已通过，待人工签收"
 
+    # (2b) Mutating workstation files AFTER passing QC must invalidate stale evidence in BOTH
+    #      cockpit snapshot AND fresh cross-conversation onboard (never report ready for acceptance).
+    (station / pid / "app.py").write_bytes(b"VALUE = 3\n")
+    card_stale = cockpit.snapshot().boards[0].waiting[0]
+    assert card_stale.workstation_status == "已交件，待品控复核"
+    assert card_stale.can_accept is False
+    conv_stale = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    assert conv_stale["resume_pointers"]["missions"][0]["workstation_status"] == "已交件，待品控复核"
+
+    # Restore exact verified content -> evidence becomes current again and owner acceptance succeeds.
+    (station / pid / "app.py").write_bytes(b"VALUE = 2\n")
+    assert cockpit.snapshot().boards[0].waiting[0].workstation_status == "品控已通过，待人工签收"
+    assert (
+        AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)["resume_pointers"]["missions"][0][
+            "workstation_status"
+        ]
+        == "品控已通过，待人工签收"
+    )
+
     # (3) Owner acceptance transitions to `已人工签收`, preserving its own run_id & workstation_path.
     PmFacadeService(repo).accept(approved.mission_id, approval_pin=pin)
     board_closed = cockpit.snapshot().boards[0]
@@ -591,6 +610,38 @@ def test_newest_run_wins_and_closed_mission_never_borrows_active_workstation(
     assert Path(closed_card.workstation_path).resolve() == station1.resolve()
     assert closed_card.run_id != run2_id
     assert Path(closed_card.workstation_path).resolve() != station2.resolve()
+
+    # Model-driven Run fallback (no matching `desk:<mission_id>` intent) must preserve canonical `codex:<model>`
+    # owner identity without double-prefixing `codex:codex:<model>` in BOTH cockpit and onboard.
+    model_run_id = "RUN-MODEL-OWNER-001"
+    with sqlite3.connect(store.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cur_row = conn.execute("SELECT * FROM run_items WHERE run_id = ?", (run2_id,)).fetchone()
+        assert cur_row is not None
+        cols = list(cur_row.keys())
+        values = dict(cur_row)
+        values["run_id"] = model_run_id
+        values["adapter"] = "codex"
+        values["executor_id"] = "codex:synthetic-model"
+        values["state"] = "RUNNING"
+        values["created_at"] = "2099-01-01T00:00:00+00:00"
+        values["updated_at"] = "2099-01-01T00:00:00+00:00"
+        placeholders = ", ".join("?" for _ in cols)
+        conn.execute(
+            f"INSERT INTO run_items ({', '.join(cols)}) VALUES ({placeholders})",
+            tuple(values[col] for col in cols),
+        )
+        conn.commit()
+    board_owner = PmCockpitService(repo).snapshot().boards[0].active[0]
+    assert board_owner.run_id == model_run_id
+    assert board_owner.workstation_owner == "codex:synthetic-model"
+    onboard_owner = next(
+        row
+        for row in AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)["resume_pointers"]["missions"]
+        if row["mission_id"] == m2.mission_id
+    )
+    assert onboard_owner["run_id"] == model_run_id
+    assert onboard_owner["workstation_owner"] == "codex:synthetic-model"
 
 
 def test_no_git_worktree_failure_never_writes_to_main_project(
