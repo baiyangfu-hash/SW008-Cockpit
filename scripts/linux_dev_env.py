@@ -509,14 +509,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_setup.add_argument("--base-ref", default="", help="可选基准提交，用于追加 diff 变更文件到检查列表")
     p_setup.add_argument("--skip-check", action="store_true", help="仅安装依赖，暂不运行自检")
     p_setup.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    p_setup.add_argument("--json", "as_json", action="store_true", help="输出 JSON 摘要")
+    p_setup.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON 摘要")
 
     p_check = sub.add_parser("check", help="执行只读依赖一致性、卫生、Qt 加载（gui 档）、ruff/mypy 与快测自检")
     p_check.add_argument("--profile", choices=PROFILES, default="gui", help="cli（轻量）或 gui（含锁定 PySide6）")
     p_check.add_argument("--venv", type=Path, default=None, help="指定已创建的虚拟环境目录（默认用当前 Python）")
     p_check.add_argument("--base-ref", default="", help="可选基准提交，用于追加 diff 变更文件到检查列表")
     p_check.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    p_check.add_argument("--json", "as_json", action="store_true", help="输出 JSON 摘要")
+    p_check.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON 摘要")
 
     args = parser.parse_args(list(argv) if argv is not None else None)
     repo_root = args.root.resolve()

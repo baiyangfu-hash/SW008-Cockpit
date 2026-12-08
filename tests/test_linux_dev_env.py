@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,7 +27,17 @@ def test_linux_lockfiles_use_exact_pins_and_match_windows_pyside6_version() -> N
     win_pins = parse_lockfile(REPO_ROOT / "requirements" / "windows-py312.txt")
 
     assert "pyside6" not in cli_pins
-    for required in ("pytest", "ruff", "mypy", "pydantic", "click", "pyyaml", "types-pyyaml"):
+    for required in (
+        "pytest",
+        "ruff",
+        "mypy",
+        "pydantic",
+        "click",
+        "pyyaml",
+        "types-pyyaml",
+        "hatchling",
+        "editables",
+    ):
         assert required in cli_pins
         assert gui_pins[required] == cli_pins[required]
 
@@ -74,3 +87,43 @@ def test_resolve_check_targets_always_covers_three_qt_files_in_gui_profile_even_
     assert len(ruff_cli) == len(set(ruff_cli))
     for qt_file in MYPY_GUI_EXTRA_TARGETS:
         assert qt_file not in mypy_cli
+
+
+def test_cli_entrypoint_help_and_missing_venv_json_error(tmp_path: Path) -> None:
+    """Invoke the real stdlib-only CLI entrypoint directly to catch parser/argument bugs."""
+    script = str(REPO_ROOT / "scripts" / "linux_dev_env.py")
+    for args in (["--help"], ["setup", "--help"], ["check", "--help"]):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", script, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        assert proc.returncode == 0, f"args={args} stderr={proc.stderr}"
+
+    missing_venv = tmp_path / "does-not-exist-venv"
+    err_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            script,
+            "check",
+            "--profile",
+            "cli",
+            "--venv",
+            str(missing_venv),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert err_proc.returncode == 1, err_proc.stdout + err_proc.stderr
+    payload = json.loads(err_proc.stdout)
+    assert payload["ok"] is False
+    assert "不存在" in payload["error"]
