@@ -30,6 +30,61 @@ concurrency:
   group: standalone-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
+  quality-hygiene-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run zero-dependency UTF-8/BOM, public hygiene, and release-notes parity gate
+        run: python3 -I -S scripts/ci_hygiene_check.py
+      - name: Install fast static quality tools and run hygiene/upgrade/promotion tests
+        run: |
+          python3 -m pip install --disable-pip-version-check 'pytest>=8,<10' 'ruff>=0.5,<0.17' 'mypy>=1,<3' 'pydantic>=2,<3' 'click>=8,<9' 'types-PyYAML>=6,<7'
+          python3 -m pytest -q -o addopts="" tests/test_ci_hygiene_check.py tests/test_upgrade_package.py tests/test_release_promotion.py tests/test_fault_a_readback.py
+      - name: Run diff-gated ruff and Windows-target mypy ratchet
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          BASE_REF="$PR_BASE_SHA"
+          if [ -z "$BASE_REF" ] || [ "$BASE_REF" = "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$PUSH_BEFORE_SHA"
+          fi
+          CHANGED=""
+          if [ -n "$BASE_REF" ] && [ "$BASE_REF" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
+            CHANGED=$(python3 -I -S scripts/ci_hygiene_check.py --list-changed-python "$BASE_REF")
+          fi
+          RUFF_TARGETS=(scripts/ci_hygiene_check.py tests/test_ci_hygiene_check.py tests/upgrade_package.py tests/fault_a_portable_acceptance.py tests/test_fault_a_readback.py)
+          MYPY_TARGETS=(scripts/ci_hygiene_check.py)
+          declare -A SEEN_RUFF=()
+          declare -A SEEN_MYPY=()
+          for item in "${RUFF_TARGETS[@]}"; do SEEN_RUFF["$item"]=1; done
+          for item in "${MYPY_TARGETS[@]}"; do SEEN_MYPY["$item"]=1; done
+          while IFS= read -r rel; do
+            [ -z "$rel" ] && continue
+            if [ -z "${SEEN_RUFF[$rel]+x}" ]; then
+              SEEN_RUFF["$rel"]=1
+              RUFF_TARGETS+=("$rel")
+            fi
+            case "$rel" in
+              auto_pm/*|scripts/*)
+                if [ -z "${SEEN_MYPY[$rel]+x}" ]; then
+                  SEEN_MYPY["$rel"]=1
+                  MYPY_TARGETS+=("$rel")
+                fi
+                ;;
+            esac
+          done <<< "$CHANGED"
+          python3 -m ruff check "${RUFF_TARGETS[@]}"
+          python3 -m mypy --platform win32 --no-incremental --no-sqlite-cache --cache-dir=/dev/null --follow-imports=silent "${MYPY_TARGETS[@]}"
+
   protection-input:
     if: ${{ !((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) }}
     runs-on: windows-latest

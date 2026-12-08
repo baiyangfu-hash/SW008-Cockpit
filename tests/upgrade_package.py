@@ -13,7 +13,6 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
-
 ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
 PREFIX = "SW008-Cockpit-Trial/"
 M2 = {
@@ -23,6 +22,16 @@ M2 = {
     "commit": "010be1e9422ceba7268138c183e3e1d8dedc56db",
     "outer_digest": "sha256:68fc9b97f2c81da105a226358c4ebab594a79f6dbdb749f5338da99441e7c8a2",
     "version": "1.3.3",
+}
+# Fixed published v1.3.4 audit baseline for v1.3.5 upgrade qualification (never trust mutable Latest).
+V134_BASELINE = {
+    "tag": "v1.3.4",
+    "version": "1.3.4",
+    "commit": "d346137ca88f5deffb4bfb5309b4f7c952b818d5",
+    "sha256": "6ec0e621218fe604e0144d9cfb0318227954512f9f1a9171e1047d965c4a991b",
+}
+PINNED_BASELINES: dict[str, dict[str, str]] = {
+    "1.3.5": V134_BASELINE,
 }
 
 
@@ -78,44 +87,98 @@ def tag_commit(tag: str) -> str:
     return obj["sha"]
 
 
-def baseline(directory: Path) -> None:
+def resolve_pin(
+    *,
+    candidate_version: str = "",
+    pin_tag: str = "",
+    pin_commit: str = "",
+    pin_sha256: str = "",
+) -> dict[str, str] | None:
+    if any((pin_tag, pin_commit, pin_sha256)):
+        if not (pin_tag and pin_commit and pin_sha256):
+            raise ValueError("Pinned baseline requires --pin-tag, --pin-commit, and --pin-sha256 together")
+        if not re.fullmatch(r"v\d+\.\d+\.\d+", pin_tag):
+            raise ValueError(f"Invalid pinned release tag: {pin_tag}")
+        if not re.fullmatch(r"[a-f0-9]{40}", pin_commit):
+            raise ValueError(f"Invalid pinned commit SHA: {pin_commit}")
+        if not re.fullmatch(r"[a-f0-9]{64}", pin_sha256):
+            raise ValueError(f"Invalid pinned ZIP SHA-256: {pin_sha256}")
+        return {"tag": pin_tag, "version": pin_tag[1:], "commit": pin_commit, "sha256": pin_sha256}
+    if candidate_version and candidate_version in PINNED_BASELINES:
+        return dict(PINNED_BASELINES[candidate_version])
+    return None
+
+
+def baseline(
+    directory: Path,
+    *,
+    candidate_version: str = "",
+    pin_tag: str = "",
+    pin_commit: str = "",
+    pin_sha256: str = "",
+) -> None:
     directory.mkdir(parents=True)
     target = directory / ZIP_NAME
-    # A failed listing must stop qualification. Use the bootstrap only after a
-    # successful inventory (including all pages) shows there is no public stable release.
-    history = api("releases?per_page=100", pages=True)
-    if any(not r["draft"] and not r["prerelease"] for page in history for r in page):
-        release = api("releases/latest")
-        tag = release["tag_name"]
-        if (release["draft"] or release["prerelease"] or
-                not re.fullmatch(r"v\d+\.\d+\.\d+", tag)):
-            raise ValueError("The latest stable release must carry its product version")
+    pinned = resolve_pin(
+        candidate_version=candidate_version,
+        pin_tag=pin_tag,
+        pin_commit=pin_commit,
+        pin_sha256=pin_sha256,
+    )
+    if pinned is not None:
+        tag = pinned["tag"]
+        release = api(f"releases/tags/{tag}")
+        if release["draft"] or release["prerelease"] or release["tag_name"] != tag:
+            raise ValueError(f"Pinned stable release {tag} is unavailable or not a public stable release")
+        resolved_commit = tag_commit(tag)
+        if resolved_commit != pinned["commit"]:
+            raise ValueError(f"Pinned tag {tag} commit {resolved_commit} differs from expected {pinned['commit']}")
         asset, = [a for a in release["assets"] if a["name"] == ZIP_NAME and a["state"] == "uploaded"]
         digest = asset.get("digest") or ""
-        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
-            raise ValueError("Stable release asset has no GitHub SHA-256")
-        expected = {"version": tag[1:], "commit": tag_commit(tag), "sha256": digest.removeprefix("sha256:")}
+        if digest != "sha256:" + pinned["sha256"]:
+            raise ValueError(f"Pinned asset digest {digest!r} differs from expected sha256:{pinned['sha256']}")
+        expected = {"version": pinned["version"], "commit": pinned["commit"], "sha256": pinned["sha256"]}
         download(f"releases/assets/{asset['id']}", target, accept="application/octet-stream")
         source = {"mode": "release", "tag": tag, "asset_id": asset["id"], "release_id": release["id"]}
     else:
-        artifact = api(f"actions/artifacts/{M2['artifact_id']}")
-        if (artifact["expired"] or artifact["workflow_run"]["id"] != M2["run_id"]
-                or artifact["digest"] != M2["outer_digest"]):
-            raise ValueError("The previous verified M2 installation is unavailable")
-        outer = directory / "actions-artifact.zip"
-        download(f"actions/artifacts/{M2['artifact_id']}/zip", outer, accept="application/vnd.github+json")
-        if "sha256:" + sha256(outer) != M2["outer_digest"]:
-            raise ValueError("The downloaded M2 artifact differs from the verified original")
-        with zipfile.ZipFile(outer) as bundle, bundle.open(ZIP_NAME) as src, target.open("xb") as dst:
-            shutil.copyfileobj(src, dst)
-        outer.unlink()
-        expected = {k: M2[k] for k in ("version", "commit", "sha256")}
-        source = {"mode": "artifact", "artifact_id": M2["artifact_id"], "run_id": M2["run_id"]}
+        # A failed listing must stop qualification. Use the bootstrap only after a
+        # successful inventory (including all pages) shows there is no public stable release.
+        history = api("releases?per_page=100", pages=True)
+        if any(not r["draft"] and not r["prerelease"] for page in history for r in page):
+            release = api("releases/latest")
+            tag = release["tag_name"]
+            if (release["draft"] or release["prerelease"] or
+                    not re.fullmatch(r"v\d+\.\d+\.\d+", tag)):
+                raise ValueError("The latest stable release must carry its product version")
+            asset, = [a for a in release["assets"] if a["name"] == ZIP_NAME and a["state"] == "uploaded"]
+            digest = asset.get("digest") or ""
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+                raise ValueError("Stable release asset has no GitHub SHA-256")
+            expected = {"version": tag[1:], "commit": tag_commit(tag), "sha256": digest.removeprefix("sha256:")}
+            download(f"releases/assets/{asset['id']}", target, accept="application/octet-stream")
+            source = {"mode": "release", "tag": tag, "asset_id": asset["id"], "release_id": release["id"]}
+        else:
+            artifact = api(f"actions/artifacts/{M2['artifact_id']}")
+            if (artifact["expired"] or artifact["workflow_run"]["id"] != M2["run_id"]
+                    or artifact["digest"] != M2["outer_digest"]):
+                raise ValueError("The previous verified M2 installation is unavailable")
+            outer = directory / "actions-artifact.zip"
+            download(f"actions/artifacts/{M2['artifact_id']}/zip", outer, accept="application/vnd.github+json")
+            if "sha256:" + sha256(outer) != M2["outer_digest"]:
+                raise ValueError("The downloaded M2 artifact differs from the verified original")
+            with zipfile.ZipFile(outer) as bundle, bundle.open(ZIP_NAME) as src, target.open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+            outer.unlink()
+            expected = {k: M2[k] for k in ("version", "commit", "sha256")}
+            source = {"mode": "artifact", "artifact_id": M2["artifact_id"], "run_id": M2["run_id"]}
     if package_identity(target, expected["sha256"]) != expected:
         raise ValueError("Downloaded previous ZIP differs from its recorded digest, commit or version")
     with zipfile.ZipFile(target) as archive:
         archive.extractall(directory)
-    (directory / "baseline.json").write_text(json.dumps({**expected, "source": source}), encoding="utf-8")
+    record = {**expected, "source": source}
+    if pinned is not None:
+        record["pinned"] = True
+    (directory / "baseline.json").write_text(json.dumps(record), encoding="utf-8")
 
 
 def verify_source(previous: dict) -> None:
@@ -212,6 +275,18 @@ def examine(kit: Path, commit: str, baseline_dir: Path | None) -> None:
         "commit": report["previous_commit"], "source": report["previous_source"],
     })
     verify_source(previous)
+    pinned_for_candidate = PINNED_BASELINES.get(candidate["version"])
+    if pinned_for_candidate is not None:
+        if (
+            previous["version"] != pinned_for_candidate["version"]
+            or previous["commit"] != pinned_for_candidate["commit"]
+            or previous["sha256"] != pinned_for_candidate["sha256"]
+            or previous["source"].get("mode") != "release"
+            or previous["source"].get("tag") != pinned_for_candidate["tag"]
+        ):
+            raise ValueError(
+                f"Candidate {candidate['version']} must upgrade from pinned baseline {pinned_for_candidate['tag']}"
+            )
     if (report.get("previous_zip_sha256") != previous["sha256"]
             or report.get("candidate_zip_sha256") != candidate["sha256"]
             or report.get("installed_versions") != {"previous": previous["version"], "candidate": candidate["version"]}):
@@ -244,7 +319,12 @@ def examine(kit: Path, commit: str, baseline_dir: Path | None) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="mode", required=True)
-    commands.add_parser("baseline").add_argument("directory", type=Path)
+    base_cmd = commands.add_parser("baseline")
+    base_cmd.add_argument("directory", type=Path)
+    base_cmd.add_argument("--candidate-version", default="")
+    base_cmd.add_argument("--pin-tag", default="")
+    base_cmd.add_argument("--pin-commit", default="")
+    base_cmd.add_argument("--pin-sha256", default="")
     bind = commands.add_parser("bind")
     bind.add_argument("directory", type=Path)
     readback = commands.add_parser("readback")
@@ -253,6 +333,12 @@ if __name__ == "__main__":
         sub.add_argument("commit")
     args = parser.parse_args()
     if args.mode == "baseline":
-        baseline(args.directory)
+        baseline(
+            args.directory,
+            candidate_version=args.candidate_version,
+            pin_tag=args.pin_tag,
+            pin_commit=args.pin_commit,
+            pin_sha256=args.pin_sha256,
+        )
     else:
         examine(args.kit, args.commit, getattr(args, "directory", None))

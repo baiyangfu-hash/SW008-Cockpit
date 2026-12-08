@@ -6,7 +6,6 @@ import zipfile
 from pathlib import Path
 
 import pytest
-
 import upgrade_package as qualification
 
 
@@ -163,3 +162,70 @@ def test_download_passes_the_selected_media_type_and_streams_binary(tmp_path, mo
     target = tmp_path / "download.zip"
     qualification.download(endpoint, target, accept=media)
     assert target.read_bytes() == body
+
+
+def test_v135_pins_fixed_v134_tag_and_digest_without_querying_mutable_latest(tmp_path, monkeypatch):
+    old = tmp_path / "pkg-v134"
+    identity = package(old, "1.3.4", "d346137ca88f5deffb4bfb5309b4f7c952b818d5")
+    pinned = {
+        "tag": "v1.3.4",
+        "version": "1.3.4",
+        "commit": identity["commit"],
+        "sha256": identity["sha256"],
+    }
+    monkeypatch.setattr(qualification, "PINNED_BASELINES", {"1.3.5": pinned})
+    release = {
+        "id": 472512321,
+        "draft": False,
+        "prerelease": False,
+        "tag_name": "v1.3.4",
+        "assets": [
+            {
+                "id": 846192549,
+                "state": "uploaded",
+                "name": qualification.ZIP_NAME,
+                "digest": "sha256:" + identity["sha256"],
+            }
+        ],
+    }
+    seen_endpoints: list[str] = []
+
+    def api(endpoint, **kwargs):
+        seen_endpoints.append(endpoint)
+        assert endpoint != "releases/latest", "Pinned upgrade baseline must never rely on mutable releases/latest"
+        return {
+            "releases/tags/v1.3.4": release,
+            "git/ref/tags/v1.3.4": {"object": {"type": "commit", "sha": identity["commit"]}},
+        }[endpoint]
+
+    def download(endpoint, path, *, accept):
+        assert endpoint == "releases/assets/846192549" and accept == "application/octet-stream"
+        path.write_bytes((old / qualification.ZIP_NAME).read_bytes())
+
+    monkeypatch.setattr(qualification, "api", api)
+    monkeypatch.setattr(qualification, "download", download)
+    qualification.baseline(tmp_path / "ok", candidate_version="1.3.5")
+    record = qualification.read_json(tmp_path / "ok/baseline.json")
+    assert record["pinned"] is True
+    assert record["source"]["tag"] == "v1.3.4"
+    assert record["sha256"] == identity["sha256"]
+    assert "releases/tags/v1.3.4" in seen_endpoints
+
+    # Reject digest mismatch on pinned baseline.
+    release["assets"][0]["digest"] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="Pinned asset digest"):
+        qualification.baseline(tmp_path / "bad-digest", candidate_version="1.3.5")
+
+    # Reject commit drift on pinned tag.
+    release["assets"][0]["digest"] = "sha256:" + identity["sha256"]
+    monkeypatch.setattr(
+        qualification,
+        "api",
+        lambda endpoint, **kwargs: {
+            "releases/tags/v1.3.4": release,
+            "git/ref/tags/v1.3.4": {"object": {"type": "commit", "sha": "e" * 40}},
+        }[endpoint],
+    )
+    with pytest.raises(ValueError, match="Pinned tag"):
+        qualification.baseline(tmp_path / "bad-commit", candidate_version="1.3.5")
+
