@@ -34,6 +34,7 @@ from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
+from auto_pm.application.core.worktree_policy_service import WorktreePolicyError, WorktreePolicyService
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
@@ -364,7 +365,35 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
             monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
             monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
 
-    # Claim produces EXACTLY ONE isolated Run.
+    # Interrupted claim after intent reservation (before worktree materialization / Run creation):
+    # must NOT report `工位已开` or publish the nonexistent reserved path/run_id as a resume target.
+    with monkeypatch.context() as interrupted:
+        def fail_materialize(self: Any, plan: Any) -> Any:
+            raise WorktreePolicyError("模拟工位建立前中断")
+
+        interrupted.setattr(WorktreePolicyService, "materialize", fail_materialize)
+        interrupted_res = invoke_desk("claim")
+        assert interrupted_res.exit_code != 0, interrupted_res.output
+    reserved = ContinuityStore(repo).get_execution_intent("desk:" + approved.mission_id)
+    assert reserved is not None
+    assert ContinuityStore(repo).list_runs(approved.work_id, include_terminal=True) == ()
+    assert not Path(reserved.receipt.worktree_path).exists()
+
+    card_incomplete = cockpit.snapshot().boards[0].active[0]
+    assert card_incomplete.workstation_status == "领单未完成，请沿原单重试领取"
+    assert card_incomplete.run_id == ""
+    assert card_incomplete.workstation_path == ""
+    assert card_incomplete.workstation_owner == "manual:gemini"
+
+    conv_incomplete = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    assert conv_incomplete["next_action"] == "RETRY_ORIGINAL_CLAIM"
+    incomplete_m = conv_incomplete["resume_pointers"]["missions"][0]
+    assert incomplete_m["workstation_status"] == "领单未完成，请沿原单重试领取"
+    assert incomplete_m["resume_action"] == "RETRY_CLAIM"
+    assert incomplete_m["run_id"] == ""
+    assert incomplete_m["workstation_path"] == ""
+
+    # Retrying the original claim completes materialization and produces EXACTLY ONE isolated Run.
     claim_res = invoke_desk("claim")
     assert claim_res.exit_code == 0, claim_res.output
     claim_data = json.loads(claim_res.output)
@@ -382,11 +411,13 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert card_claimed.workstation_owner == "manual:gemini"
 
     conv3 = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    assert conv3["next_action"] == "RESUME_ACTIVE_MISSION"
     resume_m = conv3["resume_pointers"]["missions"][0]
     assert resume_m["mission_id"] == approved.mission_id
     assert resume_m["run_id"] == run_id
     assert Path(resume_m["workstation_path"]).resolve() == station.resolve()
     assert resume_m["workstation_status"] == "工位已开"
+    assert resume_m["resume_action"] == "RESUME_WORKSTATION"
 
     # Real QML GUI Process #1 -> close -> Process #2 restart must read back the exact same workstation info!
     gui1 = _run_gui_readback(tmp_path, isolated_profile, repo, "run1")

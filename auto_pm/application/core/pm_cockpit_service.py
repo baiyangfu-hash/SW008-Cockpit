@@ -292,17 +292,13 @@ class PmCockpitService:
             else None
         )
 
-        run_id = (
-            latest_run.run_id
-            if latest_run is not None
-            else (intent.receipt.run_id if intent is not None else "")
+        # Only publish Run ID, path, and branch once a persisted Run exists; an unmaterialized
+        # ExecutionIntent reservation without a Run is an incomplete claim, not an opened workstation.
+        run_id = latest_run.run_id if latest_run is not None else ""
+        workstation_path = latest_run.worktree_path if latest_run is not None else ""
+        workstation_branch = (
+            intent.receipt.branch_name if (latest_run is not None and intent is not None) else ""
         )
-        workstation_path = (
-            latest_run.worktree_path
-            if latest_run is not None and latest_run.worktree_path
-            else (intent.receipt.worktree_path if intent is not None else "")
-        )
-        workstation_branch = intent.receipt.branch_name if intent is not None else ""
         workstation_owner = (
             intent.receipt.owner_id
             if intent is not None
@@ -321,8 +317,10 @@ class PmCockpitService:
                 ws_status = "已交件，独立品控阻塞"
             elif latest_run is not None and latest_run.state is RunState.VERIFYING:
                 ws_status = "已交件，独立品控未通过／待复核"
-            elif latest_run is not None or intent is not None:
+            elif latest_run is not None:
                 ws_status = "工位已开"
+            elif intent is not None:
+                ws_status = "领单未完成，请沿原单重试领取"
             elif providers:
                 ws_status = "待领单"
             else:
