@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from PySide6.QtCore import Property, QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
+from auto_pm.application.core.agent_onboard_service import AgentOnboardError, AgentOnboardService
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.pm_cockpit_service import (
@@ -215,6 +216,7 @@ class PmCockpitBridge(QObject):
         if type(snapshot_interval_ms) is not int or not 1_000 <= snapshot_interval_ms <= 60_000:
             raise ValueError("snapshot_interval_ms 必须在 1000 到 60000 之间")
         super().__init__(parent)
+        self._workspace_root = Path(workspace_root)
         self._studio_root = Path(control_root or workspace_root)
         self._github = GithubIntegrationBridge(str(self._studio_root), self)
         self._window_session: StudioWindowSession | None = None
@@ -472,7 +474,7 @@ class PmCockpitBridge(QObject):
             return {"success": False, "message": str(error)}
 
     @Slot(str, str, str, "QVariantMap", result="QVariant")
-    def submitDailyScope(self, project_id: str, item_id: str, ticket_hash: str, fields: dict) -> dict[str, Any]:
+    def submitDailyScope(self, project_id: str, item_id: str, ticket_hash: str, fields: dict[str, Any]) -> dict[str, Any]:
         if self._closing:
             return {"success": False, "message": "驾驶舱正在关闭。"}
         try:
@@ -488,7 +490,7 @@ class PmCockpitBridge(QObject):
             handoff = self._daily.desk_handoff(project_id, mission_id)
         except (ValueError, RuntimeError, OSError) as error:
             return {"success": False, "message": str(error)}
-        clipboard = QGuiApplication.clipboard()
+        clipboard: Any = QGuiApplication.clipboard()
         if clipboard is None:
             return {"success": False, "message": "本机剪贴板不可用。"}
         clipboard.setText(json.dumps(handoff, ensure_ascii=False, indent=2))
@@ -499,12 +501,34 @@ class PmCockpitBridge(QObject):
         result = self.dailyScope(project_id, item_id)
         if not result["success"]:
             return result
-        clipboard = QGuiApplication.clipboard()
+        clipboard: Any = QGuiApplication.clipboard()
         if clipboard is None:
             return {"success": False, "message": "本机剪贴板不可用。"}
         scope = result["scope"]
         clipboard.setText(json.dumps(scope, ensure_ascii=False, indent=2))
         return {"success": True, "message": "已复制本卡的已知范围、七栏缺项及交接入口。"}
+
+    @Slot(str, result="QVariant")
+    def copyProjectOnboardHandoff(self, project_id: str) -> dict[str, Any]:
+        """Copy an explicit, tamper-evident single-project onboarding handoff without global snapshots."""
+        if self._closing:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        try:
+            handoff = AgentOnboardService(
+                self._workspace_root,
+                control_root=self._studio_root,
+            ).build_handoff(project_id, cli_argv=self._cli_argv)
+        except (AgentOnboardError, OSError, ValueError) as error:
+            return {"success": False, "message": str(error)}
+        clipboard: Any = QGuiApplication.clipboard()
+        if clipboard is None:
+            return {"success": False, "message": "本机剪贴板不可用。"}
+        clipboard.setText(handoff["clipboard_text"])
+        return {
+            "success": True,
+            "message": f"已复制项目 {handoff['project_id']} 的只读入门入口，直接粘贴给本机 Agent 即可体检并等您提需求。",
+            "handoff": handoff,
+        }
 
     @Slot(str, str, result=str)
     def copyPlanningHandoff(self, project_id: str, request_id: str) -> str:
@@ -516,7 +540,7 @@ class PmCockpitBridge(QObject):
             "之后交我在驾驶舱审阅。如果当前没有该任务的交接项，请报告最新状态。\n"
             + json.dumps(query, ensure_ascii=False)
         )
-        clipboard = QGuiApplication.clipboard()
+        clipboard: Any = QGuiApplication.clipboard()
         if clipboard is None:
             return "本机剪贴板不可用。"
         clipboard.setText(message)

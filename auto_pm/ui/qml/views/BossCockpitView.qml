@@ -293,14 +293,34 @@ Item {
                     width: parent.width
                     spacing: Theme.spacingSm
 
-                    ComboBox {
-                        id: planningProject
-                        objectName: "planningProject"
+                    RowLayout {
                         Layout.fillWidth: true
-                        model: root.projectChoices
-                        textRole: "project_name"
-                        valueRole: "project_id"
-                        onActivated: { root.selectedProjectId = currentValue || ""; root.draftInputChanged() }
+                        spacing: Theme.spacingSm
+
+                        ComboBox {
+                            id: planningProject
+                            objectName: "planningProject"
+                            Layout.fillWidth: true
+                            model: root.projectChoices
+                            textRole: "project_name"
+                            valueRole: "project_id"
+                            onActivated: { root.selectedProjectId = currentValue || ""; root.draftInputChanged() }
+                        }
+                        Button {
+                            id: copyProjectOnboardButton
+                            objectName: "copyProjectOnboardButton"
+                            text: "复制项目入门入口给 Agent"
+                            Accessible.name: text
+                            enabled: !!root.selectedProjectId
+                            onClicked: {
+                                var outcome = pmCockpitBridge.copyProjectOnboardHandoff(root.selectedProjectId)
+                                if (outcome.success) {
+                                    root.dailyReceipt = outcome.message
+                                } else {
+                                    root.scopeError(outcome.message || "无法复制项目入门入口。")
+                                }
+                            }
+                        }
                     }
                     ComboBox {
                         id: planningKind

@@ -1,0 +1,793 @@
+"""Strictly single-project, non-mutating read-only onboarding and requirement clarification.
+
+Guarantees:
+1. Never calls ``PmCockpitService.snapshot()`` or ``BossTodayService.report()`` across
+   all workspace mappings, so an unrelated/corrupted sibling project B is never touched
+   when onboarding project A.
+2. Non-mutating read-only boundary:
+   - Never modifies the engineering workspace, sibling projects, user profile, or Git,
+     never creates ``continuity.db``, never writes report artifacts, and never performs
+     network calls.
+   - When ``continuity.db`` does not yet exist, zero disk I/O occurs anywhere.
+   - When ``continuity.db`` already exists, ``ContinuityStore`` takes an ephemeral read
+     snapshot inside the OS temp directory (outside the workspace, to avoid Windows WAL
+     lock contention) and removes it before returning; the original ledger/WAL remain
+     untouched and query results are strictly filtered by ``project_id``.
+3. Separates installation runtime location, explicit project+profile binding identity,
+   and execution authority.
+4. Resolves advisory role guidance by lifecycle stage AND confirmed assignment (not stack alone),
+   and provides a real read-only ``agent clarify`` gate before drafting any pending scope card.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.local_project_registration import local_registration_evidence
+from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.role_pack_service import RolePackService
+from auto_pm.application.core.workspace_context_service import (
+    WorkspaceContextError,
+    WorkspaceContextService,
+)
+from auto_pm.contracts.execution_adapter import execution_role_for_stack
+from auto_pm.contracts.intake import OPEN_INTAKE_STATUSES, NoteStatus
+from auto_pm.contracts.mission import Mission, MissionState
+from auto_pm.contracts.workspace_context import WorkspaceContext
+from auto_pm.domain.spec.core.vault import SpecVaultError, resolve_spec_vault
+from auto_pm.infrastructure.continuity_store import ContinuityStoreError
+from auto_pm.infrastructure.intake_store import IntakeStore
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    checkout_identity,
+    personal_state_root,
+)
+
+SCHEMA_VERSION = "agent-onboard.v1"
+CLARIFY_SCHEMA_VERSION = "agent-clarify.v1"
+HANDOFF_SCHEMA_VERSION = "agent-onboard-handoff.v1"
+
+CheckStatus = Literal["pass", "warn", "blocked", "unchecked", "not_applicable"]
+
+_VAGUE_OBJECTIVE_MARKERS = (
+    "优化一下",
+    "改一下",
+    "看看",
+    "处理一下",
+    "修一下",
+    "完善一下",
+    "调整一下",
+    "帮我做",
+)
+
+
+class AgentOnboardError(RuntimeError):
+    """Raised when a single project cannot be safely bound or verified for read-only onboarding."""
+
+
+def assess_requirement_clarity(
+    objective: str,
+    *,
+    acceptance_criteria: Sequence[str] = (),
+    scope_paths: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Evaluate whether a user's requirement is clear enough to draft a 7-field scope card.
+
+    Intentionally conservative: an incomplete or vague one-liner MUST ask clarifying
+    questions before generating a pending scope card, and never triggers edits.
+    """
+    cleaned_obj = " ".join(objective.split()).strip()
+    cleaned_acc = [item.strip() for item in acceptance_criteria if item and item.strip()]
+    cleaned_scope = [item.strip() for item in scope_paths if item and item.strip()]
+    questions: list[str] = []
+    if not cleaned_obj:
+        questions.append("请先说明本次要达成的具体目标（改什么行为、解决什么问题）。")
+    elif len(cleaned_obj) < 8 or any(cleaned_obj == marker for marker in _VAGUE_OBJECTIVE_MARKERS):
+        questions.append(
+            f"当前需求表述较笼统（“{cleaned_obj}”），请明确具体要调整的模块、输入输出或故障现象。"
+        )
+    if not cleaned_acc:
+        questions.append("请确认可机判的验收标准（例如预期命令退出码、测试通过或具体可核验结果）。")
+    if not cleaned_scope:
+        questions.append("请确认允许修改的文件或模块范围，以及是否涉及安全回路或敏感边界。")
+    return {
+        "needs_clarification": bool(questions),
+        "ready_for_scope_draft": not questions,
+        "questions": questions,
+    }
+
+
+def _binding_identity(
+    control_root: Path,
+    project_id: str,
+    project_root: Path,
+    *,
+    slot: Path | None,
+) -> str:
+    """Compute a tamper-evident binding digest for one explicitly selected project and personal ledger slot.
+
+    Uses the full resolved personal slot path inside the SHA-256 input (never emitted verbatim)
+    so two OS user profiles that both registered the same checkout directory cannot share or
+    cross-read each other's personal ledger.
+    """
+    parts = [
+        f"control={os.path.normcase(str(control_root.resolve()))}",
+        f"project_id={project_id}",
+        f"project_root={os.path.normcase(str(project_root.resolve()))}",
+    ]
+    if slot is not None:
+        parts.append(f"slot_root={os.path.normcase(str(slot.resolve()))}")
+    else:
+        parts.append(f"checkout={checkout_identity(project_root)}")
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:24]
+
+
+def _discover_project_docs(project_root: Path, control_root: Path) -> list[str]:
+    """Collect bounded, project-local entry files to read first (zero sibling directory access)."""
+    candidates = (
+        "README.md",
+        "pyproject.toml",
+        ".copier-answers.yml",
+        ".plc.json",
+        "02_PLC程序/PLC_ST/00_程序方案",
+        "docs",
+    )
+    found: list[str] = []
+    for rel in candidates:
+        target = project_root / rel
+        if not target.exists():
+            continue
+        if target.is_file():
+            found.append(target.relative_to(control_root).as_posix())
+        elif target.is_dir():
+            for child in sorted(target.iterdir()):
+                if child.is_file() and child.suffix.lower() in {".md", ".json", ".yml", ".yaml", ".toml"}:
+                    found.append(child.relative_to(control_root).as_posix())
+                    if len(found) >= 12:
+                        return found
+        if len(found) >= 12:
+            return found
+    return found
+
+
+class AgentOnboardService:
+    """Project-isolated read-only onboarding without global workspace snapshot scans."""
+
+    def __init__(
+        self,
+        workspace_root: str | Path,
+        *,
+        control_root: str | Path | None = None,
+    ) -> None:
+        self._workspace_root = Path(workspace_root).resolve()
+        self._control_root = Path(control_root or workspace_root).resolve()
+        if not self._workspace_root.is_dir():
+            raise AgentOnboardError(f"工作区目录不存在：{self._workspace_root}")
+        if not self._control_root.is_dir():
+            raise AgentOnboardError(f"控制根目录不存在：{self._control_root}")
+
+    def _single_unambiguous_project_id(self) -> str:
+        """Resolve an implicit project ID ONLY when the workspace unambiguously has exactly one project."""
+        registry = self._control_root / REGISTRY
+        if registry.is_file():
+            try:
+                data = json.loads(registry.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                raise AgentOnboardError(f"工作区项目登记表无法读取：{error}") from error
+            projects = data.get("projects") if isinstance(data, dict) else None
+            if not isinstance(projects, list):
+                raise AgentOnboardError("工作区项目登记表格式无效。")
+            active = [
+                str(item.get("project_id", "")).strip()
+                for item in projects
+                if isinstance(item, dict)
+                and str(item.get("status", "")).strip() != "deleted"
+                and str(item.get("project_id", "")).strip()
+            ]
+            if len(active) == 1:
+                return active[0]
+            if len(active) > 1:
+                raise AgentOnboardError(
+                    f"工作空间包含 {len(active)} 个已登记项目，缺少明确项目编号；"
+                    "请由当前驾驶舱窗口选中具体项目后传入 --project-id。"
+                )
+            raise AgentOnboardError("工作空间登记表中没有可用项目。")
+
+        try:
+            slot = personal_state_root(self._control_root)
+        except PersonalWorkspaceError as error:
+            raise AgentOnboardError(str(error)) from error
+        if slot is None:
+            raise AgentOnboardError(
+                "当前目录尚未在驾驶舱登记；请先在驾驶舱打开该工程目录，再由窗口复制项目入门入口。"
+            )
+        local_dir = slot / "local-projects"
+        child_ids = (
+            sorted(entry.name for entry in local_dir.iterdir() if not entry.name.startswith("."))
+            if local_dir.is_dir()
+            else []
+        )
+        if child_ids:
+            raise AgentOnboardError(
+                f"当前个人工作空间下已登记多个本地项目（共 {len(child_ids) + 1} 项），"
+                "缺少明确项目编号；请由驾驶舱选中目标项目后传入 --project-id。"
+            )
+        return f"LOCAL-{slot.name[:16].upper()}"
+
+    def _resolve_single_project(self, project_id: str) -> tuple[WorkspaceContext, Path, Path | None, str]:
+        """Resolve ONLY the requested project without touching or validating sibling projects."""
+        selected = project_id.strip() or self._single_unambiguous_project_id()
+        try:
+            slot = personal_state_root(self._control_root)
+        except PersonalWorkspaceError as error:
+            raise AgentOnboardError(str(error)) from error
+        try:
+            context = WorkspaceContextService(
+                str(self._control_root),
+                execution_root=str(self._workspace_root),
+            ).resolve(project_id=selected, start_path=self._control_root)
+        except (WorkspaceContextError, PersonalWorkspaceError, OSError, ValueError) as error:
+            raise AgentOnboardError(str(error)) from error
+
+        project_root = (self._control_root / context.subject.path).resolve()
+        if not project_root.is_dir():
+            raise AgentOnboardError(f"已登记项目目录不存在：{context.subject.path}")
+        try:
+            identity = _binding_identity(self._control_root, context.subject_project_id, project_root, slot=slot)
+        except (PersonalWorkspaceError, OSError) as error:
+            raise AgentOnboardError(f"无法核验项目目录身份：{error}") from error
+        return context, project_root, slot, identity
+
+    def build_handoff(self, project_id: str, *, cli_argv: Sequence[str]) -> dict[str, Any]:
+        """Build an explicit current-window handoff payload bound to one registered project."""
+        requested = project_id.strip()
+        if not requested:
+            raise AgentOnboardError("请先在驾驶舱中选择一个已登记项目，再复制入门入口。")
+        context, project_root, _slot, identity = self._resolve_single_project(requested)
+        argv = [
+            *cli_argv,
+            "agent",
+            "onboard",
+            "--project-id",
+            context.subject_project_id,
+            "--expect-identity",
+            identity,
+            "--json",
+        ]
+        clarify_argv = [
+            *cli_argv,
+            "agent",
+            "clarify",
+            "--project-id",
+            context.subject_project_id,
+            "--expect-identity",
+            identity,
+            "--objective",
+            "<用户需求原文>",
+            "--json",
+        ]
+        instruction = (
+            f"请接入我在驾驶舱中已选定的项目 {context.subject_project_id}（{context.subject.name}），"
+            "先执行最下方只读入门体检命令（不要修改任何文件、不要自建工单或工位）。\n"
+            "规则：\n"
+            "1. 仅读取此项目的体检结果与列出的文档，用中文向我汇报项目现状、缺项与岗位角色后停下等我提需求；\n"
+            "2. 我提出需求后、起草待批范围卡前，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
+            + json.dumps(clarify_argv, ensure_ascii=False)
+            + "\n   若返回 ASK_CLARIFYING_QUESTIONS，必须先向我逐条追问并获确认，严禁跳过澄清或改动工程文件；\n"
+            "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
+            + json.dumps(argv, ensure_ascii=False)
+        )
+        return {
+            "schema_version": HANDOFF_SCHEMA_VERSION,
+            "project_id": context.subject_project_id,
+            "project_name": context.subject.name,
+            "project_root": str(project_root),
+            "workspace_root": str(self._workspace_root),
+            "control_root": str(self._control_root),
+            "binding_identity": identity,
+            "command": argv,
+            "clarify_command_template": clarify_argv,
+            "clipboard_text": instruction,
+        }
+
+    def clarify(
+        self,
+        *,
+        project_id: str = "",
+        expect_identity: str = "",
+        objective: str = "",
+        acceptance_criteria: Sequence[str] = (),
+        scope_paths: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Project-bound read-only requirement clarity gate before submitting any pending scope card."""
+        observed_at = datetime.now(UTC).isoformat()
+        context, project_root, _slot, identity = self._resolve_single_project(project_id)
+        if expect_identity.strip() and identity != expect_identity.strip():
+            raise AgentOnboardError(
+                "项目绑定身份与交接时不一致（目录可能已移动、替换或切换了用户账户），已停止澄清检查，请回到驾驶舱重新确认项目。"
+            )
+        assessment = assess_requirement_clarity(
+            objective,
+            acceptance_criteria=acceptance_criteria,
+            scope_paths=scope_paths,
+        )
+        questions = list(assessment["questions"])
+        validated_scopes: list[str] = []
+        for raw_scope in scope_paths:
+            cleaned = raw_scope.strip().replace("\\", "/")
+            if not cleaned:
+                continue
+            scope_p = Path(cleaned)
+            if scope_p.is_absolute() or ".." in scope_p.parts:
+                questions.append(f"拟修改范围路径越界或为绝对路径（“{cleaned}”），请改用本项目内的相对路径。")
+                continue
+            candidate = (self._control_root / scope_p).resolve()
+            if not candidate.is_relative_to(project_root):
+                questions.append(
+                    f"拟修改路径“{cleaned}”不在已绑定项目 {context.subject_project_id} 目录内，请确认准确范围。"
+                )
+                continue
+            validated_scopes.append(cleaned)
+
+        needs_clarification = bool(questions)
+        return {
+            "schema_version": CLARIFY_SCHEMA_VERSION,
+            "read_only": True,
+            "observed_at": observed_at,
+            "project": {
+                "project_id": context.subject_project_id,
+                "name": context.subject.name,
+                "binding_identity": identity,
+            },
+            "stage": "clarification_required" if needs_clarification else "ready_for_scope_draft",
+            "next_action": "ASK_CLARIFYING_QUESTIONS" if needs_clarification else "SUBMIT_PENDING_SCOPE_CARD",
+            "needs_clarification": needs_clarification,
+            "ready_for_scope_draft": not needs_clarification,
+            "questions": questions,
+            "validated_scope_paths": validated_scopes,
+            "protocol": {
+                "must_ask_user_before_scope_card": True,
+                "no_edits_before_scope_approval": True,
+                "no_run_lease_worktree_before_approval": True,
+            },
+        }
+
+    def _inspect_ledger(
+        self,
+        project_id: str,
+    ) -> tuple[bool, dict[str, Any], str]:
+        """Read ONLY project_id's records if continuity.db already exists; never create a DB."""
+        store = IntakeStore(self._control_root)
+        empty_orders: dict[str, Any] = {
+            "zero_orders": True,
+            "raw_notes": [],
+            "triage_items": [],
+            "pending_scope_cards": [],
+            "active_missions": [],
+            "waiting_missions": [],
+            "acceptance_pending_missions": [],
+            "parked_missions": [],
+            "confirmed_intent_role": "",
+        }
+        if not store.db_path.is_file():
+            return False, empty_orders, ""
+        try:
+            store.require_current_desktop_format()
+            boards = store.list_missions_by_board(project_id, closed_limit=3)
+            pending_cards = store.list_pending_planning_scope_cards(project_id)
+            open_notes = store.list_notes(project_id, (NoteStatus.RAW,))
+            open_items = store.list_items(project_id, OPEN_INTAKE_STATUSES)
+
+            def mission_row(mission: Mission) -> dict[str, str]:
+                return {
+                    "mission_id": mission.mission_id,
+                    "change_id": mission.authority.change_id,
+                    "title": mission.title,
+                    "objective": mission.objective,
+                    "state": mission.state.value,
+                }
+
+            active_missions: list[dict[str, str]] = []
+            waiting_missions: list[dict[str, str]] = []
+            acceptance_pending: list[dict[str, str]] = []
+            parked_missions: list[dict[str, str]] = []
+            confirmed_role = ""
+            for mission in boards.active:
+                active_missions.append(mission_row(mission))
+                intent = store.get_execution_intent("desk:" + mission.mission_id)
+                if intent is not None and not confirmed_role:
+                    confirmed_role = intent.receipt.role.value
+            for mission in boards.waiting:
+                row = mission_row(mission)
+                if mission.state is MissionState.ACCEPTANCE_PENDING:
+                    acceptance_pending.append(row)
+                else:
+                    waiting_missions.append(row)
+            for parked_entry in boards.parked:
+                parked_missions.append(mission_row(parked_entry.mission))
+            pending_list = [
+                {
+                    "request_id": item.card.request_id,
+                    "plan_hash": item.card.plan_hash,
+                    "objective": item.objective,
+                    "revision": item.revision,
+                    "approval_stage": item.approval_stage.value,
+                }
+                for item in pending_cards
+                if not item.superseded
+            ]
+            notes_list = [
+                {
+                    "note_id": n.note_id,
+                    "request_id": n.request_id,
+                    "title": n.title,
+                    "status": n.status.value,
+                }
+                for n in open_notes
+            ]
+            items_list = [
+                {
+                    "item_id": i.item_id,
+                    "request_id": i.request_id,
+                    "title": i.title,
+                    "status": i.status.value,
+                }
+                for i in open_items
+            ]
+            zero = not any(
+                (
+                    notes_list,
+                    items_list,
+                    pending_list,
+                    active_missions,
+                    waiting_missions,
+                    acceptance_pending,
+                    parked_missions,
+                )
+            )
+            return (
+                True,
+                {
+                    "zero_orders": zero,
+                    "raw_notes": notes_list,
+                    "triage_items": items_list,
+                    "pending_scope_cards": pending_list,
+                    "active_missions": active_missions,
+                    "waiting_missions": waiting_missions,
+                    "acceptance_pending_missions": acceptance_pending,
+                    "parked_missions": parked_missions,
+                    "confirmed_intent_role": confirmed_role,
+                },
+                "",
+            )
+        except (ContinuityStoreError, sqlite3.Error, OSError, ValueError) as error:
+            return True, empty_orders, f"当前项目连续性账本无法安全读取（未尝试修复或重建）：{error}"
+        finally:
+            store.close_read_snapshot()
+
+    def _resolve_stage_and_role(
+        self,
+        *,
+        stack: str,
+        conflicts: Sequence[str],
+        orders: dict[str, Any],
+    ) -> tuple[str, str, dict[str, Any], str]:
+        """Select lifecycle stage, conservative next_action, and stage+assignment role guidance."""
+        role_service = RolePackService(workspace_root=self._control_root, allow_bundled=True)
+        stack_role_id = ""
+        if stack and stack != "unknown":
+            try:
+                stack_role_id = execution_role_for_stack(stack).value
+            except ValueError:
+                stack_role_id = ""
+
+        if conflicts:
+            stage = "conflict"
+            next_action = "RESOLVE_CONFLICTS"
+            chosen_role = "product-pm"
+            basis = "conflict_governance"
+        elif orders["acceptance_pending_missions"]:
+            stage = "acceptance_pending"
+            next_action = "AWAIT_HUMAN_ACCEPTANCE"
+            chosen_role = "test-engineer"
+            basis = "stage_verification_review"
+        elif orders["active_missions"]:
+            stage = "active_execution"
+            next_action = "RESUME_ACTIVE_MISSION"
+            if orders["confirmed_intent_role"]:
+                chosen_role = str(orders["confirmed_intent_role"])
+                basis = "confirmed_execution_intent"
+            elif stack_role_id:
+                chosen_role = stack_role_id
+                basis = "active_mission_stack_fallback"
+            else:
+                chosen_role = "product-pm"
+                basis = "active_mission_unassigned"
+        elif orders["pending_scope_cards"]:
+            stage = "scope_review"
+            next_action = "AWAIT_SCOPE_APPROVAL"
+            chosen_role = "product-pm"
+            basis = "stage_scope_approval_review"
+        elif orders["waiting_missions"]:
+            stage = "mission_waiting"
+            next_action = "REVIEW_WAITING_MISSION"
+            chosen_role = "product-pm"
+            basis = "stage_waiting_mission_review"
+        elif orders["raw_notes"] or orders["triage_items"]:
+            stage = "clarification"
+            next_action = "CLARIFY_OR_PREPARE_SCOPE"
+            chosen_role = "product-pm"
+            basis = "stage_requirement_clarification"
+        elif orders["parked_missions"]:
+            stage = "parked"
+            next_action = "RESUME_OR_NEW_REQUIREMENT"
+            chosen_role = "product-pm"
+            basis = "stage_parked_mission"
+        else:
+            stage = "zero_order"
+            next_action = "AWAIT_REQUIREMENT"
+            chosen_role = "product-pm"
+            basis = "stage_zero_order_onboarding"
+
+        role_info = role_service.describe_role(chosen_role)
+        role_info["selection_basis"] = basis
+        role_info["stage"] = stage
+        role_info["stack_execution_role"] = stack_role_id or "unresolved"
+        return stage, next_action, role_info, stack_role_id
+
+    def onboard(self, *, project_id: str = "", expect_identity: str = "") -> dict[str, Any]:
+        """Run a pure read-only single-project onboarding check and return structured guidance."""
+        observed_at = datetime.now(UTC).isoformat()
+        context, project_root, slot, identity = self._resolve_single_project(project_id)
+        if expect_identity.strip() and identity != expect_identity.strip():
+            raise AgentOnboardError(
+                "项目绑定身份与交接时不一致（目录可能已移动、替换或切换了用户账户），已停止读取，请回到驾驶舱重新确认项目。"
+            )
+
+        read_paths = [entry.path for entry in context.read_set]
+        if slot is not None and project_root != self._control_root:
+            reg_ev = local_registration_evidence(slot, context.subject_project_id)
+            if str(reg_ev) not in read_paths:
+                read_paths.append(str(reg_ev))
+
+        checks: list[dict[str, str]] = []
+        conflicts: list[str] = list(context.conflicts)
+
+        def add_check(
+            check_id: str,
+            label: str,
+            scope: str,
+            status: CheckStatus,
+            summary: str,
+        ) -> None:
+            checks.append(
+                {
+                    "id": check_id,
+                    "label": label,
+                    "scope": scope,
+                    "status": status,
+                    "summary": summary,
+                    "observed_at": observed_at,
+                }
+            )
+
+        add_check(
+            "project_binding",
+            "项目登记与目录身份",
+            context.subject_project_id,
+            "pass",
+            f"已定向绑定单个项目 {context.subject_project_id}（{context.subject.name}），来源：{context.subject.source}。",
+        )
+
+        if self._workspace_root != self._control_root:
+            conflicts.append("当前调用目录与控制根不一致，隔离工位只用于执行，不能作控制根。")
+            add_check(
+                "control_root_identity",
+                "控制根与运行身份",
+                str(self._control_root),
+                "blocked",
+                "调用目录不是控制根，请回到原工作区根目录。",
+            )
+        elif context.conflicts:
+            add_check(
+                "control_root_identity",
+                "控制根与运行身份",
+                str(self._control_root),
+                "blocked",
+                "存在运行身份冲突：" + "；".join(context.conflicts),
+            )
+        else:
+            add_check(
+                "control_root_identity",
+                "控制根与运行身份",
+                str(self._control_root),
+                "pass",
+                "控制根身份一致，无运行漂移。",
+            )
+
+        has_git = (self._control_root / ".git").exists()
+        if has_git:
+            add_check(
+                "git_isolation_readiness",
+                "本地 Git 与隔离工位条件",
+                str(self._control_root),
+                "pass",
+                "已检测到本地 .git 仓库，审批后可创建隔离工位。",
+            )
+        else:
+            add_check(
+                "git_isolation_readiness",
+                "本地 Git 与隔离工位条件",
+                str(self._control_root),
+                "warn",
+                "当前为无 .git 普通目录：只读体检、需求澄清与草稿可用；进入隔离工位施工前需先由负责人完成 Git 仓库化，开位失败时绝不回写原工程。",
+            )
+
+        ledger_present, orders, ledger_err = self._inspect_ledger(context.subject_project_id)
+        if ledger_err:
+            conflicts.append(ledger_err)
+            add_check(
+                "ledger_and_orders",
+                "项目连续性账本与工单",
+                context.subject_project_id,
+                "blocked",
+                ledger_err,
+            )
+        elif orders["zero_orders"]:
+            add_check(
+                "ledger_and_orders",
+                "项目连续性账本与工单",
+                context.subject_project_id,
+                "pass",
+                "当前项目为零工单（" + ("账本尚无本工程活动记录" if ledger_present else "尚未初始化连续性账本，未写入任何文件") + "），可直接停等负责人提出需求。",
+            )
+        else:
+            summary_parts = []
+            if orders["acceptance_pending_missions"]:
+                summary_parts.append(f"待人工签收 {len(orders['acceptance_pending_missions'])} 项")
+            if orders["active_missions"]:
+                summary_parts.append(f"进行中 Mission {len(orders['active_missions'])} 项")
+            if orders["pending_scope_cards"]:
+                summary_parts.append(f"待审批范围卡 {len(orders['pending_scope_cards'])} 项")
+            if orders["raw_notes"] or orders["triage_items"]:
+                summary_parts.append(
+                    f"待澄清/分诊原话 {len(orders['raw_notes']) + len(orders['triage_items'])} 项"
+                )
+            if orders["waiting_missions"]:
+                summary_parts.append(f"待处理/阻断 Mission {len(orders['waiting_missions'])} 项")
+            if orders["parked_missions"]:
+                summary_parts.append(f"已搁置 Mission {len(orders['parked_missions'])} 项")
+            add_check(
+                "ledger_and_orders",
+                "项目连续性账本与工单",
+                context.subject_project_id,
+                "pass",
+                "；".join(summary_parts) + "。",
+            )
+
+        proof = ApprovalProofService(self._control_root).cockpit_readiness()
+        if proof.status == "BLOCKED":
+            add_check("approval_proof", "审批人口令核验状态", str(self._control_root), "blocked", proof.reason)
+        elif proof.status == "PIN_REQUIRED":
+            add_check("approval_proof", "审批人口令核验状态", str(self._control_root), "pass", proof.reason)
+        else:
+            add_check(
+                "approval_proof",
+                "审批人口令核验状态",
+                str(self._control_root),
+                "warn",
+                proof.reason
+                or "尚未配置审批人口令；普通文件夹可先只读体检与草稿，进入受管审批与派工前建议登记审批人口令。",
+            )
+
+        try:
+            vault = resolve_spec_vault(self._control_root)
+            vault_status = vault.status()
+        except SpecVaultError as error:
+            add_check("spec_vault", "只读规范库绑定", "user-profile", "warn", f"规范库状态异常：{error}")
+        else:
+            if vault_status == "ready":
+                source_label = "外部只读共享库" if vault.bound else "工作空间内置库"
+                add_check(
+                    "spec_vault",
+                    "只读规范库绑定",
+                    str(vault.root),
+                    "pass",
+                    f"已绑定只读规范库（{source_label}）。",
+                )
+            elif vault_status == "unconfigured":
+                add_check(
+                    "spec_vault",
+                    "只读规范库绑定",
+                    "user-profile",
+                    "unchecked",
+                    "本机未绑定外部只读规范库；如需强规范校验请由负责人通过 spec vault set 绑定。",
+                )
+            else:
+                add_check(
+                    "spec_vault",
+                    "只读规范库绑定",
+                    str(vault.root),
+                    "warn",
+                    "已绑定只读规范库但当前不可读取，请核查路径或重新绑定。",
+                )
+
+        add_check(
+            "remote_gates",
+            "远端仓库与云端门禁",
+            "remote",
+            "unchecked",
+            "只读入门体检不联网刷新远端，未核验 GitHub 连通性或远端门禁。",
+        )
+
+        docs = _discover_project_docs(project_root, self._control_root)
+        stage, next_action, role_info, _stack_role = self._resolve_stage_and_role(
+            stack=context.subject.stack,
+            conflicts=conflicts,
+            orders=orders,
+        )
+
+        read_boundary = (
+            {
+                "ledger_present": True,
+                "mode": "ephemeral_temp_snapshot_cleaned",
+                "workspace_and_ledger_mutated": False,
+                "ephemeral_temp_snapshot_cleaned": True,
+                "summary": (
+                    "原工程目录与原连续性账本只读未修改；为避免 Windows SQLite WAL 锁冲突，"
+                    "底层在系统临时目录创建一次性只读快照并在返回前清理，返回记录按 project_id 严格过滤。"
+                ),
+            }
+            if ledger_present
+            else {
+                "ledger_present": False,
+                "mode": "no_ledger_zero_io",
+                "workspace_and_ledger_mutated": False,
+                "ephemeral_temp_snapshot_cleaned": True,
+                "summary": "当前项目尚未创建连续性账本，未写入任何文件，也未创建临时快照。",
+            }
+        )
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "read_only": True,
+            "read_boundary": read_boundary,
+            "observed_at": observed_at,
+            "project": {
+                "project_id": context.subject_project_id,
+                "name": context.subject.name,
+                "stack": context.subject.stack,
+                "source": context.subject.source,
+                "relative_root": context.subject.path,
+                "project_root": str(project_root),
+                "workspace_root": str(self._workspace_root),
+                "control_root": str(self._control_root),
+                "binding_identity": identity,
+                "has_git": has_git,
+            },
+            "stage": stage,
+            "next_action": next_action,
+            "zero_orders": bool(orders["zero_orders"]),
+            "orders": orders,
+            "role": role_info,
+            "checks": checks,
+            "conflicts": conflicts,
+            "suggested_docs": docs,
+            "read_set": read_paths,
+            "protocol": {
+                "stop_and_wait_on_zero_order": True,
+                "clarify_ambiguous_before_scope": True,
+                "clarify_gate_command": "agent clarify",
+                "no_edits_before_scope_approval": True,
+                "no_write_fallback_to_main_project_on_worktree_failure": True,
+                "no_auto_fix_or_network_refresh": True,
+            },
+        }

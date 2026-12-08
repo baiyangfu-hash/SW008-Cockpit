@@ -22,7 +22,7 @@ M1_SUITES = (
 M2_SUITES = (
     "test_m2a_tracks", "test_m2a_triage", "test_m2a_register", "test_m2a_daily", "test_m2a_workbench",
     "test_m2b_desk", "test_m2b_focus", "test_m2b_specs", "test_m2_desk_handoff",
-    "test_installed_role_orient", "test_optional_github",
+    "test_installed_role_orient", "test_agent_onboard", "test_optional_github",
     "test_spec_vault", "test_spec_vault_cli", "test_spec_vault_consumers",
     "test_project_spec_snapshot", "test_spec_coverage_report",
 )
@@ -351,7 +351,7 @@ def main() -> int:
         # Only after empty-folder reads, add explicit user fixtures to verify uninstall preservation.
         for root in workspaces:
             sentinel = root / "用户资料 保留.txt"
-            content = "uninstall must preserve this user file\n".encode("utf-8")
+            content = b"uninstall must preserve this user file\n"
             sentinel.write_bytes(content)
             before[str(root)][sentinel.name] = hashlib.sha256(content).hexdigest()
         if python.is_file():

@@ -12,6 +12,8 @@ from PySide6.QtQuickControls2 import QQuickStyle
 
 from auto_pm.config.app_config import AutoPmConfig
 from auto_pm.core.pm_cockpit_service import PmCockpitService
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError
+from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 
@@ -52,6 +54,10 @@ def shutdown_cockpit(engine: QQmlApplicationEngine, bridge: PmCockpitBridge, tim
 
 def run_boss_cockpit(workspace_root: str, debug: bool = False, *, control_root: str | None = None) -> int:
     """Run the user-friendly default screen without constructing legacy services."""
+    try:
+        record_runtime_locator()
+    except (OSError, RuntimeLocatorError, PersonalWorkspaceError):
+        pass
     app = QGuiApplication.instance() or QGuiApplication(sys.argv)
     QQuickStyle.setStyle("Basic")
 
@@ -72,7 +78,7 @@ def run_boss_cockpit(workspace_root: str, debug: bool = False, *, control_root: 
         )
         engine.rootContext().setContextProperty("localWorkspaceRegistration", register)
 
-        def rebind_after_registration():
+        def rebind_after_registration() -> None:
             nonlocal reload_window
             reload_window = True
             QTimer.singleShot(0, app.quit)
