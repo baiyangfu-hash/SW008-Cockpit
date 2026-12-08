@@ -21,10 +21,15 @@ from auto_pm.application.core import release_ops as ops
 from auto_pm.application.core import release_wiring as wiring
 from auto_pm.application.core.github_integration import github_enabled
 from auto_pm.application.core.memory_gate_arming import arm_for_heavy_job
+from auto_pm.application.core.paths import WorkspacePaths
 from auto_pm.application.core.release_deploy import DeployError
 from auto_pm.application.core.release_ledger import LedgerError
 from auto_pm.application.core.release_trial_service import ReleaseTrialError, ReleaseTrialService
-from auto_pm.application.core.update_check_service import PORTABLE_ZIP_NAME, check_for_updates
+from auto_pm.application.core.update_check_service import (
+    OFFICIAL_RELEASES_INDEX_URL,
+    PORTABLE_ZIP_NAME,
+    check_for_updates,
+)
 from auto_pm.contracts.user_evidence import user_evidence_problem
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
 from auto_pm.ui.cli.caller_path import CallerPath
@@ -42,17 +47,18 @@ def _root(ctx: click.Context) -> Path:
 def _read_only_root(ctx: click.Context) -> Path:
     root_ctx = ctx.find_root()
     app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
-    workspace_root = str(
+    workspace_arg = str(
         (app_ctx.workspace_root if app_ctx is not None else None)
         or root_ctx.params.get("workspace")
-        or os.getcwd()
+        or ""
     )
-    control_root = str(
+    control_arg = str(
         (app_ctx.control_root if app_ctx is not None else None)
         or root_ctx.params.get("control_root")
-        or workspace_root
+        or ""
     )
-    return Path(control_root)
+    resolved = WorkspacePaths.resolve(workspace_arg, control_arg)
+    return resolved.control_root
 
 
 @click.group(name="release")
@@ -242,6 +248,8 @@ def release_check_update(ctx: click.Context, as_json: bool) -> None:
     click.echo(result.message)
     if result.release_url:
         click.echo(f"官方发布页：{result.release_url}")
+    elif result.status == "unavailable":
+        click.echo(f"手动下载入口（官方 Releases 页）：{OFFICIAL_RELEASES_INDEX_URL}")
     if result.zip_sha256:
         click.echo(f"{PORTABLE_ZIP_NAME} SHA-256：{result.zip_sha256}")
     if result.notes_summary:

@@ -4,13 +4,15 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from threading import Thread
+from typing import Any
 
 from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 
 from auto_pm import __version__
 from auto_pm.application.core.update_check_service import (
     DEFAULT_TIMEOUT_SECONDS,
+    OFFICIAL_RELEASES_INDEX_URL,
     UpdateCheckResult,
     check_for_updates,
     is_trusted_release_url,
@@ -47,6 +49,7 @@ class UpdateCheckBridge(QObject):
         self._zip_sha256 = ""
         self._notes_summary = ""
         self._checked_at = ""
+        self._copy_status = ""
         self._job: Future[UpdateCheckResult] | None = None
         self._closed = False
         self._timer = QTimer(self)
@@ -81,6 +84,18 @@ class UpdateCheckBridge(QObject):
     def releaseUrl(self) -> str:
         return self._release_url
 
+    @Property(str, constant=True)
+    def officialReleasesUrl(self) -> str:
+        return OFFICIAL_RELEASES_INDEX_URL
+
+    @Property(str, notify=changed)
+    def actionUrl(self) -> str:
+        return self._release_url or OFFICIAL_RELEASES_INDEX_URL
+
+    @Property(str, notify=changed)
+    def copyStatus(self) -> str:
+        return self._copy_status
+
     @Property(str, notify=changed)
     def zipSha256(self) -> str:
         return self._zip_sha256
@@ -99,6 +114,7 @@ class UpdateCheckBridge(QObject):
             return
         self._state = "checking"
         self._checking = True
+        self._copy_status = ""
         self._message = "正在检查官方最新正式版（只读）…"
         self.changed.emit()
 
@@ -166,9 +182,23 @@ class UpdateCheckBridge(QObject):
 
     @Slot(result=bool)
     def openReleasePage(self) -> bool:
-        if self._closed or not is_trusted_release_url(self._release_url):
+        target = self._release_url or OFFICIAL_RELEASES_INDEX_URL
+        if self._closed or not is_trusted_release_url(target):
             return False
-        return bool(QDesktopServices.openUrl(QUrl(self._release_url)))
+        return bool(QDesktopServices.openUrl(QUrl(target)))
+
+    @Slot(result=bool)
+    def copyOfficialReleasesUrl(self) -> bool:
+        target = self._release_url or OFFICIAL_RELEASES_INDEX_URL
+        if self._closed or not is_trusted_release_url(target):
+            return False
+        clipboard: Any = QGuiApplication.clipboard()
+        if clipboard is None:
+            return False
+        clipboard.setText(target)
+        self._copy_status = f"已复制官方发布页地址：{target}"
+        self.changed.emit()
+        return True
 
     def pending(self) -> bool:
         return self._job is not None and not self._job.done()

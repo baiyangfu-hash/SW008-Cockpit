@@ -9,13 +9,14 @@ Security & product boundaries:
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -25,6 +26,7 @@ from auto_pm.application.core.github_integration import github_preference
 SCHEMA_VERSION = "update-check.v1"
 OFFICIAL_REPO = "baiyangfu-hash/SW008-Cockpit"
 OFFICIAL_LATEST_API_URL = f"https://api.github.com/repos/{OFFICIAL_REPO}/releases/latest"
+OFFICIAL_RELEASES_INDEX_URL = f"https://github.com/{OFFICIAL_REPO}/releases"
 OFFICIAL_RELEASE_TAG_PREFIX = f"https://github.com/{OFFICIAL_REPO}/releases/tag/"
 PORTABLE_ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
 DEFAULT_TIMEOUT_SECONDS = 6.0
@@ -48,8 +50,10 @@ def parse_semver(raw: str) -> tuple[int, int, int] | None:
 
 
 def is_trusted_release_url(url: str) -> bool:
-    """Allow only canonical official tag Release URLs with no query, fragment, or path traversal."""
+    """Allow only the canonical official Releases index or tag Release URL (no query/fragment/traversal)."""
     candidate = url.strip()
+    if candidate == OFFICIAL_RELEASES_INDEX_URL:
+        return True
     if not candidate.startswith(OFFICIAL_RELEASE_TAG_PREFIX):
         return False
     tag = candidate[len(OFFICIAL_RELEASE_TAG_PREFIX) :]
@@ -150,6 +154,7 @@ class UpdateCheckResult:
             "has_update": self.has_update,
             "message": self.message,
             "release_url": self.release_url,
+            "official_releases_url": OFFICIAL_RELEASES_INDEX_URL,
             "zip_sha256": self.zip_sha256,
             "notes_summary": self.notes_summary,
             "checked_at": self.checked_at,
@@ -157,7 +162,7 @@ class UpdateCheckResult:
 
 
 def _now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _offline_result(current_display: str, checked_at: str) -> UpdateCheckResult:
@@ -287,16 +292,16 @@ def check_for_updates(
             "暂时无法连接 GitHub 发布服务以检查更新；本地功能照常。",
             checked_at,
         )
-    except TimeoutError:
+    except (OSError, http.client.HTTPException) as error:
+        if isinstance(error, TimeoutError):
+            return _unavailable_result(
+                current_display,
+                "检查更新超时（暂时无法连接 GitHub 发布服务）；本地功能照常。",
+                checked_at,
+            )
         return _unavailable_result(
             current_display,
-            "检查更新超时（暂时无法连接 GitHub 发布服务）；本地功能照常。",
-            checked_at,
-        )
-    except OSError:
-        return _unavailable_result(
-            current_display,
-            "暂时无法连接 GitHub 发布服务以检查更新；本地功能照常。",
+            "暂时无法从 GitHub 发布服务完整读取更新信息；本地功能照常。可复制或打开下方官方 Releases 页手动核对。",
             checked_at,
         )
 
@@ -361,7 +366,7 @@ def check_for_updates(
             has_update=True,
             message=(
                 f"发现官方新版本 v{latest_display}（当前 v{current_display}）。"
-                f"请点击「打开官方发布页」下载 {PORTABLE_ZIP_NAME}，核对 SHA-256 后解压到新目录使用（请勿原地覆盖当前目录）。"
+                f"请点击「打开官方发布页」下载 {PORTABLE_ZIP_NAME}，核对 SHA-256 后解压到新目录并保留旧包（请勿原地覆盖当前目录）。"
             ),
             release_url=html_url,
             zip_sha256=zip_sha256,

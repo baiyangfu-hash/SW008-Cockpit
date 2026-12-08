@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ from click.testing import CliRunner
 
 import auto_pm
 from auto_pm.application.core import github_integration as integration
+from auto_pm.application.core import paths as pm_paths
 from auto_pm.application.core import update_check_service as updater
 from auto_pm.ui.cli.__main__ import cli
 
@@ -196,7 +198,8 @@ def test_update_available_up_to_date_and_sha256_extraction(
 def test_refuses_untrusted_urls_redirects_drafts_prereleases_and_oversized(
     isolated_workspace: Path, release_server: _ReleaseServer
 ) -> None:
-    # 1. Canonical official URL validation matrix.
+    # 1. Canonical official URL validation matrix (both Releases index and version tag URLs).
+    assert updater.is_trusted_release_url(updater.OFFICIAL_RELEASES_INDEX_URL) is True
     assert updater.is_trusted_release_url(OFFICIAL_V9_URL) is True
     for bad_url in (
         "http://github.com/baiyangfu-hash/SW008-Cockpit/releases/tag/v9.9.9",
@@ -346,6 +349,121 @@ def test_timeout_http_errors_and_inflight_offline_toggle(
     assert res.release_url == ""
 
 
+def test_truncated_chunked_response_returns_structured_unavailable_for_service_and_cli(
+    isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-stream HTTP disconnect (IncompleteRead) must degrade cleanly in both service and CLI."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(4)
+    port = listener.getsockname()[1]
+    stop = Event()
+
+    def serve() -> None:
+        listener.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                conn, _addr = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\n\r\n"
+                        b"20\r\n{\"tag_name\":\"v9"
+                    )
+                except OSError:
+                    pass
+
+    thread = Thread(target=serve, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{port}/repos/{updater.OFFICIAL_REPO}/releases/latest"
+    try:
+        res = updater.check_for_updates(
+            isolated_workspace,
+            current_version="1.3.4",
+            timeout_seconds=3.0,
+            endpoint_url=url,
+            allow_test_endpoint=True,
+        )
+        assert res.status == "unavailable"
+        assert res.has_update is False
+        assert res.release_url == ""
+        assert "已是最新" not in res.message
+        assert res.to_dict()["official_releases_url"] == updater.OFFICIAL_RELEASES_INDEX_URL
+
+        # Also verify CLI `release check-update --json` returns structured JSON (exit 0), never an unhandled traceback.
+        real_check = updater.check_for_updates
+
+        def check_loopback(root: str | Path, **kwargs: Any) -> updater.UpdateCheckResult:
+            return real_check(root, endpoint_url=url, allow_test_endpoint=True, **kwargs)
+
+        monkeypatch.setattr("auto_pm.ui.cli.release.check_for_updates", check_loopback)
+        runner = CliRunner()
+        cli_res = runner.invoke(cli, ["-w", str(isolated_workspace), "release", "check-update", "--json"])
+        assert cli_res.exit_code == 0, cli_res.output
+        parsed = json.loads(cli_res.output)
+        assert parsed["status"] == "unavailable"
+        assert parsed["official_releases_url"] == updater.OFFICIAL_RELEASES_INDEX_URL
+    finally:
+        stop.set()
+        listener.close()
+        thread.join(timeout=3.0)
+
+
+def test_cli_check_update_resolves_workspace_from_subdir_and_remembered_preference_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without -w, CLI must resolve the workspace root (subdir anchor or remembered preference)
+    before checking manual offline mode, making ZERO network requests.
+    """
+    config = tmp_path / "user-config" / ".auto-pm-workspace"
+    monkeypatch.setattr(pm_paths, "get_config_file_path", lambda: str(config))
+    monkeypatch.setattr(integration, "get_config_file_path", lambda: str(config))
+    for var in ("AUTO_PM_WORKSPACE", "AUTO_PM_CONTROL_ROOT", "AUTO_PM_CALLER_CWD"):
+        monkeypatch.delenv(var, raising=False)
+
+    def forbid_network(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Manual offline workspace must trigger zero network calls")
+
+    monkeypatch.setattr("urllib.request.OpenerDirector.open", forbid_network)
+
+    # Case 1: Invoked from a nested subdirectory of an offline workspace (discovered via .git anchor).
+    ws_anchor = tmp_path / "anchored-ws"
+    (ws_anchor / ".git").mkdir(parents=True)
+    subdir = ws_anchor / "pkg" / "nested"
+    subdir.mkdir(parents=True)
+    integration.save_github_enabled(ws_anchor, False)
+
+    runner = CliRunner()
+    monkeypatch.chdir(subdir)
+    res_sub = runner.invoke(cli, ["release", "check-update", "--json"])
+    assert res_sub.exit_code == 0, res_sub.output
+    data_sub = json.loads(res_sub.output)
+    assert data_sub["status"] == "offline"
+    assert data_sub["has_update"] is False
+
+    # Case 2: Invoked from an unrelated cwd while remembered preference points to an offline workspace.
+    ws_remembered = tmp_path / "remembered-ws"
+    ws_remembered.mkdir()
+    integration.save_github_enabled(ws_remembered, False)
+    pm_paths.write_workspace_preference(str(ws_remembered))
+    unrelated = tmp_path / "elsewhere"
+    unrelated.mkdir()
+    monkeypatch.chdir(unrelated)
+    res_pref = runner.invoke(cli, ["release", "check-update", "--json"])
+    assert res_pref.exit_code == 0, res_pref.output
+    data_pref = json.loads(res_pref.output)
+    assert data_pref["status"] == "offline"
+    assert data_pref["has_update"] is False
+    assert list(ws_remembered.iterdir()) == []
+
+
 def test_cli_release_check_update_offline_skips_app_context_and_never_runs_gh(
     isolated_workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -404,11 +522,18 @@ http_calls: list[str] = []
 opened_urls: list[str] = []
 errors: list[BaseException] = []
 real_open = urllib.request.OpenerDirector.open
+server_mode = {"fail_api": False}
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         http_calls.append(self.path)
+        if server_mode["fail_api"]:
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b'{"message":"api temporarily unavailable"}')
+            return
         payload = json.dumps(
             {
                 "tag_name": "v9.9.9",
@@ -524,29 +649,42 @@ def exercise() -> None:
         wait_until(lambda: update_bridge.property("state") == "offline")
         assert startup_opener_calls == []
         assert http_calls == []
-        assert update_bridge.openReleasePage() is False
-        open_btn = find_item("openReleasePageButton")
-        assert open_btn is not None and not open_btn.isVisible()
+        assert update_bridge.property("actionUrl") == update_check_service.OFFICIAL_RELEASES_INDEX_URL
 
-        # 3. Switch online and recheck against loopback official Release payload.
+        # 3. API-only failure while browser remains available: must NOT claim up-to-date,
+        #    must still allow copying and explicitly opening the fixed official Releases index URL.
         github_integration.save_github_enabled(workspace, True)
+        server_mode["fail_api"] = True
+        click("recheckUpdateButton")
+        wait_until(lambda: update_bridge.property("state") == "unavailable")
+        assert len(http_calls) == 1
+        assert "已是最新" not in str(update_bridge.property("message"))
+        assert update_bridge.property("releaseUrl") == ""
+        assert update_bridge.property("actionUrl") == update_check_service.OFFICIAL_RELEASES_INDEX_URL
+        click("copyReleaseUrlButton")
+        wait_until(lambda: app.clipboard().text() == update_check_service.OFFICIAL_RELEASES_INDEX_URL)
+        click("openReleasePageButton")
+        wait_until(lambda: opened_urls == [update_check_service.OFFICIAL_RELEASES_INDEX_URL])
+
+        # 4. API recovers returning v9.9.9: now shows SHA-256, plain-text notes, and opens tag URL.
+        server_mode["fail_api"] = False
         click("recheckUpdateButton")
         wait_until(lambda: update_bridge.property("state") == "update_available")
         assert update_bridge.property("hasUpdate") is True
         assert update_bridge.property("latestVersion") == "9.9.9"
         assert update_bridge.property("zipSha256") == SAMPLE_SHA
-        assert len(http_calls) == 1
+        assert len(http_calls) == 2
         sha_label = find_item("updateCheckSha256")
         assert sha_label is not None and sha_label.isVisible() and SAMPLE_SHA in str(sha_label.property("text"))
         notes_label = find_item("updateCheckNotes")
         assert notes_label is not None and notes_label.isVisible()
         assert "<b>Not HTML</b>" in str(notes_label.property("text"))
 
-        # 4. Clicking openReleasePageButton opens only the canonical official URL via QDesktopServices.
+        # 5. Clicking openReleasePageButton now opens the version-specific canonical tag URL.
         click("openReleasePageButton")
-        wait_until(lambda: opened_urls == [OFFICIAL_URL])
+        wait_until(lambda: opened_urls == [update_check_service.OFFICIAL_RELEASES_INDEX_URL, OFFICIAL_URL])
 
-        # 5. Clean window close stops timers and exits normally.
+        # 6. Clean window close stops timers and exits normally.
         assert window.close()
         assert not update_bridge._timer.isActive()
     except BaseException as exc:
@@ -630,5 +768,8 @@ def test_installed_gui_check_update_click_triggered_and_clean_close(tmp_path: Pa
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     summary = json.loads(report.read_text(encoding="utf-8"))
-    assert summary == {"http_calls": 1, "opened_urls": [OFFICIAL_V9_URL]}
+    assert summary == {
+        "http_calls": 2,
+        "opened_urls": [updater.OFFICIAL_RELEASES_INDEX_URL, OFFICIAL_V9_URL],
+    }
     assert list(workspace.iterdir()) == []

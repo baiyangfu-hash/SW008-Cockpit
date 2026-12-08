@@ -238,8 +238,24 @@ ApplicationWindow {
                 Layout.fillWidth: true
             }
             Label {
+                objectName: "updateCheckTargetUrl"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.actionUrl
+                text: visible ? "官方发布页地址：" + updateCheckBridge.actionUrl : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckCopyStatus"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.copyStatus
+                text: visible ? updateCheckBridge.copyStatus : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                Layout.fillWidth: true
+            }
+            Label {
                 objectName: "updateCheckBoundaryNotice"
-                text: "安全边界：仅只读核对官方 Release，绝不静默下载或原地覆盖当前程序目录。升级时请从官方发布页下载便携包并解压到新目录，历史台账将自动沿用。"
+                text: "安全边界：仅只读核对官方 Release，绝不静默下载或原地覆盖当前程序目录。升级时请从官方发布页下载后解压到新目录，保留旧包以便必要时切回。"
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 opacity: 0.78
@@ -253,12 +269,23 @@ ApplicationWindow {
                 enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
                 onClicked: updateCheckBridge.checkForUpdates()
             }
+            Button {
+                objectName: "copyReleaseUrlButton"
+                text: "复制地址"
+                Accessible.name: "复制官方发布页地址"
+                visible: typeof updateCheckBridge !== "undefined"
+                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                onClicked: updateCheckBridge.copyOfficialReleasesUrl()
+            }
             Item { Layout.fillWidth: true }
             Button {
                 objectName: "openReleasePageButton"
-                text: "打开官方发布页"
-                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.releaseUrl
-                enabled: visible && !updateCheckBridge.checking
+                text: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.releaseUrl
+                    ? "打开官方发布页"
+                    : "打开官方 Releases 页"
+                Accessible.name: text
+                visible: typeof updateCheckBridge !== "undefined"
+                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
                 onClicked: updateCheckBridge.openReleasePage()
             }
             Button {
