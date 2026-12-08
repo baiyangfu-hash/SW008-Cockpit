@@ -226,6 +226,21 @@ class PmCockpitService:
             notices=tuple(dict.fromkeys(notices)),
         )
 
+    @staticmethod
+    def _authoritative_run(runs: tuple[RunItem, ...]) -> RunItem | None:
+        """Select the authoritative run preserving ``list_runs`` newest-first ordering.
+
+        Non-terminal runs take precedence over terminal runs (so a failed run replaced by an
+        active run never shadows the replacement even on equal timestamps); among terminal runs,
+        the newest non-cancelled run wins.
+        """
+        terminal = {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED}
+        return (
+            next((item for item in runs if item.state not in terminal), None)
+            or next((item for item in runs if item.state is not RunState.CANCELLED), None)
+            or (runs[0] if runs else None)
+        )
+
     def _project_workstation(
         self,
         mission: Mission,
@@ -235,22 +250,35 @@ class PmCockpitService:
     ) -> tuple[str, str, str, str, str]:
         """Authoritatively project workstation visibility from persisted Run + ExecutionIntent.
 
-        Never infers project or workstation ownership from branch names.
+        Never infers project or workstation ownership from branch names, and never borrows
+        another mission's Work via project-level fallback.
         """
         providers = mission.authority.routing.allowed_providers
-        work = self._primary_work(mission, facts.works)
-        runs: tuple[RunItem, ...] = (
-            facts.runs_by_work.get(work.work_id, ()) if work is not None else ()
-        )
-        active_runs = [
-            item
-            for item in runs
-            if item.state not in (RunState.CANCELLED,)
-        ]
-        latest_run: RunItem | None = active_runs[-1] if active_runs else (runs[-1] if runs else None)
-        intent = (
+        work_id = (mission.root_work_id or "").strip()
+        if not work_id:
+            runs: tuple[RunItem, ...] = ()
+        elif work_id in facts.runs_by_work:
+            runs = facts.runs_by_work[work_id]
+        elif self._store.db_path.is_file():
+            runs = self._store.list_runs(work_id, include_terminal=True)
+        else:
+            runs = ()
+
+        latest_run = self._authoritative_run(runs)
+        raw_intent = (
             self._store.get_execution_intent("desk:" + mission.mission_id)
             if self._store.db_path.is_file()
+            else None
+        )
+        # Only pair ExecutionIntent with latest_run when it describes that same run (or before run creation).
+        intent = (
+            raw_intent
+            if raw_intent is not None
+            and (
+                latest_run is None
+                or not raw_intent.receipt.run_id
+                or raw_intent.receipt.run_id == latest_run.run_id
+            )
             else None
         )
 
@@ -285,6 +313,8 @@ class PmCockpitService:
         elif mission.state is MissionState.ACTIVE:
             if latest_run is not None and latest_run.state in (RunState.FAILED, RunState.BLOCKED):
                 ws_status = "已交件，独立品控阻塞"
+            elif latest_run is not None and latest_run.state is RunState.VERIFYING:
+                ws_status = "已交件，独立品控未通过／待复核"
             elif latest_run is not None or intent is not None:
                 ws_status = "工位已开"
             elif providers:

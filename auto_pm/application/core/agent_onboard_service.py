@@ -388,15 +388,27 @@ class AgentOnboardService:
             open_items = store.list_items(project_id, OPEN_INTAKE_STATUSES)
 
             def mission_row(mission: Mission) -> dict[str, str]:
-                intent = store.get_execution_intent("desk:" + mission.mission_id)
+                raw_intent = store.get_execution_intent("desk:" + mission.mission_id)
                 runs: tuple[RunItem, ...] = (
                     store.list_runs(mission.root_work_id, include_terminal=True)
                     if mission.root_work_id
                     else ()
                 )
-                non_cancelled = [item for item in runs if item.state is not RunState.CANCELLED]
+                terminal = {RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED}
                 latest_run: RunItem | None = (
-                    non_cancelled[-1] if non_cancelled else (runs[-1] if runs else None)
+                    next((item for item in runs if item.state not in terminal), None)
+                    or next((item for item in runs if item.state is not RunState.CANCELLED), None)
+                    or (runs[0] if runs else None)
+                )
+                intent = (
+                    raw_intent
+                    if raw_intent is not None
+                    and (
+                        latest_run is None
+                        or not raw_intent.receipt.run_id
+                        or raw_intent.receipt.run_id == latest_run.run_id
+                    )
+                    else None
                 )
                 run_id = (
                     latest_run.run_id
@@ -421,13 +433,19 @@ class AgentOnboardService:
                 if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):
                     ws_status = "已人工签收"
                 elif mission.state is MissionState.ACCEPTANCE_PENDING:
-                    ws_status = "品控已通过，待人工签收"
+                    has_checkpoint = (
+                        latest_run is not None
+                        and store.latest_checkpoint(latest_run.run_id) is not None
+                    )
+                    ws_status = "品控已通过，待人工签收" if has_checkpoint else "已交件，待品控复核"
                 elif mission.state is MissionState.ACTIVE:
                     if latest_run is not None and latest_run.state in (
                         RunState.FAILED,
                         RunState.BLOCKED,
                     ):
                         ws_status = "已交件，独立品控阻塞"
+                    elif latest_run is not None and latest_run.state is RunState.VERIFYING:
+                        ws_status = "已交件，独立品控未通过／待复核"
                     elif latest_run is not None or intent is not None:
                         ws_status = "工位已开"
                     else:

@@ -115,6 +115,7 @@ def _init_project_repo(tmp_path: Path, *, pid: str, pin: str) -> Path:
     _git(repo, "init", "-b", "main")
     _git(repo, "config", "user.name", "Synthetic Owner")
     _git(repo, "config", "user.email", "owner@example.invalid")
+    (repo / ".gitignore").write_bytes(b".auto-pm/\n__pycache__/\n.pytest_cache/\n")
 
     proj = repo / pid
     proj.mkdir()
@@ -147,7 +148,6 @@ def _init_project_repo(tmp_path: Path, *, pid: str, pin: str) -> Path:
     _bind_synthetic_spec_vault(tmp_path)
     ContinuityStore(repo).initialize("2026-12-08T00:00:00Z", "synthetic")
     AgentRegistryService(repo).register("gemini")
-    AgentRegistryService(repo).register("codex")
     return repo
 
 
@@ -398,13 +398,17 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert gui1 == gui2
 
     # Three-state separation:
-    # (1) Failing QC submission MUST NOT jump to ACCEPTANCE_PENDING.
+    # (1) Failing QC submission moves Run -> VERIFYING while keeping Mission ACTIVE:
+    #     must distinguish rejected/pending QC from `工位已开` AND from `品控已通过，待人工签收`
+    #     across both cockpit snapshot and cross-conversation onboard.
     (station / pid / "app.py").write_bytes(b"VALUE = 999\n")
     bad_submit = invoke_desk("submit")
     assert bad_submit.exit_code != 0, bad_submit.output
     card_after_bad = cockpit.snapshot().boards[0].active[0]
-    assert card_after_bad.workstation_status != "品控已通过，待人工签收"
+    assert card_after_bad.workstation_status == "已交件，独立品控未通过／待复核"
     assert card_after_bad.acceptance_pending is False
+    conv_after_bad = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    assert conv_after_bad["resume_pointers"]["missions"][0]["workstation_status"] == "已交件，独立品控未通过／待复核"
 
     # (2) Passing QC submission reaches `品控已通过，待人工签收`.
     (station / pid / "app.py").write_bytes(b"VALUE = 2\n")
@@ -416,11 +420,177 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert card_waiting.acceptance_pending is True
     assert card_waiting.can_accept is True
     assert card_waiting.run_id == run_id
+    conv_waiting = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    assert conv_waiting["resume_pointers"]["missions"][0]["workstation_status"] == "品控已通过，待人工签收"
 
-    # (3) Owner acceptance transitions to `已人工签收`.
+    # (3) Owner acceptance transitions to `已人工签收`, preserving its own run_id & workstation_path.
     PmFacadeService(repo).accept(approved.mission_id, approval_pin=pin)
     board_closed = cockpit.snapshot().boards[0]
     assert board_closed.closed[0].workstation_status == "已人工签收"
+    assert board_closed.closed[0].run_id == run_id
+    assert Path(board_closed.closed[0].workstation_path).resolve() == station.resolve()
+
+
+def test_newest_run_wins_and_closed_mission_never_borrows_active_workstation(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for authoritative run selection and mission isolation:
+    1. When an older FAILED run is replaced by a newer RUNNING run on the same Work,
+       both PmCockpitService and AgentOnboardService must select the newest run (never oldest).
+    2. When an older accepted/closed mission is displayed alongside a newer active mission,
+       the closed mission's card must resolve strictly from its own root_work_id and NEVER
+       borrow the active mission's run_id or workstation_path.
+    """
+    pid = "SW-2099-983"
+    pin = "Slice1BIsoPin01"
+    repo = _init_project_repo(tmp_path, pid=pid, pin=pin)
+    (repo / pid / "extra.py").write_bytes(b"EXTRA = 1\n")
+    _git(repo, "add", f"{pid}/extra.py")
+    _git(repo, "commit", "-m", "add extra.py for second mission")
+
+    cred_file = tmp_path / "gemini-iso.key"
+    DeskCredentialStore(repo).issue_to_file("gemini", pin=pin, destination=cred_file)
+    runner = CliRunner()
+
+    def plan_approve_focus(req_id: str, dirty_rel: str, objective: str) -> Any:
+        planned = runner.invoke(
+            cli,
+            [
+                "-w",
+                str(repo),
+                "pm",
+                "plan",
+                "--project-id",
+                pid,
+                "--request-id",
+                req_id,
+                "--objective",
+                objective,
+                "--acceptance",
+                "pytest 通过",
+                "--kind",
+                "iteration",
+                "--scope",
+                dirty_rel,
+                "--scope",
+                f"{pid}/test_app.py",
+                "--declared-dirty",
+                dirty_rel,
+                "--risk",
+                "低风险",
+                "--non-goal",
+                "不改其他模块",
+                "--allowed-provider",
+                "gemini",
+                "--original-request",
+                objective,
+                "--safety-circuit",
+                "否",
+                "--check",
+                "git -C {worktree} diff --check => 0",
+                "--rollback",
+                "恢复修改文件",
+            ],
+        )
+        assert planned.exit_code == 0, planned.output
+        plan_hash = json.loads(planned.output)["plan_hash"]
+        approved = PmFacadeService(repo).approve_pending_planning_scope_card(
+            req_id,
+            expected_plan_hash=plan_hash,
+            approver="",
+            approval_evidence_ref="",
+            approval_pin=pin,
+        )
+        MissionSwitchService(repo).switch(
+            project_id=pid,
+            to_mission_id=approved.mission_id,
+            reason=f"聚焦 {req_id}",
+            summary="切换聚焦",
+            as_owner="",
+            approval_evidence_ref="",
+            approval_pin=pin,
+        )
+        return approved
+
+    def invoke_desk(req_id: str, action: str) -> Any:
+        monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
+        monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(cred_file))
+        try:
+            return runner.invoke(
+                cli,
+                ["-w", str(repo), "agent", "desk", action, "--project-id", pid, "--request-id", req_id],
+            )
+        finally:
+            monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
+            monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
+
+    # 1. Mission A completes and is accepted (its terminal Work is omitted from `_snapshot_facts`).
+    m1 = plan_approve_focus("REQ-S1B-M1", f"{pid}/app.py", "完成任务一并签收")
+    claim1 = invoke_desk("REQ-S1B-M1", "claim")
+    assert claim1.exit_code == 0, claim1.output
+    data1 = json.loads(claim1.output)
+    run1_id = data1["run_id"]
+    station1 = Path(data1["workstation"])
+    (station1 / pid / "app.py").write_bytes(b"VALUE = 2\n")
+    submit1 = invoke_desk("REQ-S1B-M1", "submit")
+    assert submit1.exit_code == 0, submit1.output
+    PmFacadeService(repo).accept(m1.mission_id, approval_pin=pin)
+
+    # 2. Mission B becomes active and claims its own workstation.
+    m2 = plan_approve_focus("REQ-S1B-M2", f"{pid}/extra.py", "开启任务二并检验最新运行选择")
+    claim2 = invoke_desk("REQ-S1B-M2", "claim")
+    assert claim2.exit_code == 0, claim2.output
+    data2 = json.loads(claim2.output)
+    run2_id = data2["run_id"]
+    station2 = Path(data2["workstation"])
+    assert run2_id != run1_id and station2.resolve() != station1.resolve()
+
+    # Insert an older FAILED run under Mission B's Work so list_runs() returns [run2(RUNNING), run_old(FAILED)].
+    store = ContinuityStore(repo)
+    old_run_id = "RUN-OLD-FAILED-001"
+    old_station = str((tmp_path / "obsolete-failed-worktree").resolve())
+    with sqlite3.connect(store.db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cur_row = conn.execute("SELECT * FROM run_items WHERE run_id = ?", (run2_id,)).fetchone()
+        assert cur_row is not None
+        cols = list(cur_row.keys())
+        values = dict(cur_row)
+        values["run_id"] = old_run_id
+        values["state"] = "FAILED"
+        values["worktree_path"] = old_station
+        values["created_at"] = "2020-01-01T00:00:00+00:00"
+        values["updated_at"] = "2020-01-01T00:00:00+00:00"
+        placeholders = ", ".join("?" for _ in cols)
+        conn.execute(
+            f"INSERT INTO run_items ({', '.join(cols)}) VALUES ({placeholders})",
+            tuple(values[col] for col in cols),
+        )
+        conn.commit()
+
+    ordered_runs = store.list_runs(m2.work_id, include_terminal=True)
+    assert [r.run_id for r in ordered_runs] == [run2_id, old_run_id]
+
+    # Cockpit snapshot & onboard MUST both pick the newest active run2_id, NEVER old_run_id.
+    board = PmCockpitService(repo).snapshot().boards[0]
+    active_card = board.active[0]
+    assert active_card.mission_id == m2.mission_id
+    assert active_card.run_id == run2_id
+    assert Path(active_card.workstation_path).resolve() == station2.resolve()
+    assert active_card.workstation_status == "工位已开"
+
+    onboard = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
+    active_resume = next(row for row in onboard["resume_pointers"]["missions"] if row["mission_id"] == m2.mission_id)
+    assert active_resume["run_id"] == run2_id
+    assert Path(active_resume["workstation_path"]).resolve() == station2.resolve()
+    assert active_resume["workstation_status"] == "工位已开"
+
+    # Closed Mission A MUST strictly display its OWN run1_id & station1, NEVER borrowing Mission B's run2_id/station2.
+    closed_card = next(card for card in board.closed if card.mission_id == m1.mission_id)
+    assert closed_card.workstation_status == "已人工签收"
+    assert closed_card.run_id == run1_id
+    assert Path(closed_card.workstation_path).resolve() == station1.resolve()
+    assert closed_card.run_id != run2_id
+    assert Path(closed_card.workstation_path).resolve() != station2.resolve()
 
 
 def test_no_git_worktree_failure_never_writes_to_main_project(
