@@ -91,16 +91,20 @@ jobs:
           python -I -X utf8 tests/upgrade_package.py bind $old $kit $env:PRODUCT_COMMIT
           exit $LASTEXITCODE
       - name: Verify real Fault (a) GitHub isolation on the unpacked portable bundle
-        if: inputs.verify_upgrade
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $bundle = Join-Path $env:RUNNER_TEMP '只读 安装/SW008-Cockpit-Trial'
+          $zip = Join-Path $env:RUNNER_TEMP 'delivery/SW008-Cockpit-Windows-x64.zip'
+          $preExtractSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          $faultExtract = Join-Path $env:RUNNER_TEMP 'fault-a-extract'
+          python -I -m zipfile -e $zip $faultExtract
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to extract portable ZIP for Fault (a) acceptance' }
+          $bundle = Join-Path $faultExtract 'SW008-Cockpit-Trial'
           $python = Join-Path $bundle 'runtime/python.exe'
           $ghBin = Split-Path -Parent (Get-Command gh).Source
           $report = Join-Path $env:RUNNER_TEMP 'delivery/acceptance/fault-a-report.json'
-          & $python -I -B -X utf8 tests/fault_a_portable_acceptance.py --bundle $bundle --gh-bin $ghBin --work-root "$env:RUNNER_TEMP/fault-a-work" --report $report
+          & $python -I -B -X utf8 tests/fault_a_portable_acceptance.py --zip $zip --expected-zip-sha256 $preExtractSha --bundle $bundle --gh-bin $ghBin --work-root "$env:RUNNER_TEMP/fault-a-work" --report $report
           if ($LASTEXITCODE -ne 0) { throw 'Portable Fault (a) GitHub isolation acceptance failed' }
       - name: Publish desktop-tested package with evidence
         uses: actions/upload-artifact@v4
@@ -137,21 +141,24 @@ jobs:
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
         run: python3 -I tests/readback_windows_personal.py "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
-      - name: Retain the downloaded portable ledger-boundary receipt
+      - name: Read back Fault (a) ZIP SHA-256 and proxy proof against the downloaded release candidate
+        env:
+          PRODUCT_COMMIT: ${{ inputs.product_commit }}
+        run: python3 -I tests/fault_a_portable_acceptance.py --readback-kit "$RUNNER_TEMP/kit" --expected-commit "$PRODUCT_COMMIT"
+      - name: Retain the downloaded portable ledger-boundary and Fault (a) receipts
         uses: actions/upload-artifact@v4
         with:
           name: portable-ledger-boundary
           path: |
             ${{ runner.temp }}/kit/acceptance/restore-boundary.json
+            ${{ runner.temp }}/kit/acceptance/fault-a-report.json
             ${{ runner.temp }}/kit/provenance.json
           if-no-files-found: error
       - name: Check the cross-version record against the independently downloaded release candidate
         if: inputs.verify_upgrade
         env:
           PRODUCT_COMMIT: ${{ inputs.product_commit }}
-        run: |
-          python3 -I tests/upgrade_package.py readback "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
-          python3 -I -c "import json, os, pathlib; r = json.loads(pathlib.Path(os.environ['RUNNER_TEMP'], 'kit/acceptance/fault-a-report.json').read_text(encoding='utf-8')); assert r['ok'] is True and r['bundle_build']['packaging_commit'] == os.environ['PRODUCT_COMMIT'] and r['phases']['phase2_fault_a']['external_https']['ok'] is True and r['phases']['phase2_fault_a']['gui_state'] == 'unavailable' and r['phases']['phase3_recovered']['gui_state'] == 'connected', r; print('Verified Fault (a) portable receipt')"
+        run: python3 -I tests/upgrade_package.py readback "$RUNNER_TEMP/kit" "$PRODUCT_COMMIT"
       - name: Attach the verified receipts separately for review
         if: inputs.verify_upgrade
         uses: actions/upload-artifact@v4

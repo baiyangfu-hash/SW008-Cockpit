@@ -47,7 +47,7 @@ jobs:
       - name: Install fast static quality tools and run hygiene/upgrade/promotion tests
         run: |
           python3 -m pip install --disable-pip-version-check 'pytest>=8,<10' 'ruff>=0.5,<0.17' 'mypy>=1,<3' 'pydantic>=2,<3' 'click>=8,<9' 'types-PyYAML>=6,<7'
-          python3 -m pytest -q -o addopts="" tests/test_ci_hygiene_check.py tests/test_upgrade_package.py tests/test_release_promotion.py
+          python3 -m pytest -q -o addopts="" tests/test_ci_hygiene_check.py tests/test_upgrade_package.py tests/test_release_promotion.py tests/test_fault_a_readback.py
       - name: Run diff-gated ruff and Windows-target mypy ratchet
         env:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -61,7 +61,7 @@ jobs:
           if [ -n "$BASE_REF" ] && [ "$BASE_REF" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BASE_REF}^{commit}" 2>/dev/null; then
             CHANGED=$(python3 -I -S scripts/ci_hygiene_check.py --list-changed-python "$BASE_REF")
           fi
-          RUFF_TARGETS=(scripts/ci_hygiene_check.py tests/test_ci_hygiene_check.py tests/upgrade_package.py tests/fault_a_portable_acceptance.py)
+          RUFF_TARGETS=(scripts/ci_hygiene_check.py tests/test_ci_hygiene_check.py tests/upgrade_package.py tests/fault_a_portable_acceptance.py tests/test_fault_a_readback.py)
           MYPY_TARGETS=(scripts/ci_hygiene_check.py)
           declare -A SEEN_RUFF=()
           declare -A SEEN_MYPY=()

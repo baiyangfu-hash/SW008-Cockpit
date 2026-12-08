@@ -17,6 +17,7 @@ Proves on an unpacked Windows portable bundle (`SW008-Cockpit-Trial/runtime/pyth
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata as md
 import json
 import os
@@ -26,8 +27,115 @@ import subprocess
 import threading
 import time
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
+
+ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
+FAULT_SCOPE = "github_only_unreachable_public_internet_reachable"
+
+
+def _is_github_host(host: str) -> bool:
+    lowered = host.strip().lower().strip("[]")
+    return lowered == "github.com" or lowered.endswith(".github.com")
+
+
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def summarize_and_verify_proxy_events(events: list[dict[str, Any]]) -> dict[str, int]:
+    """Prove from raw proxy logs that online/recovery allowed GitHub,
+    Fault (a) actually blocked GitHub, and non-GitHub public HTTPS stayed allowed during Fault (a).
+    """
+    counts = {
+        "phase1_online_github_allowed": 0,
+        "phase2_fault_a_github_blocked": 0,
+        "phase2_fault_a_non_github_allowed": 0,
+        "phase3_recovered_github_allowed": 0,
+    }
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        phase = str(event.get("phase", ""))
+        host = str(event.get("host", ""))
+        action = str(event.get("action", ""))
+        is_gh = _is_github_host(host)
+        if phase == "phase1_online" and is_gh and action == "allowed":
+            counts["phase1_online_github_allowed"] += 1
+        elif phase == "phase2_fault_a" and is_gh and action == "blocked":
+            counts["phase2_fault_a_github_blocked"] += 1
+        elif phase == "phase2_fault_a" and not is_gh and action == "allowed":
+            counts["phase2_fault_a_non_github_allowed"] += 1
+        elif phase == "phase3_recovered" and is_gh and action == "allowed":
+            counts["phase3_recovered_github_allowed"] += 1
+
+    missing = [key for key, value in counts.items() if value < 1]
+    if missing:
+        raise ValueError(f"Fault (a) proxy proof incomplete; missing required events: {', '.join(missing)}")
+    return counts
+
+
+def readback_fault_a_receipt(kit_dir: Path, expected_commit: str) -> dict[str, Any]:
+    """Independently verify downloaded ZIP SHA-256, commit binding, GUI states, and raw proxy logs."""
+    kit_root = kit_dir.resolve()
+    zip_path = kit_root / ZIP_NAME
+    if not zip_path.is_file():
+        raise ValueError(f"Missing downloaded portable ZIP for Fault (a) readback: {zip_path}")
+    receipt_path = kit_root / "acceptance" / "fault-a-report.json"
+    if not receipt_path.is_file():
+        raise ValueError(f"Missing Fault (a) acceptance receipt: {receipt_path}")
+
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if receipt.get("ok") is not True:
+        raise ValueError("Fault (a) receipt does not report ok=True")
+    if receipt.get("fault_scope") != FAULT_SCOPE:
+        raise ValueError(f"Unexpected fault_scope in Fault (a) receipt: {receipt.get('fault_scope')!r}")
+
+    recorded_sha = str(receipt.get("zip_sha256", "")).strip().lower()
+    actual_sha = _sha256_file(zip_path)
+    if not recorded_sha or recorded_sha != actual_sha:
+        raise ValueError(
+            f"Downloaded ZIP SHA-256 {actual_sha} does not match Fault (a) receipt zip_sha256 {recorded_sha!r}"
+        )
+
+    build = receipt.get("bundle_build")
+    if not isinstance(build, dict) or build.get("packaging_commit") != expected_commit:
+        raise ValueError(
+            f"Fault (a) receipt commit {build.get('packaging_commit') if isinstance(build, dict) else None!r} "
+            f"does not match expected commit {expected_commit}"
+        )
+
+    phases = receipt.get("phases")
+    if not isinstance(phases, dict):
+        raise ValueError("Fault (a) receipt missing phases payload")
+    p1 = phases.get("phase1_online") or {}
+    p2 = phases.get("phase2_fault_a") or {}
+    p3 = phases.get("phase3_recovered") or {}
+    if p1.get("gui_state") != "connected":
+        raise ValueError(f"Phase 1 online GUI state must be 'connected', got {p1.get('gui_state')!r}")
+    if p2.get("gui_state") != "unavailable":
+        raise ValueError(f"Phase 2 Fault (a) GUI state must be 'unavailable', got {p2.get('gui_state')!r}")
+    if not isinstance(p2.get("external_https"), dict) or p2["external_https"].get("ok") is not True:
+        raise ValueError("Phase 2 Fault (a) must prove non-GitHub public HTTPS stayed reachable")
+    p2_msg = str(p2.get("gui_message", ""))
+    for misleading in ("整机断网", "电脑断网", "无网络"):
+        if misleading in p2_msg:
+            raise ValueError(f"Phase 2 GUI message conflates GitHub isolation with offline host: {p2_msg!r}")
+    if p3.get("gui_state") != "connected":
+        raise ValueError(f"Phase 3 recovery GUI state must be 'connected', got {p3.get('gui_state')!r}")
+
+    events = receipt.get("proxy_events")
+    if not isinstance(events, list):
+        raise ValueError("Fault (a) receipt missing proxy_events list")
+    proof = summarize_and_verify_proxy_events(events)
+    return {
+        "zip_sha256": actual_sha,
+        "packaging_commit": expected_commit,
+        "fault_scope": FAULT_SCOPE,
+        "proxy_proof": proof,
+    }
 
 
 class _SelectiveConnectProxy(socketserver.ThreadingMixIn, socketserver.TCPServer):
@@ -183,11 +291,33 @@ def _git(repo: Path, git_exe: str, *args: str) -> subprocess.CompletedProcess[st
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--bundle", type=Path, required=True)
-    parser.add_argument("--gh-bin", type=Path, required=True)
-    parser.add_argument("--work-root", type=Path, required=True)
-    parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--readback-kit", type=Path, default=None)
+    parser.add_argument("--expected-commit", type=str, default="")
+    parser.add_argument("--bundle", type=Path, default=None)
+    parser.add_argument("--zip", dest="zip_path", type=Path, default=None)
+    parser.add_argument("--expected-zip-sha256", type=str, default="")
+    parser.add_argument("--gh-bin", type=Path, default=None)
+    parser.add_argument("--work-root", type=Path, default=None)
+    parser.add_argument("--report", type=Path, default=None)
     args = parser.parse_args()
+
+    if args.readback_kit is not None:
+        if not args.expected_commit.strip():
+            parser.error("--readback-kit requires --expected-commit")
+        verified = readback_fault_a_receipt(args.readback_kit, args.expected_commit.strip())
+        print(json.dumps({"ok": True, **verified}, ensure_ascii=False, indent=2))
+        return 0
+
+    if not all((args.bundle, args.zip_path, args.gh_bin, args.work_root, args.report)):
+        parser.error("Run mode requires --bundle, --zip, --gh-bin, --work-root, and --report")
+
+    zip_path = args.zip_path.resolve()
+    assert zip_path.is_file(), f"Portable ZIP not found: {zip_path}"
+    zip_sha256 = _sha256_file(zip_path)
+    if args.expected_zip_sha256.strip():
+        assert zip_sha256 == args.expected_zip_sha256.strip().lower(), (
+            f"Portable ZIP SHA-256 drifted between pre-extract ({args.expected_zip_sha256}) and test ({zip_sha256})"
+        )
 
     bundle = args.bundle.resolve()
     gh_bin = args.gh_bin.resolve()
@@ -208,6 +338,9 @@ def main() -> int:
     bundle_git_exe = bundle_git_cmd / "git.exe"
     gh_exe = gh_bin / "gh.exe"
     build_meta = json.loads((bundle / "build.json").read_text(encoding="utf-8"))
+    with zipfile.ZipFile(zip_path) as archive:
+        zip_build_meta = json.loads(archive.read("SW008-Cockpit-Trial/build.json").decode("utf-8-sig"))
+    assert zip_build_meta == build_meta, "Unpacked bundle build.json differs from the recorded ZIP"
     assert bundle_python.is_file() and bundle_cli.is_file() and bundle_git_exe.is_file() and gh_exe.is_file()
 
     # Isolate user profile and configure PATH + selective proxy for ALL child & in-process calls.
@@ -672,7 +805,12 @@ def main() -> int:
         proxy.server_close()
 
     with proxy.lock:
-        report["proxy_events"] = list(proxy.events)
+        proxy_events = list(proxy.events)
+    proxy_proof = summarize_and_verify_proxy_events(proxy_events)
+    report["zip_sha256"] = zip_sha256
+    report["fault_scope"] = FAULT_SCOPE
+    report["proxy_proof"] = proxy_proof
+    report["proxy_events"] = proxy_events
     report["ok"] = True
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
