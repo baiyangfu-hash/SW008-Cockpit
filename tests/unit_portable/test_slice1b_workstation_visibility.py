@@ -438,15 +438,6 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert resume_m["workstation_status"] == "工位已开"
     assert resume_m["resume_action"] == "RESUME_WORKSTATION"
 
-    # Real QML GUI Process #1 -> close -> Process #2 restart must read back the exact same workstation info!
-    gui1 = _run_gui_readback(tmp_path, isolated_profile, repo, "run1")
-    gui2 = _run_gui_readback(tmp_path, isolated_profile, repo, "run2")
-    for gui in (gui1, gui2):
-        assert any("工位已开" in s for s in gui["statuses"]), gui
-        assert any(run_id in r for r in gui["run_ids"]), gui
-        assert any(station.name in p for p in gui["paths"]), gui
-    assert gui1 == gui2
-
     # Three-state separation:
     # (1) Failing QC submission moves Run -> VERIFYING while keeping Mission ACTIVE:
     #     must distinguish rejected/pending QC from `工位已开` AND from `品控已通过，待人工签收`
@@ -454,6 +445,7 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     (station / pid / "app.py").write_bytes(b"VALUE = 999\n")
     bad_submit = invoke_desk("submit")
     assert bad_submit.exit_code != 0, bad_submit.output
+    assert "独立品控拒绝交件" in bad_submit.output, bad_submit.output
     card_after_bad = cockpit.snapshot().boards[0].active[0]
     assert card_after_bad.workstation_status == "已交件，独立品控未通过／待复核"
     assert card_after_bad.acceptance_pending is False
@@ -644,6 +636,20 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert Path(closed_card.workstation_path).resolve() == station.resolve()
     assert closed_card.run_id != run2_id
     assert Path(closed_card.workstation_path).resolve() != station2.resolve()
+
+    # Real QML GUI Process #1 -> close -> Process #2 restart must read back the exact same
+    # active (Mission 2) and closed (Mission 1) workstation cards across restarts.
+    # Run after mutating desk commands because closing the real cockpit window pauses the studio.
+    gui1 = _run_gui_readback(tmp_path, isolated_profile, repo, "run1")
+    gui2 = _run_gui_readback(tmp_path, isolated_profile, repo, "run2")
+    for gui in (gui1, gui2):
+        assert any("工位已开" in s for s in gui["statuses"]), gui
+        assert any("已人工签收" in s for s in gui["statuses"]), gui
+        assert any(run2_id in r for r in gui["run_ids"]), gui
+        assert any(run_id in r for r in gui["run_ids"]), gui
+        assert any(station2.name in p for p in gui["paths"]), gui
+        assert any(station.name in p for p in gui["paths"]), gui
+    assert gui1 == gui2
 
     # Model-driven Run fallback (no matching `desk:<mission_id>` intent) must preserve canonical `codex:<model>`
     # owner identity without double-prefixing `codex:codex:<model>` in BOTH cockpit and onboard.
