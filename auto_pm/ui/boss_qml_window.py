@@ -16,6 +16,7 @@ from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError
 from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+from auto_pm.ui.qml.bridges.update_check_bridge import UpdateCheckBridge
 
 
 def build_cockpit_bridge(
@@ -45,6 +46,9 @@ def shutdown_cockpit(engine: QQmlApplicationEngine, bridge: PmCockpitBridge, tim
 
     if not bridge.shutdown(timeout_ms):
         return False
+    update_bridge = engine.rootContext().contextProperty("updateCheckBridge")
+    if isinstance(update_bridge, UpdateCheckBridge):
+        update_bridge.close()
     engine.deleteLater()
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     bridge.deleteLater()
@@ -77,6 +81,8 @@ def run_boss_cockpit(workspace_root: str, debug: bool = False, *, control_root: 
             selected, allowed=control_root is None or Path(control_root).resolve() == selected
         )
         engine.rootContext().setContextProperty("localWorkspaceRegistration", register)
+        update_bridge = UpdateCheckBridge(str(control_root or workspace_root), engine)
+        engine.rootContext().setContextProperty("updateCheckBridge", update_bridge)
 
         def rebind_after_registration() -> None:
             nonlocal reload_window

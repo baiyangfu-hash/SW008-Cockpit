@@ -41,6 +41,7 @@ from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.portable_examples import is_archived_example, previous_examples, validate_example
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+from auto_pm.ui.qml.bridges.update_check_bridge import UpdateCheckBridge
 
 
 def _safe_record_runtime_locator() -> None:
@@ -117,6 +118,8 @@ class PersonalCockpit(QObject):
         registration = LocalWorkspaceRegistration(folder, allowed=not example)
         registration.setParent(engine)
         engine.rootContext().setContextProperty("localWorkspaceRegistration", registration)
+        update_bridge = UpdateCheckBridge(str(folder), engine)
+        engine.rootContext().setContextProperty("updateCheckBridge", update_bridge)
         try:
             snapshot = bridge.loadSnapshot()["snapshot"]
             if not snapshot["projects"]:

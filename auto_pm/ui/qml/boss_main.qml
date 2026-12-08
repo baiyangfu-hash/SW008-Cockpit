@@ -48,7 +48,7 @@ ApplicationWindow {
     }
 
     header: ToolBar {
-        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode || root.canRegisterLocal
+        visible: typeof personalWorkspacePicker !== "undefined" || !!root.studio.mode || root.canRegisterLocal || typeof updateCheckBridge !== "undefined"
         height: visible ? implicitHeight : 0
         RowLayout {
             anchors.fill: parent
@@ -101,6 +101,18 @@ ApplicationWindow {
                 text: "切换工程"
                 Accessible.name: text
                 onClicked: personalWorkspacePicker.chooseWorkspace()
+            }
+            Button {
+                objectName: "checkUpdateButton"
+                visible: typeof updateCheckBridge !== "undefined"
+                text: "检查更新"
+                Accessible.name: text
+                ToolTip.visible: hovered
+                ToolTip.text: "仅只读查询官方 GitHub Release 最新正式版，不自动下载或覆盖本机程序。"
+                onClicked: {
+                    updateCheckDialog.open()
+                    updateCheckBridge.checkForUpdates()
+                }
             }
         }
     }
@@ -178,6 +190,110 @@ ApplicationWindow {
             root.raiseActionAlert("accept:" + missionId, "需求 " + missionId + " 验收没有记录："
                 + (response.message || "原因不明。") + " 请不要重复点击，关闭窗口后交主执行处理。")
         root.refreshSnapshot()
+    }
+
+    Dialog {
+        id: updateCheckDialog
+        objectName: "updateCheckDialog"
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        anchors.centerIn: parent
+        width: Math.min(root.width - 80, 560)
+        title: "检查更新（只读）"
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSm
+            Label {
+                objectName: "updateCheckVersion"
+                text: typeof updateCheckBridge === "undefined"
+                    ? ""
+                    : ("当前版本：v" + updateCheckBridge.currentVersion
+                       + (updateCheckBridge.latestVersion ? "    官方最新：v" + updateCheckBridge.latestVersion : ""))
+                textFormat: Text.PlainText
+                font.bold: true
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckStatus"
+                text: typeof updateCheckBridge !== "undefined" ? updateCheckBridge.message : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckSha256"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.zipSha256
+                text: visible ? "便携包 SHA-256（SW008-Cockpit-Windows-x64.zip）：" + updateCheckBridge.zipSha256 : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckNotes"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.notesSummary
+                text: visible ? "发布说明摘要：\n" + updateCheckBridge.notesSummary : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckTargetUrl"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.actionUrl
+                text: visible ? "官方发布页地址：" + updateCheckBridge.actionUrl : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckCopyStatus"
+                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.copyStatus
+                text: visible ? updateCheckBridge.copyStatus : ""
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                Layout.fillWidth: true
+            }
+            Label {
+                objectName: "updateCheckBoundaryNotice"
+                text: "安全边界：仅只读核对官方 Release，绝不静默下载或原地覆盖当前程序目录。升级时请从官方发布页下载后解压到新目录，保留旧包以便必要时切回。"
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+                opacity: 0.78
+                Layout.fillWidth: true
+            }
+        }
+        footer: RowLayout {
+            Button {
+                objectName: "recheckUpdateButton"
+                text: "重新检查"
+                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                onClicked: updateCheckBridge.checkForUpdates()
+            }
+            Button {
+                objectName: "copyReleaseUrlButton"
+                text: "复制地址"
+                Accessible.name: "复制官方发布页地址"
+                visible: typeof updateCheckBridge !== "undefined"
+                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                onClicked: updateCheckBridge.copyOfficialReleasesUrl()
+            }
+            Item { Layout.fillWidth: true }
+            Button {
+                objectName: "openReleasePageButton"
+                text: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.releaseUrl
+                    ? "打开官方发布页"
+                    : "打开官方 Releases 页"
+                Accessible.name: text
+                visible: typeof updateCheckBridge !== "undefined"
+                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                onClicked: updateCheckBridge.openReleasePage()
+            }
+            Button {
+                objectName: "closeUpdateDialogButton"
+                text: "关闭"
+                onClicked: updateCheckDialog.close()
+            }
+        }
     }
 
     Dialog {
@@ -468,13 +584,19 @@ ApplicationWindow {
             pmCockpitBridge.githubIntegration.refresh()
     }
     onClosing: function(close) {
-        if (root.closesBridgeOnDestruction)
+        if (root.closesBridgeOnDestruction) {
             pmCockpitBridge.beginShutdown()
+            if (typeof updateCheckBridge !== "undefined")
+                updateCheckBridge.close()
+        }
     }
     Component.onDestruction: {
-        if (root.closesBridgeOnDestruction)
+        if (root.closesBridgeOnDestruction) {
             pmCockpitBridge.beginShutdown()
-        else
+            if (typeof updateCheckBridge !== "undefined")
+                updateCheckBridge.close()
+        } else {
             pmCockpitBridge.stopSnapshotRefresh()
+        }
     }
 }
