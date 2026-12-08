@@ -24,6 +24,7 @@ from auto_pm.application.core.memory_gate_arming import arm_for_heavy_job
 from auto_pm.application.core.release_deploy import DeployError
 from auto_pm.application.core.release_ledger import LedgerError
 from auto_pm.application.core.release_trial_service import ReleaseTrialError, ReleaseTrialService
+from auto_pm.application.core.update_check_service import PORTABLE_ZIP_NAME, check_for_updates
 from auto_pm.contracts.user_evidence import user_evidence_problem
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
 from auto_pm.ui.cli.caller_path import CallerPath
@@ -36,6 +37,22 @@ from auto_pm.ui.cli.runtime_identity_guard import (
 def _root(ctx: click.Context) -> Path:
     app_ctx: AppContext = ctx.obj
     return Path(app_ctx.control_root or app_ctx.workspace_root or os.getcwd())
+
+
+def _read_only_root(ctx: click.Context) -> Path:
+    root_ctx = ctx.find_root()
+    app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
+    workspace_root = str(
+        (app_ctx.workspace_root if app_ctx is not None else None)
+        or root_ctx.params.get("workspace")
+        or os.getcwd()
+    )
+    control_root = str(
+        (app_ctx.control_root if app_ctx is not None else None)
+        or root_ctx.params.get("control_root")
+        or workspace_root
+    )
+    return Path(control_root)
 
 
 @click.group(name="release")
@@ -209,3 +226,24 @@ def release_trial(ctx: click.Context, dest_parent: Path | None, as_json: bool) -
     click.echo(f"已拷出发布 {copy.release_id}（{copy.files} 个文件）到 {copy.destination}")
     click.echo(f"试用：{copy.run_hint}")
     click.echo("用完请自己删除这个目录；它不在工作区里，不会被提交。")
+
+
+@release_group.command(name="check-update")
+@click.option("--json", "as_json", is_flag=True, help="机器可读 JSON 输出")
+@click.pass_context
+def release_check_update(ctx: click.Context, as_json: bool) -> None:
+    """只读检查官方 GitHub Release 最新正式版（零 gh 依赖、不自动下载或覆盖程序、尊重手动离线模式）。"""
+
+    result = check_for_updates(_read_only_root(ctx))
+    if as_json:
+        click.echo(json.dumps(result.to_dict(), ensure_ascii=False, indent=2))
+        return
+    click.echo(f"当前版本：v{result.current_version}")
+    click.echo(result.message)
+    if result.release_url:
+        click.echo(f"官方发布页：{result.release_url}")
+    if result.zip_sha256:
+        click.echo(f"{PORTABLE_ZIP_NAME} SHA-256：{result.zip_sha256}")
+    if result.notes_summary:
+        click.echo("发布说明摘要：")
+        click.echo(result.notes_summary)
