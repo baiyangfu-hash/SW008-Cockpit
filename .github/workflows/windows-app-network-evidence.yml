@@ -1,0 +1,48 @@
+name: Windows 1.3.4 application network evidence
+on:
+  push:
+    branches: ['evidence/windows-v134-app-network']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify published ZIP and open the installed desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/baiyangfu-hash/SW008-Cockpit/releases/download/v1.3.4/SW008-Cockpit-Windows-x64.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'published.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'published'
+          Invoke-WebRequest $url -OutFile $zip
+          $env:QUALIFIED_ZIP_SHA = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($env:QUALIFIED_ZIP_SHA -ne '6ec0e621218fe604e0144d9cfb0318227954512f9f1a9171e1047d965c4a991b') { throw 'Release ZIP mismatch' }
+          python -I -m zipfile -e $zip $dest
+          if ($LASTEXITCODE) { throw 'Unpacking failed' }
+          ./tests/windows_app_network_desktop.ps1 -Bundle "$dest/SW008-Cockpit-Trial" -Evidence "$env:RUNNER_TEMP/app-network-evidence"
+      - name: Summarize recorded phases
+        if: always()
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'app-network-evidence/report.json'
+          if (Test-Path -LiteralPath $path) {
+            $r = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            $r | Select-Object verdict,trace_preflight,error,phase,utc_start,utc_end,network,local_git,remote_check,process_trace_verified,gui_parked_order | ConvertTo-Json -Depth 5
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-app-network-evidence
+          path: |
+            ${{ runner.temp }}/app-network-evidence/report.json
+            ${{ runner.temp }}/app-network-evidence/*.png
+            ${{ runner.temp }}/app-network-evidence/*-accessibility.txt
+          retention-days: 7
