@@ -63,11 +63,23 @@ jobs:
           fi
           RUFF_TARGETS=(scripts/ci_hygiene_check.py tests/test_ci_hygiene_check.py tests/upgrade_package.py tests/fault_a_portable_acceptance.py)
           MYPY_TARGETS=(scripts/ci_hygiene_check.py)
+          declare -A SEEN_RUFF=()
+          declare -A SEEN_MYPY=()
+          for item in "${RUFF_TARGETS[@]}"; do SEEN_RUFF["$item"]=1; done
+          for item in "${MYPY_TARGETS[@]}"; do SEEN_MYPY["$item"]=1; done
           while IFS= read -r rel; do
             [ -z "$rel" ] && continue
-            RUFF_TARGETS+=("$rel")
+            if [ -z "${SEEN_RUFF[$rel]+x}" ]; then
+              SEEN_RUFF["$rel"]=1
+              RUFF_TARGETS+=("$rel")
+            fi
             case "$rel" in
-              auto_pm/*|scripts/*) MYPY_TARGETS+=("$rel") ;;
+              auto_pm/*|scripts/*)
+                if [ -z "${SEEN_MYPY[$rel]+x}" ]; then
+                  SEEN_MYPY["$rel"]=1
+                  MYPY_TARGETS+=("$rel")
+                fi
+                ;;
             esac
           done <<< "$CHANGED"
           python3 -m ruff check "${RUFF_TARGETS[@]}"
