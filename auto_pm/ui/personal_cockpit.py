@@ -6,6 +6,7 @@ import os
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any, cast
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, QUrl, Slot
 from PySide6.QtQml import QQmlApplicationEngine
@@ -29,15 +30,24 @@ from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
     enclosing_personal_workspace,
     personal_state_root,
     register_personal_workspace,
 )
+from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.portable_examples import is_archived_example, previous_examples, validate_example
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+
+
+def _safe_record_runtime_locator() -> None:
+    try:
+        record_runtime_locator()
+    except (OSError, RuntimeLocatorError, PersonalWorkspaceError):
+        pass
 
 
 def _exec_picker(dialog: QDialog) -> bool:
@@ -82,7 +92,7 @@ class PersonalCockpit(QObject):
                 folder, project_id = owner, member.project_id
         if self.workspace == folder:
             if project_id and self.engine is not None:
-                self.engine.rootObjects()[0].selectRegisteredProject(project_id)
+                cast(Any, self.engine.rootObjects()[0]).selectRegisteredProject(project_id)
             return
         if self.bridge and self.bridge.pending_tasks():
             raise RuntimeError("当前工程正在处理任务，请稍后再打开另一个工程。")
@@ -130,6 +140,7 @@ class PersonalCockpit(QObject):
                 shutdown_cockpit(engine, bridge)
                 raise RuntimeError("原工程仍有任务在结束，请稍后重试。")
         self.engine, self.bridge, self.workspace = engine, bridge, folder
+        _safe_record_runtime_locator()
         try:
             write_workspace_preference(str(folder))
         except (OSError, UnicodeError) as error:
@@ -294,6 +305,7 @@ class PersonalCockpit(QObject):
 
 
 def run_personal_cockpit(demo: Path, prepare_demo: Callable[[], None], *, examples: Path | None = None) -> int:
+    _safe_record_runtime_locator()
     app = QApplication.instance() or QApplication(sys.argv)
     QQuickStyle.setStyle("Basic")
     session = PersonalCockpit(demo, prepare_demo, examples)

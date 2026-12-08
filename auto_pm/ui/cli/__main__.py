@@ -50,6 +50,7 @@ from auto_pm import __version__  # noqa: E402
 from auto_pm.app_context import AppContext  # noqa: E402
 from auto_pm.application.core.agent_registry import use_ledger_roster  # noqa: E402
 from auto_pm.application.core.paths import WorkspacePaths  # noqa: E402
+from auto_pm.application.core.project_scanner import ProjectIdentityError  # noqa: E402
 from auto_pm.infrastructure.continuity_store import (  # noqa: E402
     ContinuityStoreBindingError,
     ContinuityStoreSchemaError,
@@ -93,8 +94,6 @@ from auto_pm.ui.cli.worktree import worktree_group  # noqa: E402
 
 CONTEXT_SETTINGS = dict(help_option_names=["-h", "--help"])
 
-from auto_pm.application.core.project_scanner import ProjectIdentityError
-
 console = Console()
 
 
@@ -124,15 +123,20 @@ class _CliGroup(click.Group):
             raise SystemExit(ARGV_EXIT_CODE)
         return super().main(*args, **kwargs)
 
-    def resolve_command(self, ctx: click.Context, args: list[str]):
+    def resolve_command(
+        self, ctx: click.Context, args: list[str]
+    ) -> tuple[str | None, click.Command | None, list[str]]:
         name, command, remaining = super().resolve_command(ctx, args)
         # Both commands must avoid creating an AppContext or opening a live ledger,
         # including on the first launch.
         # This group has no value options. Click accepts an option terminator
         # between the group and its subcommand (continuity -- restore-backup).
         subcommand = remaining[1:2] if remaining[:1] == ["--"] else remaining[:1]
-        if ((command is continuity_group and subcommand in (["restore-backup"], ["inspect-backup-copy"]))
-                or (command is studio_group and subcommand == ["preview-hooks"])):
+        if (
+            (command is continuity_group and subcommand in (["restore-backup"], ["inspect-backup-copy"]))
+            or (command is studio_group and subcommand == ["preview-hooks"])
+            or (command is agent_group and subcommand == ["onboard"])
+        ):
             ctx.meta["skip_app_context"] = True
         return name, command, remaining
 

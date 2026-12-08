@@ -1,0 +1,751 @@
+"""Portable & installed-wheel acceptance tests for Slice 1A:
+single-project isolated read-only onboarding, account-local runtime locator,
+stage+assignment role resolution, requirement clarity gating, and real QML GUI handoff.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+from click.testing import CliRunner
+
+import auto_pm
+from auto_pm.application.core.agent_onboard_service import (
+    AgentOnboardError,
+    AgentOnboardService,
+    assess_requirement_clarity,
+)
+from auto_pm.application.core.agent_registry import AgentRegistryService
+from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.desk_access import DeskCredentialStore
+from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
+from auto_pm.application.core.mission_switch_service import MissionSwitchService
+from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.domain.spec.core.vault import bind_spec_vault
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.personal_workspace import (
+    personal_state_root,
+    register_personal_workspace,
+)
+from auto_pm.infrastructure.runtime_locator import (
+    SCHEMA_VERSION as LOCATOR_SCHEMA_VERSION,
+)
+from auto_pm.infrastructure.runtime_locator import (
+    RuntimeLocatorError,
+    locator_path,
+    read_runtime_locator,
+    record_runtime_locator,
+)
+from auto_pm.ui.cli.__main__ import cli
+
+
+@pytest.fixture
+def isolated_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    profile = tmp_path / "profile"
+    profile.mkdir(parents=True, exist_ok=True)
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(profile))
+    for marker in (*AGENT_MARKERS, "GEMINI_CLI", "GEMINI_CLI_SESSION_ID"):
+        monkeypatch.delenv(marker, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    return profile
+
+
+def _snapshot_tree(root: Path) -> dict[str, str]:
+    """Capture every relative file/dir path and file SHA-256 digest under root."""
+    if not root.exists():
+        return {}
+    snap: dict[str, str] = {}
+    for item in sorted(root.rglob("*")):
+        rel = item.relative_to(root).as_posix()
+        if item.is_dir():
+            snap[rel] = "<DIR>"
+        elif item.is_file():
+            snap[rel] = hashlib.sha256(item.read_bytes()).hexdigest()
+    return snap
+
+
+def _git(repo: Path, *args: str) -> None:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_CONFIG"}
+    }
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+
+
+def _bind_synthetic_spec_vault(root: Path) -> Path:
+    vault = root / "external-spec-vault"
+    vault.mkdir(parents=True, exist_ok=True)
+    (vault / "PY-101.md").write_bytes(b"---\nspec_id: PY-101\nversion: '1.0'\n---\n# Synthetic Python Spec\n")
+    (vault / "spec_registry.json").write_bytes(
+        json.dumps(
+            {
+                "schema_version": "spec-registry.v1",
+                "specs": {
+                    "PY-101": {
+                        "domain": "python",
+                        "lifecycle": "active",
+                        "canonical_path": "PY-101.md",
+                        "version": "1.0",
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ).encode()
+    )
+    bind_spec_vault(vault)
+    return vault
+
+
+def test_runtime_locator_records_only_installation_and_fails_closed(
+    tmp_path: Path, isolated_profile: Path
+) -> None:
+    with pytest.raises(RuntimeLocatorError, match="未找到本机驾驶舱运行时定位指针"):
+        read_runtime_locator()
+
+    written = record_runtime_locator()
+    assert written == locator_path()
+    assert written.is_file()
+    assert written.resolve().is_relative_to(isolated_profile.resolve())
+
+    data = read_runtime_locator()
+    assert data["schema_version"] == LOCATOR_SCHEMA_VERSION
+    assert set(data.keys()) == {
+        "schema_version",
+        "product_version",
+        "executable",
+        "cli_prefix",
+        "recorded_at",
+    }
+    for forbidden in ("workspace_root", "project_id", "last_workspace"):
+        assert forbidden not in data
+
+    # Injecting any project/workspace field must fail closed.
+    tampered = tmp_path / "tampered-locator.json"
+    tampered.write_bytes(json.dumps({**data, "workspace_root": str(tmp_path)}).encode())
+    with pytest.raises(RuntimeLocatorError, match="越界项目字段"):
+        read_runtime_locator(path=tampered)
+
+    # Stale moved executable must fail closed.
+    fake_exe = tmp_path / "moved-cockpit" / "python.exe"
+    fake_exe.parent.mkdir()
+    fake_exe.write_bytes(b"placeholder")
+    fake_cli = tmp_path / "moved-cockpit" / "trial_cli.py"
+    fake_cli.write_bytes(b"# placeholder\n")
+    record_runtime_locator(cli_prefix=(str(fake_exe), "-I", "-B", "-X", "utf8", str(fake_cli)))
+    assert read_runtime_locator()["executable"] == str(fake_exe)
+
+    fake_cli.unlink()
+    with pytest.raises(RuntimeLocatorError, match="便携入口已不存在"):
+        read_runtime_locator()
+
+    fake_exe.unlink()
+    with pytest.raises(RuntimeLocatorError, match="解释器已不存在"):
+        read_runtime_locator()
+
+    # Corrupt JSON must fail closed.
+    written.write_bytes(b"{broken")
+    with pytest.raises(RuntimeLocatorError, match="定位指针损坏"):
+        read_runtime_locator()
+
+
+def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two separate personal folders with identical basename:
+    onboarding A must never read B, write zero files (no continuity.db), make zero network calls,
+    and reject cross-folder identity, moved-folder identity, and wrong-user profile access.
+    """
+    dir_a = tmp_path / "group_a" / "同名工程"
+    dir_a.mkdir(parents=True)
+    (dir_a / ".plc.json").write_bytes(json.dumps({"controller": "FX5U"}, ensure_ascii=False).encode())
+    (dir_a / "README.md").write_bytes("# 同名工程 A\n".encode())
+    register_personal_workspace(dir_a)
+
+    dir_b = tmp_path / "group_b" / "同名工程"
+    dir_b.mkdir(parents=True)
+    (dir_b / "README.md").write_bytes("# 同名工程 B\n".encode())
+    register_personal_workspace(dir_b)
+    slot_b = personal_state_root(dir_b)
+    assert slot_b is not None
+    corrupt_db_b = slot_b / ".auto-pm" / "continuity.db"
+    corrupt_db_b.parent.mkdir(parents=True, exist_ok=True)
+    corrupt_db_b.write_bytes(b"corrupted-not-sqlite")
+
+    before_a = _snapshot_tree(dir_a)
+    before_b = _snapshot_tree(dir_b)
+    before_profile = _snapshot_tree(isolated_profile)
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Read-only onboard must never spawn subprocess/network: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", _forbid_subprocess)
+    monkeypatch.setattr(subprocess, "Popen", _forbid_subprocess)
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["-w", str(dir_a), "agent", "onboard", "--json"])
+    assert res.exit_code == 0, res.output
+    payload = json.loads(res.output)
+    assert payload["ok"] is True
+    assert payload["read_only"] is True
+    assert payload["zero_orders"] is True
+    assert payload["stage"] == "zero_order"
+    assert payload["next_action"] == "AWAIT_REQUIREMENT"
+    assert payload["project"]["has_git"] is False
+    assert payload["project"]["stack"] == "plc"
+    assert payload["role"]["role_id"] == "product-pm"
+    assert payload["role"]["selection_basis"] == "stage_zero_order_onboarding"
+    assert payload["role"]["stack_execution_role"] == "plc-electrical-engineer"
+    assert "README.md" in payload["suggested_docs"]
+    assert ".plc.json" in payload["suggested_docs"]
+
+    checks = {item["id"]: item for item in payload["checks"]}
+    assert checks["project_binding"]["status"] == "pass"
+    assert checks["git_isolation_readiness"]["status"] == "warn"
+    assert checks["ledger_and_orders"]["status"] == "pass"
+    assert checks["remote_gates"]["status"] == "unchecked"
+    assert all("group_b" not in path for path in payload["read_set"])
+
+    # Zero side effects anywhere on disk (no continuity.db created, no reports).
+    assert _snapshot_tree(dir_a) == before_a
+    assert _snapshot_tree(dir_b) == before_b
+    assert _snapshot_tree(isolated_profile) == before_profile
+    slot_a = personal_state_root(dir_a)
+    assert slot_a is not None and not (slot_a / ".auto-pm" / "continuity.db").exists()
+
+    identity_a = payload["project"]["binding_identity"]
+    pid_a = payload["project"]["project_id"]
+
+    # Passing A's binding identity against same-name directory B must be refused.
+    res_cross = runner.invoke(
+        cli,
+        ["-w", str(dir_b), "agent", "onboard", "--expect-identity", identity_a, "--json"],
+    )
+    assert res_cross.exit_code == 1, res_cross.output
+    cross_data = json.loads(res_cross.output)
+    assert cross_data["ok"] is False
+    assert "绑定身份与交接时不一致" in cross_data["reason"]
+
+    # Explicit handoff identity mismatch when moving dir_a to another path must be refused.
+    moved_a = tmp_path / "moved_group" / "同名工程"
+    moved_a.parent.mkdir(parents=True)
+    shutil.move(str(dir_a), str(moved_a))
+    res_moved = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(moved_a),
+            "agent",
+            "onboard",
+            "--project-id",
+            pid_a,
+            "--expect-identity",
+            identity_a,
+            "--json",
+        ],
+    )
+    assert res_moved.exit_code == 1, res_moved.output
+    assert json.loads(res_moved.output)["ok"] is False
+
+    # Move back and switch to a different OS user profile -> refused with zero writes.
+    shutil.move(str(moved_a), str(dir_a))
+    other_profile = tmp_path / "other_user_profile"
+    other_profile.mkdir()
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(other_profile))
+    res_other = runner.invoke(
+        cli,
+        ["-w", str(dir_a), "agent", "onboard", "--expect-identity", identity_a, "--json"],
+    )
+    assert res_other.exit_code == 1, res_other.output
+    assert json.loads(res_other.output)["ok"] is False
+    assert _snapshot_tree(other_profile) == {}
+    assert _snapshot_tree(dir_a) == before_a
+
+
+def test_multi_project_workspace_isolation_and_ambiguity_refusal(
+    tmp_path: Path, isolated_profile: Path
+) -> None:
+    """In a multi-project workspace where sibling SW-2099-972 is missing/broken,
+    omitting --project-id refuses ambiguity, while --project-id SW-2099-971 succeeds cleanly
+    without reading sibling SW-2099-972 or writing any files.
+    """
+    ws = tmp_path / "multi-ws"
+    proj_a = ws / "SW-2099-971"
+    proj_a.mkdir(parents=True)
+    (proj_a / ".copier-answers.yml").write_bytes(
+        json.dumps(
+            {
+                "project_id": "SW-2099-971",
+                "project_name": "Clean Python Project",
+                "stack": "python",
+                "business_line": "SW",
+            },
+            ensure_ascii=False,
+        ).encode()
+    )
+    (proj_a / "README.md").write_bytes(b"# Clean Python Project\n")
+    (proj_a / "pyproject.toml").write_bytes(b'[project]\nname = "clean"\nversion = "0.1.0"\n')
+
+    reg = ws / REGISTRY
+    reg.parent.mkdir(parents=True)
+    reg.write_bytes(
+        json.dumps(
+            {
+                "schema_version": "workspace-registry.v1",
+                "projects": [
+                    {
+                        "project_id": "SW-2099-971",
+                        "project_root": "SW-2099-971",
+                        "development_root": "SW-2099-971",
+                    },
+                    {
+                        "project_id": "SW-2099-972",
+                        "project_root": "MISSING-BROKEN-SIBLING",
+                        "development_root": "MISSING-BROKEN-SIBLING",
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        ).encode()
+    )
+    before_ws = _snapshot_tree(ws)
+
+    runner = CliRunner()
+    ambiguous = runner.invoke(cli, ["-w", str(ws), "agent", "onboard", "--json"])
+    assert ambiguous.exit_code == 1, ambiguous.output
+    ambiguous_data = json.loads(ambiguous.output)
+    assert ambiguous_data["ok"] is False
+    assert "2 个已登记项目" in ambiguous_data["reason"]
+
+    targeted = runner.invoke(
+        cli, ["-w", str(ws), "agent", "onboard", "--project-id", "SW-2099-971", "--json"]
+    )
+    assert targeted.exit_code == 0, targeted.output
+    data = json.loads(targeted.output)
+    assert data["ok"] is True
+    assert data["project"]["project_id"] == "SW-2099-971"
+    assert data["stage"] == "zero_order"
+    assert data["next_action"] == "AWAIT_REQUIREMENT"
+    assert data["role"]["role_id"] == "product-pm"
+    assert data["role"]["stack_execution_role"] == "fullstack-engineer"
+    assert all("SW-2099-972" not in path and "MISSING-BROKEN-SIBLING" not in path for path in data["read_set"])
+    assert _snapshot_tree(ws) == before_ws
+
+    # Handoff builder also refuses empty project_id and never calls global snapshot.
+    service = AgentOnboardService(ws, control_root=ws)
+    with pytest.raises(AgentOnboardError, match="选择一个已登记项目"):
+        service.build_handoff("", cli_argv=["python", "-m", "auto_pm"])
+    handoff = service.build_handoff("SW-2099-971", cli_argv=["python", "-m", "auto_pm", "-w", str(ws)])
+    assert handoff["project_id"] == "SW-2099-971"
+    assert handoff["binding_identity"] == data["project"]["binding_identity"]
+    assert _snapshot_tree(ws) == before_ws
+
+
+def test_stage_and_confirmed_assignment_role_resolution_and_plan_hash_invalidation(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify full stage-driven + confirmed-assignment role guidance, plan_hash invalidation,
+    and zero runs/leases/worktrees before approval.
+    """
+    repo = tmp_path / "stage-repo"
+    pid = "SW-2099-973"
+    pin = "StageRolePin01"
+    req_id = "REQ-STAGE-001"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Synthetic Owner")
+    _git(repo, "config", "user.email", "owner@example.invalid")
+
+    proj = repo / pid
+    proj.mkdir()
+    (proj / ".copier-answers.yml").write_bytes(
+        json.dumps(
+            {"project_id": pid, "project_name": "Stage Project", "stack": "python", "business_line": "SW"},
+            ensure_ascii=False,
+        ).encode()
+    )
+    (proj / "pyproject.toml").write_bytes(b'[project]\nname = "stage"\nversion = "0.1.0"\n')
+    (proj / "app.py").write_bytes(b"VALUE = 1\n")
+    (proj / "test_app.py").write_bytes(
+        b"from app import VALUE\n\n\ndef test_value() -> None:\n    assert VALUE == 2\n"
+    )
+
+    ApprovalProofService(repo).write_working_keys([make_key("SyntheticOwner", pin, n=1024)])
+    reg = repo / REGISTRY
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_bytes(
+        json.dumps(
+            {
+                "schema_version": "workspace-registry.v1",
+                "projects": [{"project_id": pid, "project_root": pid, "development_root": pid}],
+            },
+            ensure_ascii=False,
+        ).encode()
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init stage repo")
+    _bind_synthetic_spec_vault(tmp_path)
+
+    store = ContinuityStore(repo)
+    store.initialize("2026-12-07T00:00:00Z", "synthetic")
+    AgentRegistryService(repo).register("gemini")
+    cred_file = tmp_path / "gemini.key"
+    DeskCredentialStore(repo).issue_to_file("gemini", pin=pin, destination=cred_file)
+
+    onboard = AgentOnboardService(repo, control_root=repo)
+
+    # 1. Zero-order stage -> product-pm (even though project stack is python).
+    s0 = onboard.onboard(project_id=pid)
+    assert s0["stage"] == "zero_order"
+    assert s0["next_action"] == "AWAIT_REQUIREMENT"
+    assert s0["role"]["role_id"] == "product-pm"
+    assert s0["role"]["stack_execution_role"] == "fullstack-engineer"
+
+    # 2. Raw note recorded -> clarification stage -> product-pm; still zero runs/leases/worktrees.
+    DailyTriageService(repo).record(pid, "需要把 app.py 的 VALUE 调整为 2", request_id="REQ-NOTE-001")
+    s1 = onboard.onboard(project_id=pid)
+    assert s1["stage"] == "clarification"
+    assert s1["next_action"] == "CLARIFY_OR_PREPARE_SCOPE"
+    assert s1["role"]["role_id"] == "product-pm"
+    assert not (repo / ".auto-pm" / "worktrees").exists()
+    assert store.list_works(pid, include_terminal=True) == ()
+
+    # 3. Pending scope card submitted -> scope_review -> product-pm; test plan_hash invalidation!
+    runner = CliRunner()
+    plan_args_base = [
+        "-w",
+        str(repo),
+        "pm",
+        "plan",
+        "--project-id",
+        pid,
+        "--request-id",
+        req_id,
+        "--objective",
+        "将 app.py 中的 VALUE 更新为 2",
+        "--acceptance",
+        "VALUE 等于 2 且 git diff --check 通过",
+        "--kind",
+        "iteration",
+        "--scope",
+        f"{pid}/app.py",
+        "--scope",
+        f"{pid}/test_app.py",
+        "--declared-dirty",
+        f"{pid}/app.py",
+        "--non-goal",
+        "不改其他项目文件",
+        "--allowed-provider",
+        "gemini",
+        "--original-request",
+        "将 app.py 中的 VALUE 更新为 2",
+        "--safety-circuit",
+        "否",
+        "--check",
+        "git -C {worktree} diff --check => 0",
+        "--rollback",
+        "恢复 app.py",
+    ]
+    p1 = runner.invoke(cli, [*plan_args_base, "--risk", "初版风险说明"])
+    assert p1.exit_code == 0, p1.output
+    hash_v1 = json.loads(p1.output)["plan_hash"]
+
+    # Modifying any field (e.g., --risk) invalidates the previous plan_hash.
+    p2 = runner.invoke(cli, [*plan_args_base, "--risk", "修订后风险说明"])
+    assert p2.exit_code == 0, p2.output
+    hash_v2 = json.loads(p2.output)["plan_hash"]
+    assert hash_v2 != hash_v1
+
+    # Before approval: zero works, zero runs, zero leases, no worktrees.
+    assert store.list_works(pid, include_terminal=True) == ()
+    assert not (repo / ".auto-pm" / "worktrees").exists()
+
+    s2 = onboard.onboard(project_id=pid)
+    assert s2["stage"] == "scope_review"
+    assert s2["next_action"] == "AWAIT_SCOPE_APPROVAL"
+    assert s2["role"]["role_id"] == "product-pm"
+
+    # Approving with invalidated hash_v1 MUST fail!
+    facade = PmFacadeService(repo)
+    with pytest.raises(PmFacadeError):
+        facade.approve_pending_planning_scope_card(
+            req_id,
+            expected_plan_hash=hash_v1,
+            approver="",
+            approval_evidence_ref="",
+            approval_pin=pin,
+        )
+    assert store.list_works(pid, include_terminal=True) == ()
+    assert not (repo / ".auto-pm" / "worktrees").exists()
+
+    # 4. Approve with valid hash_v2, focus mission, claim on desk -> confirmed ExecutionIntent role!
+    approved = facade.approve_pending_planning_scope_card(
+        req_id,
+        expected_plan_hash=hash_v2,
+        approver="",
+        approval_evidence_ref="",
+        approval_pin=pin,
+    )
+    MissionSwitchService(repo).switch(
+        project_id=pid,
+        to_mission_id=approved.mission_id,
+        reason="批准后进入执行阶段",
+        summary="聚焦合成任务",
+        as_owner="",
+        approval_evidence_ref="",
+        approval_pin=pin,
+    )
+
+    monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
+    monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(cred_file))
+    try:
+        claimed = runner.invoke(
+            cli, ["-w", str(repo), "agent", "desk", "claim", "--project-id", pid, "--request-id", req_id]
+        )
+        assert claimed.exit_code == 0, claimed.output
+        claim_data = json.loads(claimed.output)
+        assert claim_data["ok"] is True
+
+        s3 = onboard.onboard(project_id=pid)
+        assert s3["stage"] == "active_execution"
+        assert s3["next_action"] == "RESUME_ACTIVE_MISSION"
+        assert s3["role"]["role_id"] == "fullstack-engineer"
+        assert s3["role"]["selection_basis"] == "confirmed_execution_intent"
+
+        # 5. Edit in isolated worktree & submit -> acceptance_pending -> test-engineer!
+        wt = Path(claim_data["workstation"])
+        (wt / pid / "app.py").write_bytes(b"VALUE = 2\n")
+        submitted = runner.invoke(
+            cli, ["-w", str(repo), "agent", "desk", "submit", "--project-id", pid, "--request-id", req_id]
+        )
+        assert submitted.exit_code == 0, submitted.output
+        assert json.loads(submitted.output)["ok"] is True
+    finally:
+        monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
+        monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
+
+    s4 = onboard.onboard(project_id=pid)
+    assert s4["stage"] == "acceptance_pending"
+    assert s4["next_action"] == "AWAIT_HUMAN_ACCEPTANCE"
+    assert s4["role"]["role_id"] == "test-engineer"
+    assert s4["role"]["selection_basis"] == "stage_verification_review"
+
+
+def test_requirement_clarity_assessment_guards_vague_inputs() -> None:
+    vague = assess_requirement_clarity("优化一下")
+    assert vague["needs_clarification"] is True
+    assert vague["ready_for_scope_draft"] is False
+    assert len(vague["questions"]) >= 3
+
+    clear = assess_requirement_clarity(
+        "为配方导出模块增加空值检查并在异常时给出中文提示",
+        acceptance_criteria=("pytest -q 通过",),
+        scope_paths=("SW-2099-973/app.py",),
+    )
+    assert clear["needs_clarification"] is False
+    assert clear["ready_for_scope_draft"] is True
+    assert clear["questions"] == []
+
+
+_GUI_ONBOARD_SCRIPT = r"""
+import json
+import sys
+import time
+from pathlib import Path
+
+workspace = Path(sys.argv[1]).resolve()
+report_path = Path(sys.argv[2])
+source_root = sys.argv[3] if len(sys.argv) > 3 else ""
+if source_root:
+    sys.path.insert(0, source_root)
+
+from PySide6.QtCore import QCoreApplication, QObject, QTimer
+from PySide6.QtGui import QGuiApplication
+
+app = QGuiApplication(["agent-onboard-gui-probe"])
+errors: list[BaseException] = []
+result_holder: dict[str, object] = {}
+
+
+def wait_until(predicate, timeout_s: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out waiting for QML condition")
+        QCoreApplication.processEvents()
+        time.sleep(0.02)
+
+
+def exercise() -> None:
+    try:
+        wait_until(lambda: bool(app.topLevelWindows()))
+        window = app.topLevelWindows()[0]
+        btn = window.findChild(QObject, "copyProjectOnboardButton")
+        assert btn is not None, "copyProjectOnboardButton not found in BossCockpitView"
+        wait_until(lambda: bool(btn.property("enabled")))
+
+        btn.clicked.emit()
+        QCoreApplication.processEvents()
+
+        clipboard = QGuiApplication.clipboard()
+        assert clipboard is not None
+        clip_text = clipboard.text()
+        assert clip_text, "Clipboard empty after clicking copyProjectOnboardButton"
+
+        receipt = window.findChild(QObject, "dailyReceipt")
+        assert receipt is not None
+        receipt_text = str(receipt.property("text"))
+        assert "已复制项目" in receipt_text, receipt_text
+
+        result_holder["clipboard_text"] = clip_text
+        result_holder["receipt_text"] = receipt_text
+        window.close()
+    except BaseException as exc:
+        errors.append(exc)
+        app.quit()
+
+
+watchdog = QTimer()
+watchdog.setSingleShot(True)
+watchdog.timeout.connect(lambda: (errors.append(AssertionError("GUI onboard probe timed out")), app.quit()))
+
+try:
+    QTimer.singleShot(300, exercise)
+    watchdog.start(45_000)
+    from auto_pm.ui.boss_qml_window import run_boss_cockpit
+
+    exit_code = run_boss_cockpit(str(workspace), debug=True, control_root=str(workspace))
+    assert exit_code in (None, 0), f"Unexpected GUI exit code: {exit_code}"
+    if errors:
+        raise errors[0]
+finally:
+    watchdog.stop()
+
+report_path.write_text(json.dumps(result_holder, ensure_ascii=False), encoding="utf-8")
+"""
+
+
+def _child_env(profile: Path) -> tuple[dict[str, str], bool]:
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("AUTO_PM_", "CODEX_", "PYTHONHOME"))
+    }
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        env[key] = str(profile)
+    env.update(
+        PYTHONUTF8="1",
+        PYTHONDONTWRITEBYTECODE="1",
+        QT_QPA_PLATFORM="offscreen",
+        QT_QUICK_BACKEND="software",
+    )
+    pkg_path = Path(auto_pm.__file__).resolve()
+    installed = pkg_path.is_relative_to(Path(sys.prefix).resolve())
+    if not installed:
+        env["PYTHONPATH"] = str(pkg_path.parents[1])
+    else:
+        env.pop("PYTHONPATH", None)
+    return env, installed
+
+
+def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(
+    tmp_path: Path, isolated_profile: Path
+) -> None:
+    """Click the real QML button on a zero-order non-Git personal folder,
+    verify runtime-locator.json contains only installation fields,
+    and run the copied CLI handoff command with zero disk writes.
+    """
+    folder = tmp_path / "普通零工单项目"
+    folder.mkdir()
+    (folder / ".plc.json").write_bytes(json.dumps({"controller": "FX5U"}, ensure_ascii=False).encode())
+    (folder / "README.md").write_bytes("# 普通零工单项目\n".encode())
+    register_personal_workspace(folder)
+
+    before_folder = _snapshot_tree(folder)
+    script = tmp_path / "gui_onboard_probe.py"
+    script.write_text(_GUI_ONBOARD_SCRIPT, encoding="utf-8")
+    report = tmp_path / "gui-onboard-report.json"
+    env, installed = _child_env(isolated_profile)
+    pkg_path = Path(auto_pm.__file__).resolve()
+    source_root = "" if installed else str(pkg_path.parents[1])
+
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(folder), str(report), source_root],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    gui_result = json.loads(report.read_text(encoding="utf-8"))
+    clip_text = str(gui_result["clipboard_text"])
+    argv = json.loads(clip_text.strip().splitlines()[-1])
+    assert isinstance(argv, list) and "onboard" in argv and "--expect-identity" in argv
+    assert "-I" in argv
+
+    # GUI startup wrote runtime-locator.json with installation fields only (no project/workspace memory).
+    locator_data = read_runtime_locator()
+    assert locator_data["schema_version"] == LOCATOR_SCHEMA_VERSION
+    assert "workspace_root" not in locator_data and "project_id" not in locator_data
+
+    # Run the copied onboarding command: in installed-wheel mode, execute unmodified argv directly;
+    # in local source checkout (including Windows embeddable ._pth), inject source_root before invoking cli.
+    if installed:
+        run_argv = list(argv)
+    else:
+        cli_tail = argv[argv.index("--workspace") :]
+        run_argv = [
+            sys.executable,
+            "-X",
+            "utf8",
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from auto_pm.ui.cli.__main__ import cli; cli.main(args=sys.argv[2:], standalone_mode=True)",
+            source_root,
+            *cli_tail,
+        ]
+    cli_proc = subprocess.run(
+        run_argv,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=45,
+    )
+    assert cli_proc.returncode == 0, f"STDOUT:\n{cli_proc.stdout}\nSTDERR:\n{cli_proc.stderr}"
+    onboard_data = json.loads(cli_proc.stdout)
+    assert onboard_data["ok"] is True
+    assert onboard_data["read_only"] is True
+    assert onboard_data["zero_orders"] is True
+    assert onboard_data["stage"] == "zero_order"
+    assert onboard_data["next_action"] == "AWAIT_REQUIREMENT"
+    assert onboard_data["role"]["role_id"] == "product-pm"
+    assert onboard_data["project"]["has_git"] is False
+
+    # The engineering folder itself remained completely untouched (no .git, no .auto-pm, zero writes).
+    assert _snapshot_tree(folder) == before_folder
