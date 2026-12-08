@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,6 @@ import auto_pm
 from auto_pm.application.core.agent_onboard_service import (
     AgentOnboardError,
     AgentOnboardService,
-    assess_requirement_clarity,
 )
 from auto_pm.application.core.agent_registry import AgentRegistryService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
@@ -553,20 +553,292 @@ def test_stage_and_confirmed_assignment_role_resolution_and_plan_hash_invalidati
     assert s4["role"]["selection_basis"] == "stage_verification_review"
 
 
-def test_requirement_clarity_assessment_guards_vague_inputs() -> None:
-    vague = assess_requirement_clarity("优化一下")
-    assert vague["needs_clarification"] is True
-    assert vague["ready_for_scope_draft"] is False
-    assert len(vague["questions"]) >= 3
+def test_dual_user_profiles_both_registered_cannot_cross_read_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When two distinct OS user profiles BOTH register the exact same checkout directory,
+    their personal ledger slots share the same slot.name (checkout identity) but live under
+    different profile roots. Handoff binding_identity MUST distinguish them, refuse cross-profile
+    onboarding without reading the other profile's ledger, and clean up ephemeral read snapshots.
+    """
+    shared_dir = tmp_path / "共享目录工程"
+    shared_dir.mkdir()
+    (shared_dir / "README.md").write_bytes("# 共享目录工程\n".encode())
+    (shared_dir / ".plc.json").write_bytes(json.dumps({"controller": "FX5U"}, ensure_ascii=False).encode())
 
-    clear = assess_requirement_clarity(
-        "为配方导出模块增加空值检查并在异常时给出中文提示",
-        acceptance_criteria=("pytest -q 通过",),
-        scope_paths=("SW-2099-973/app.py",),
+    profile_a = tmp_path / "profile_a"
+    profile_b = tmp_path / "profile_b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+    for marker in (*AGENT_MARKERS, "GEMINI_CLI", "GEMINI_CLI_SESSION_ID"):
+        monkeypatch.delenv(marker, raising=False)
+
+    def switch_profile(profile: Path) -> None:
+        for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+            monkeypatch.setenv(key, str(profile))
+
+    runner = CliRunner()
+
+    # Profile A registers shared_dir and records a private note in Profile A's personal ledger.
+    switch_profile(profile_a)
+    register_personal_workspace(shared_dir)
+    slot_a = personal_state_root(shared_dir)
+    assert slot_a is not None
+    pid_a = f"LOCAL-{slot_a.name[:16].upper()}"
+    DailyTriageService(shared_dir).record(pid_a, "PROFILE_A_PRIVATE_NOTE", request_id="REQ-PA-001")
+    res_a = runner.invoke(cli, ["-w", str(shared_dir), "agent", "onboard", "--json"])
+    assert res_a.exit_code == 0, res_a.output
+    data_a = json.loads(res_a.output)
+    identity_a = data_a["project"]["binding_identity"]
+    assert data_a["read_boundary"]["mode"] == "ephemeral_temp_snapshot_cleaned"
+    assert any("PROFILE_A_PRIVATE_NOTE" in n["title"] for n in data_a["orders"]["raw_notes"])
+    assert str(profile_a) not in identity_a
+
+    # Profile B ALSO registers the exact same shared_dir and records its own distinct personal note.
+    switch_profile(profile_b)
+    register_personal_workspace(shared_dir)
+    slot_b = personal_state_root(shared_dir)
+    assert slot_b is not None
+    assert slot_b.name == slot_a.name and slot_b.resolve() != slot_a.resolve()
+    pid_b = f"LOCAL-{slot_b.name[:16].upper()}"
+    assert pid_b == pid_a
+    DailyTriageService(shared_dir).record(pid_b, "PROFILE_B_SECRET_NOTE", request_id="REQ-PB-001")
+
+    before_dir = _snapshot_tree(shared_dir)
+    before_slot_b = _snapshot_tree(slot_b)
+    before_temp_snaps = {
+        p.name for p in Path(tempfile.gettempdir()).glob("auto-pm-continuity-read-*")
+    }
+
+    # Using Profile A's binding_identity inside Profile B MUST fail closed without reading Profile B's ledger.
+    res_cross = runner.invoke(
+        cli,
+        ["-w", str(shared_dir), "agent", "onboard", "--expect-identity", identity_a, "--json"],
     )
-    assert clear["needs_clarification"] is False
-    assert clear["ready_for_scope_draft"] is True
-    assert clear["questions"] == []
+    assert res_cross.exit_code == 1, res_cross.output
+    cross_payload = json.loads(res_cross.output)
+    assert cross_payload["ok"] is False
+    assert "绑定身份与交接时不一致" in cross_payload["reason"]
+    assert "PROFILE_B_SECRET_NOTE" not in res_cross.output
+
+    # Profile B's own onboard succeeds with a distinct binding_identity, leaves source/DB untouched,
+    # and cleans up its ephemeral temp read snapshot before returning.
+    res_b = runner.invoke(cli, ["-w", str(shared_dir), "agent", "onboard", "--json"])
+    assert res_b.exit_code == 0, res_b.output
+    data_b = json.loads(res_b.output)
+    assert data_b["project"]["binding_identity"] != identity_a
+    assert data_b["read_boundary"]["mode"] == "ephemeral_temp_snapshot_cleaned"
+    assert any("PROFILE_B_SECRET_NOTE" in n["title"] for n in data_b["orders"]["raw_notes"])
+    assert not any("PROFILE_A_PRIVATE_NOTE" in n["title"] for n in data_b["orders"]["raw_notes"])
+    assert _snapshot_tree(shared_dir) == before_dir
+    assert _snapshot_tree(slot_b) == before_slot_b
+    after_temp_snaps = {
+        p.name for p in Path(tempfile.gettempdir()).glob("auto-pm-continuity-read-*")
+    }
+    assert after_temp_snaps <= before_temp_snaps
+
+
+def test_end_to_end_vague_requirement_clarify_gate_before_scope_and_zero_execution(
+    tmp_path: Path, isolated_profile: Path
+) -> None:
+    """Exercise the real CLI user path:
+    onboard (AWAIT_REQUIREMENT) -> vague input blocked by `agent clarify` (ASK_CLARIFYING_QUESTIONS,
+    zero writes/orders/worktrees) -> out-of-project scope rejected -> confirmed clear input passes
+    `agent clarify` (SUBMIT_PENDING_SCOPE_CARD) -> `pm plan` pending scope card with zero Run/lease/
+    worktree/file edits before approval.
+    """
+    repo = tmp_path / "clarify-e2e-repo"
+    pid = "SW-2099-974"
+    pin = "ClarifyGatePin01"
+    req_id = "REQ-CLARIFY-001"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Synthetic Owner")
+    _git(repo, "config", "user.email", "owner@example.invalid")
+
+    proj = repo / pid
+    proj.mkdir()
+    (proj / ".copier-answers.yml").write_bytes(
+        json.dumps(
+            {"project_id": pid, "project_name": "Clarify Flow Project", "stack": "python", "business_line": "SW"},
+            ensure_ascii=False,
+        ).encode()
+    )
+    (proj / "pyproject.toml").write_bytes(b'[project]\nname = "clarify"\nversion = "0.1.0"\n')
+    (proj / "app.py").write_bytes(b"VALUE = 1\n")
+    (proj / "test_app.py").write_bytes(b"def test_ok() -> None:\n    assert True\n")
+    ApprovalProofService(repo).write_working_keys([make_key("SyntheticOwner", pin, n=1024)])
+    reg = repo / REGISTRY
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_bytes(
+        json.dumps(
+            {
+                "schema_version": "workspace-registry.v1",
+                "projects": [{"project_id": pid, "project_root": pid, "development_root": pid}],
+            },
+            ensure_ascii=False,
+        ).encode()
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "init clarify repo")
+    _bind_synthetic_spec_vault(tmp_path)
+    store = ContinuityStore(repo)
+    store.initialize("2026-12-07T00:00:00Z", "synthetic")
+    AgentRegistryService(repo).register("gemini")
+
+    runner = CliRunner()
+    before_proj = _snapshot_tree(proj)
+    before_profile = _snapshot_tree(isolated_profile)
+
+    # 1. Onboard returns zero_order -> AWAIT_REQUIREMENT.
+    ob = runner.invoke(cli, ["-w", str(repo), "agent", "onboard", "--project-id", pid, "--json"])
+    assert ob.exit_code == 0, ob.output
+    ob_data = json.loads(ob.output)
+    assert ob_data["next_action"] == "AWAIT_REQUIREMENT"
+    assert ob_data["protocol"]["clarify_gate_command"] == "agent clarify"
+    identity = ob_data["project"]["binding_identity"]
+
+    # 2. Vague user input ("优化一下") goes through real `agent clarify` -> MUST ask clarifying questions!
+    vague_res = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(repo),
+            "agent",
+            "clarify",
+            "--project-id",
+            pid,
+            "--expect-identity",
+            identity,
+            "--objective",
+            "优化一下",
+            "--json",
+        ],
+    )
+    assert vague_res.exit_code == 0, vague_res.output
+    vague_data = json.loads(vague_res.output)
+    assert vague_data["ok"] is True
+    assert vague_data["read_only"] is True
+    assert vague_data["stage"] == "clarification_required"
+    assert vague_data["next_action"] == "ASK_CLARIFYING_QUESTIONS"
+    assert vague_data["ready_for_scope_draft"] is False
+    assert len(vague_data["questions"]) >= 3
+    # Zero orders, zero worktrees, zero profile/project writes after vague request!
+    assert store.list_pending_planning_scope_cards(pid) == ()
+    assert store.list_works(pid, include_terminal=True) == ()
+    assert not (repo / ".auto-pm" / "worktrees").exists()
+    assert _snapshot_tree(proj) == before_proj
+    assert _snapshot_tree(isolated_profile) == before_profile
+
+    # 3. Out-of-project scope path must also be blocked at `agent clarify`.
+    escape_res = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(repo),
+            "agent",
+            "clarify",
+            "--project-id",
+            pid,
+            "--expect-identity",
+            identity,
+            "--objective",
+            "为 app.py 增加输入校验并返回明确错误",
+            "--acceptance",
+            "pytest -q 通过",
+            "--scope",
+            "../outside.py",
+            "--json",
+        ],
+    )
+    assert escape_res.exit_code == 0, escape_res.output
+    escape_data = json.loads(escape_res.output)
+    assert escape_data["ready_for_scope_draft"] is False
+    assert escape_data["next_action"] == "ASK_CLARIFYING_QUESTIONS"
+    assert any("越界" in q for q in escape_data["questions"])
+
+    # 4. After user confirms concrete objective, acceptance, and in-project scope -> ready for scope draft.
+    clear_res = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(repo),
+            "agent",
+            "clarify",
+            "--project-id",
+            pid,
+            "--expect-identity",
+            identity,
+            "--objective",
+            "为 app.py 增加输入校验并在测试中覆盖异常分支",
+            "--acceptance",
+            "pytest -q 通过且 git diff --check 为 0",
+            "--scope",
+            f"{pid}/app.py",
+            "--scope",
+            f"{pid}/test_app.py",
+            "--json",
+        ],
+    )
+    assert clear_res.exit_code == 0, clear_res.output
+    clear_data = json.loads(clear_res.output)
+    assert clear_data["ready_for_scope_draft"] is True
+    assert clear_data["next_action"] == "SUBMIT_PENDING_SCOPE_CARD"
+    assert clear_data["questions"] == []
+    assert clear_data["validated_scope_paths"] == [f"{pid}/app.py", f"{pid}/test_app.py"]
+    assert _snapshot_tree(proj) == before_proj
+
+    # 5. Submit 7-field pending scope card -> still zero Work, Run, lease, worktree, or source-file edits!
+    planned = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(repo),
+            "pm",
+            "plan",
+            "--project-id",
+            pid,
+            "--request-id",
+            req_id,
+            "--objective",
+            "为 app.py 增加输入校验并在测试中覆盖异常分支",
+            "--acceptance",
+            "pytest -q 通过且 git diff --check 为 0",
+            "--kind",
+            "iteration",
+            "--scope",
+            f"{pid}/app.py",
+            "--scope",
+            f"{pid}/test_app.py",
+            "--declared-dirty",
+            f"{pid}/app.py",
+            "--risk",
+            "局部接口校验变化",
+            "--non-goal",
+            "不改其他模块",
+            "--allowed-provider",
+            "gemini",
+            "--original-request",
+            "为 app.py 增加输入校验并在测试中覆盖异常分支",
+            "--safety-circuit",
+            "否",
+            "--check",
+            "git -C {worktree} diff --check => 0",
+            "--rollback",
+            "恢复 app.py",
+        ],
+    )
+    assert planned.exit_code == 0, planned.output
+    ob_after = runner.invoke(cli, ["-w", str(repo), "agent", "onboard", "--project-id", pid, "--json"])
+    assert ob_after.exit_code == 0, ob_after.output
+    ob_after_data = json.loads(ob_after.output)
+    assert ob_after_data["stage"] == "scope_review"
+    assert ob_after_data["next_action"] == "AWAIT_SCOPE_APPROVAL"
+    assert ob_after_data["role"]["role_id"] == "product-pm"
+    assert store.list_works(pid, include_terminal=True) == ()
+    assert not (repo / ".auto-pm" / "worktrees").exists()
+    for code_file in ("app.py", "test_app.py", "pyproject.toml", ".copier-answers.yml"):
+        assert _snapshot_tree(proj)[code_file] == before_proj[code_file]
 
 
 _GUI_ONBOARD_SCRIPT = r"""
@@ -703,6 +975,7 @@ def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     gui_result = json.loads(report.read_text(encoding="utf-8"))
     clip_text = str(gui_result["clipboard_text"])
+    assert '"clarify"' in clip_text and "ASK_CLARIFYING_QUESTIONS" in clip_text
     argv = json.loads(clip_text.strip().splitlines()[-1])
     assert isinstance(argv, list) and "onboard" in argv and "--expect-identity" in argv
     assert "-I" in argv
@@ -741,6 +1014,7 @@ def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(
     onboard_data = json.loads(cli_proc.stdout)
     assert onboard_data["ok"] is True
     assert onboard_data["read_only"] is True
+    assert onboard_data["read_boundary"]["mode"] == "no_ledger_zero_io"
     assert onboard_data["zero_orders"] is True
     assert onboard_data["stage"] == "zero_order"
     assert onboard_data["next_action"] == "AWAIT_REQUIREMENT"

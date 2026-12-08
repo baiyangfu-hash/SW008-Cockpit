@@ -135,7 +135,7 @@ class _CliGroup(click.Group):
         if (
             (command is continuity_group and subcommand in (["restore-backup"], ["inspect-backup-copy"]))
             or (command is studio_group and subcommand == ["preview-hooks"])
-            or (command is agent_group and subcommand == ["onboard"])
+            or (command is agent_group and subcommand in (["onboard"], ["clarify"]))
         ):
             ctx.meta["skip_app_context"] = True
         return name, command, remaining

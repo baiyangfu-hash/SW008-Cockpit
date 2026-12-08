@@ -226,3 +226,66 @@ def onboard(
         click.echo(f"  [{check['status']}] {check['label']}：{check['summary']}")
     if result["suggested_docs"]:
         click.echo("建议优先阅读：" + "、".join(result["suggested_docs"]))
+
+
+@agent_group.command("clarify")
+@click.option("--project-id", default="", help="已登记项目编号（多项目工作区必须显式指定）")
+@click.option("--expect-identity", default="", help="驾驶舱窗口交接的项目与个人账本绑定身份摘要")
+@click.option("--objective", default="", help="负责人提出的需求目标原文")
+@click.option("--acceptance", "acceptance_criteria", multiple=True, help="可机判验收标准（可重复）")
+@click.option("--scope", "scope_paths", multiple=True, help="拟修改项目内相对路径（可重复）")
+@click.option("--json", "as_json", is_flag=True, help="机器可读 JSON 输出")
+@click.pass_context
+def clarify(
+    ctx: click.Context,
+    project_id: str,
+    expect_identity: str,
+    objective: str,
+    acceptance_criteria: tuple[str, ...],
+    scope_paths: tuple[str, ...],
+    as_json: bool,
+) -> None:
+    """只读需求澄清闸门：提交待批范围卡前校验需求清晰度与项目内范围边界，零写盘。"""
+    from auto_pm.application.core.agent_onboard_service import (
+        CLARIFY_SCHEMA_VERSION,
+        AgentOnboardError,
+        AgentOnboardService,
+    )
+
+    root_ctx = ctx.find_root()
+    app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
+    workspace_root = str(
+        (app_ctx.workspace_root if app_ctx is not None else None)
+        or root_ctx.params.get("workspace")
+        or os.getcwd()
+    )
+    control_root = str(
+        (app_ctx.control_root if app_ctx is not None else None)
+        or root_ctx.params.get("control_root")
+        or workspace_root
+    )
+    try:
+        result = AgentOnboardService(workspace_root, control_root=control_root).clarify(
+            project_id=project_id,
+            expect_identity=expect_identity,
+            objective=objective,
+            acceptance_criteria=acceptance_criteria,
+            scope_paths=scope_paths,
+        )
+    except (AgentOnboardError, OSError, ValueError) as error:
+        if as_json:
+            click.echo(
+                json.dumps(
+                    {"schema_version": CLARIFY_SCHEMA_VERSION, "ok": False, "reason": str(error)},
+                    ensure_ascii=False,
+                )
+            )
+        else:
+            click.echo(f"拒绝：{error}", err=True)
+        ctx.exit(1)
+    if as_json:
+        click.echo(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+        return
+    click.echo(f"阶段：{result['stage']}  下一步：{result['next_action']}")
+    for question in result["questions"]:
+        click.echo(f"  - {question}")

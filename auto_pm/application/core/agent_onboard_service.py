@@ -1,13 +1,22 @@
-"""Strictly single-project, zero-side-effect read-only onboarding for registered projects.
+"""Strictly single-project, non-mutating read-only onboarding and requirement clarification.
 
 Guarantees:
 1. Never calls ``PmCockpitService.snapshot()`` or ``BossTodayService.report()`` across
    all workspace mappings, so an unrelated/corrupted sibling project B is never touched
    when onboarding project A.
-2. Zero side effects: writes zero files, never creates ``continuity.db``, never writes
-   report artifacts, never mutates Git, and never performs network calls.
-3. Separates version location, explicit project binding identity, and execution authority.
-4. Resolves advisory role guidance by lifecycle stage AND confirmed assignment (not stack alone).
+2. Non-mutating read-only boundary:
+   - Never modifies the engineering workspace, sibling projects, user profile, or Git,
+     never creates ``continuity.db``, never writes report artifacts, and never performs
+     network calls.
+   - When ``continuity.db`` does not yet exist, zero disk I/O occurs anywhere.
+   - When ``continuity.db`` already exists, ``ContinuityStore`` takes an ephemeral read
+     snapshot inside the OS temp directory (outside the workspace, to avoid Windows WAL
+     lock contention) and removes it before returning; the original ledger/WAL remain
+     untouched and query results are strictly filtered by ``project_id``.
+3. Separates installation runtime location, explicit project+profile binding identity,
+   and execution authority.
+4. Resolves advisory role guidance by lifecycle stage AND confirmed assignment (not stack alone),
+   and provides a real read-only ``agent clarify`` gate before drafting any pending scope card.
 """
 
 from __future__ import annotations
@@ -43,6 +52,7 @@ from auto_pm.infrastructure.personal_workspace import (
 )
 
 SCHEMA_VERSION = "agent-onboard.v1"
+CLARIFY_SCHEMA_VERSION = "agent-clarify.v1"
 HANDOFF_SCHEMA_VERSION = "agent-onboard-handoff.v1"
 
 CheckStatus = Literal["pass", "warn", "blocked", "unchecked", "not_applicable"]
@@ -102,14 +112,19 @@ def _binding_identity(
     *,
     slot: Path | None,
 ) -> str:
-    """Compute a tamper-evident binding digest for one explicitly selected project."""
+    """Compute a tamper-evident binding digest for one explicitly selected project and personal ledger slot.
+
+    Uses the full resolved personal slot path inside the SHA-256 input (never emitted verbatim)
+    so two OS user profiles that both registered the same checkout directory cannot share or
+    cross-read each other's personal ledger.
+    """
     parts = [
         f"control={os.path.normcase(str(control_root.resolve()))}",
         f"project_id={project_id}",
         f"project_root={os.path.normcase(str(project_root.resolve()))}",
     ]
     if slot is not None:
-        parts.append(f"slot={slot.name}")
+        parts.append(f"slot_root={os.path.normcase(str(slot.resolve()))}")
     else:
         parts.append(f"checkout={checkout_identity(project_root)}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:24]
@@ -247,12 +262,26 @@ class AgentOnboardService:
             identity,
             "--json",
         ]
+        clarify_argv = [
+            *cli_argv,
+            "agent",
+            "clarify",
+            "--project-id",
+            context.subject_project_id,
+            "--expect-identity",
+            identity,
+            "--objective",
+            "<用户需求原文>",
+            "--json",
+        ]
         instruction = (
             f"请接入我在驾驶舱中已选定的项目 {context.subject_project_id}（{context.subject.name}），"
-            "先执行下方只读入门体检命令（不要修改任何文件、不要自建工单或工位）。\n"
+            "先执行最下方只读入门体检命令（不要修改任何文件、不要自建工单或工位）。\n"
             "规则：\n"
             "1. 仅读取此项目的体检结果与列出的文档，用中文向我汇报项目现状、缺项与岗位角色后停下等我提需求；\n"
-            "2. 若我给出的需求不完整或范围不清，必须先向我提问澄清，再起草待批范围卡；未获我明确批准前严禁改动工程文件；\n"
+            "2. 我提出需求后、起草待批范围卡前，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
+            + json.dumps(clarify_argv, ensure_ascii=False)
+            + "\n   若返回 ASK_CLARIFYING_QUESTIONS，必须先向我逐条追问并获确认，严禁跳过澄清或改动工程文件；\n"
             "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
             + json.dumps(argv, ensure_ascii=False)
         )
@@ -265,7 +294,70 @@ class AgentOnboardService:
             "control_root": str(self._control_root),
             "binding_identity": identity,
             "command": argv,
+            "clarify_command_template": clarify_argv,
             "clipboard_text": instruction,
+        }
+
+    def clarify(
+        self,
+        *,
+        project_id: str = "",
+        expect_identity: str = "",
+        objective: str = "",
+        acceptance_criteria: Sequence[str] = (),
+        scope_paths: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Project-bound read-only requirement clarity gate before submitting any pending scope card."""
+        observed_at = datetime.now(UTC).isoformat()
+        context, project_root, _slot, identity = self._resolve_single_project(project_id)
+        if expect_identity.strip() and identity != expect_identity.strip():
+            raise AgentOnboardError(
+                "项目绑定身份与交接时不一致（目录可能已移动、替换或切换了用户账户），已停止澄清检查，请回到驾驶舱重新确认项目。"
+            )
+        assessment = assess_requirement_clarity(
+            objective,
+            acceptance_criteria=acceptance_criteria,
+            scope_paths=scope_paths,
+        )
+        questions = list(assessment["questions"])
+        validated_scopes: list[str] = []
+        for raw_scope in scope_paths:
+            cleaned = raw_scope.strip().replace("\\", "/")
+            if not cleaned:
+                continue
+            scope_p = Path(cleaned)
+            if scope_p.is_absolute() or ".." in scope_p.parts:
+                questions.append(f"拟修改范围路径越界或为绝对路径（“{cleaned}”），请改用本项目内的相对路径。")
+                continue
+            candidate = (self._control_root / scope_p).resolve()
+            if not candidate.is_relative_to(project_root):
+                questions.append(
+                    f"拟修改路径“{cleaned}”不在已绑定项目 {context.subject_project_id} 目录内，请确认准确范围。"
+                )
+                continue
+            validated_scopes.append(cleaned)
+
+        needs_clarification = bool(questions)
+        return {
+            "schema_version": CLARIFY_SCHEMA_VERSION,
+            "read_only": True,
+            "observed_at": observed_at,
+            "project": {
+                "project_id": context.subject_project_id,
+                "name": context.subject.name,
+                "binding_identity": identity,
+            },
+            "stage": "clarification_required" if needs_clarification else "ready_for_scope_draft",
+            "next_action": "ASK_CLARIFYING_QUESTIONS" if needs_clarification else "SUBMIT_PENDING_SCOPE_CARD",
+            "needs_clarification": needs_clarification,
+            "ready_for_scope_draft": not needs_clarification,
+            "questions": questions,
+            "validated_scope_paths": validated_scopes,
+            "protocol": {
+                "must_ask_user_before_scope_card": True,
+                "no_edits_before_scope_approval": True,
+                "no_run_lease_worktree_before_approval": True,
+            },
         }
 
     def _inspect_ledger(
@@ -643,9 +735,31 @@ class AgentOnboardService:
             orders=orders,
         )
 
+        read_boundary = (
+            {
+                "ledger_present": True,
+                "mode": "ephemeral_temp_snapshot_cleaned",
+                "workspace_and_ledger_mutated": False,
+                "ephemeral_temp_snapshot_cleaned": True,
+                "summary": (
+                    "原工程目录与原连续性账本只读未修改；为避免 Windows SQLite WAL 锁冲突，"
+                    "底层在系统临时目录创建一次性只读快照并在返回前清理，返回记录按 project_id 严格过滤。"
+                ),
+            }
+            if ledger_present
+            else {
+                "ledger_present": False,
+                "mode": "no_ledger_zero_io",
+                "workspace_and_ledger_mutated": False,
+                "ephemeral_temp_snapshot_cleaned": True,
+                "summary": "当前项目尚未创建连续性账本，未写入任何文件，也未创建临时快照。",
+            }
+        )
+
         return {
             "schema_version": SCHEMA_VERSION,
             "read_only": True,
+            "read_boundary": read_boundary,
             "observed_at": observed_at,
             "project": {
                 "project_id": context.subject_project_id,
@@ -671,6 +785,7 @@ class AgentOnboardService:
             "protocol": {
                 "stop_and_wait_on_zero_order": True,
                 "clarify_ambiguous_before_scope": True,
+                "clarify_gate_command": "agent clarify",
                 "no_edits_before_scope_approval": True,
                 "no_write_fallback_to_main_project_on_worktree_failure": True,
                 "no_auto_fix_or_network_refresh": True,
