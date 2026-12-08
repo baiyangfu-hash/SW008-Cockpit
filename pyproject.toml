@@ -10,7 +10,7 @@ packages = ["auto_pm"]
 
 [project]
 name = "auto-pm"
-version = "1.3.4"
+version = "1.3.5"
 description = "自动化项目管理工具 - 统一CLI管理PLC/Python多技术栈项目"
 authors = [
     { name = "SW008-Cockpit contributors" }
