@@ -135,7 +135,7 @@ internal static class TrialDesktop
         Press(handle, Named(dialog, "打开工程"));
     }
 
-    static void Snapshot(IntPtr handle, string prefix)
+    internal static void Snapshot(IntPtr handle, string prefix)
     {
         Rect box;
         if (!GetWindowRect(handle, out box)) throw new Exception("Cannot measure native window");
@@ -212,6 +212,29 @@ internal static class TrialDesktop
                 object invoke;
                 if (save.TryGetCurrentPattern(InvokePattern.Pattern, out invoke)) ((InvokePattern)invoke).Invoke();
                 else Click(window, save);
+            }
+            else if (args[1] == "seed-clip-queue")
+            {
+                for (int i = 0; i < 8; ++i)
+                {
+                    var title = "Viewport fixture item " + i;
+                    // These plain clones have no declared stack. Supply the domain
+                    // in the real form for each new item (the form resets on success).
+                    var options = (TogglePattern)Control(root, "dailyOptions").GetCurrentPattern(TogglePattern.Pattern);
+                    if (options.Current.ToggleState != ToggleState.On) options.Toggle();
+                    Named(root, "技术域");
+                    var domainField = Elements(root).Single(e => e.Current.AutomationId.EndsWith(".dailyDomain"));
+                    Type(window, domainField, "SCPT");
+                    Type(window, Control(root, "planningObjective"), title);
+                    Press(window, Control(root, "submitDailyNote"));
+                    var deadline = DateTime.UtcNow.AddSeconds(8);
+                    while (!Elements(root).Any(e => e.Current.AutomationId.EndsWith(".dailyItemSummary")
+                                                   && e.Current.Name.Contains(title)))
+                    {
+                        if (DateTime.UtcNow >= deadline) throw new Exception("Missing synthetic inbox item " + i);
+                        Thread.Sleep(200);
+                    }
+                }
             }
             else if (args[1] == "capture")
             {
