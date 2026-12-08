@@ -308,6 +308,10 @@ class PmCockpitService:
         if mission.state in (MissionState.ACCEPTED, MissionState.CLOSED):
             ws_status = "已人工签收"
         elif mission.state is MissionState.ACCEPTANCE_PENDING:
+            # Evaluate QC evidence currency independently of human-signing readiness:
+            # a signing-policy outage blocks signing, not the workstation's passed QC checkpoint.
+            if currency is None:
+                currency, _ = self._evidence_currency(mission)
             if currency is PmCockpitEvidenceCurrency.CURRENT:
                 ws_status = "品控已通过，待人工签收"
             else:

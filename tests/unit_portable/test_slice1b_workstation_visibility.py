@@ -27,14 +27,21 @@ from auto_pm.application.core.agent_worktree_service import (
     StationLeasedError,
     StationRefusedError,
 )
-from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.approval_proof_service import (
+    ApprovalProofService,
+    HumanProofReadiness,
+    make_key,
+)
 from auto_pm.application.core.desk_access import DeskCredentialStore
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
-from auto_pm.application.core.worktree_policy_service import WorktreePolicyError, WorktreePolicyService
+from auto_pm.application.core.worktree_policy_service import (
+    WorktreePolicyError,
+    WorktreePolicyService,
+)
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
@@ -453,6 +460,22 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert card_waiting.run_id == run_id
     conv_waiting = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
     assert conv_waiting["resume_pointers"]["missions"][0]["workstation_status"] == "品控已通过，待人工签收"
+
+    # (2a) Signing-policy outage (proof.status == BLOCKED) must block signing WITHOUT downgrading
+    #      current passed QC evidence to `已交件，待品控复核`.
+    with monkeypatch.context() as blocked_signing:
+        blocked_signing.setattr(
+            ApprovalProofService,
+            "cockpit_readiness",
+            lambda self: HumanProofReadiness(
+                status="BLOCKED",
+                reason="审批暂不可用（模拟测试）。",
+                issue="LOCAL_POLICY",
+            ),
+        )
+        card_blocked_sign = cockpit.snapshot().boards[0].waiting[0]
+        assert card_blocked_sign.can_accept is False
+        assert card_blocked_sign.workstation_status == "品控已通过，待人工签收"
 
     # (2b) Mutating workstation files AFTER passing QC must invalidate stale evidence in BOTH
     #      cockpit snapshot AND fresh cross-conversation onboard (never report ready for acceptance).
