@@ -20,6 +20,7 @@ WORKSPACE = set("""
 test_m1_hooks test_m1_studio_state test_m2a_workbench test_r1_worktree
 test_r1_vartable_export test_r1_entrypoints_final test_m1_change_ledger
 test_m1_studio_cli test_m1_studio_ui test_m1_workbench_pause test_m2a_triage
+test_agent_onboard
 test_m2a_daily test_m1_project_identity test_m1_delivery_selection test_m2a_tracks
 """.split())
 
