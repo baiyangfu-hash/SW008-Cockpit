@@ -236,7 +236,7 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
     _git(folder, "add", ".")
     _git(folder, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
          "commit", "-m", "synthetic baseline")
-    _bind_synthetic_spec_vault(tmp_path)
+    vault = _bind_synthetic_spec_vault(tmp_path)
     AgentRegistryService(folder).register("gemini")
     credential = tmp_path / "agent.key"
     DeskCredentialStore(folder).issue_to_file("gemini", pin=pin, destination=credential)
@@ -271,9 +271,50 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
     assert claimed.exit_code == 0, claimed.output
     receipt = json.loads(claimed.output)
     assert Path(receipt["workstation"]).is_relative_to(slot)
-    order, = AgentOnboardService(folder).onboard(project_id=pid)["resume_pointers"]["missions"]
+    checkpoint = runner.invoke(cli, [
+        "-w", str(folder), "continuity", "checkpoint", "create", "--checkpoint-id", "CHECK-ROOT-GIT",
+        "--run-id", receipt["run_id"], "--owner", "manual:gemini", "--lease-wallet", "--summary",
+        "原工作断点", "--evidence", "synthetic readback", "--idempotency-key", "checkpoint-root-git",
+    ])
+    assert checkpoint.exit_code == 0, checkpoint.output
+    service = AgentOnboardService(folder)
+    order, = service.onboard(project_id=pid)["resume_pointers"]["missions"]
     assert order["mission_id"] == approval.mission_id and order["run_id"] == receipt["run_id"]
+    assert order["request_id"] == req and order["checkpoint_id"] == "CHECK-ROOT-GIT"
+    assert order["approved_specifications"] == [{"spec_id": "PY-101", "version": "1.0"}]
+    assert order["specification_verification"] == "verified"
     assert (folder / "app.py").read_bytes() == b"VALUE = 1\n"
+    # Separate entry-point processes must locate the same Run from the ledger.
+    # A retained Markdown file references a fictitious competing work order.
+    (folder / "README.md").write_text("Legacy transcript: REQ-FAKE and RUN-FAKE", encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    cli_argv = [sys.executable, "-I", "-X", "utf8", "-m", "auto_pm"] if installed else [
+        sys.executable, "-X", "utf8", "-m", "auto_pm",
+    ]
+    handoff = service.build_handoff(pid, cli_argv=[*cli_argv, "-w", str(folder)])
+    before = _snapshot_tree(slot)
+    for session in ("first", "second"):
+        observed = subprocess.run(
+            handoff["command"], env={**env, "AUTO_PM_AGENT": "gemini", "GEMINI_CLI_SESSION_ID": session},
+            capture_output=True, encoding="utf-8", timeout=45,
+        )
+        assert observed.returncode == 0, observed.stdout or observed.stderr
+        report = json.loads(observed.stdout)
+        assert report["resume_pointers"]["missions"] == [order]
+        assert report["handoff_source"] == "ledger" and report["legacy_handoff_usage"] == "reference_only"
+        assert "REQ-FAKE" not in observed.stdout
+    assert _snapshot_tree(slot) == before
+    moved_vault = vault.with_name("temporarily unplugged")
+    vault.rename(moved_vault)
+    try:
+        report = service.onboard(project_id=pid)
+        unavailable, = report["resume_pointers"]["missions"]
+        assert unavailable["checkpoint_id"] == order["checkpoint_id"]
+        assert unavailable["approved_specifications"] == order["approved_specifications"]
+        assert unavailable["specification_verification"] == "unverified"
+        assert report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS"
+    finally:
+        moved_vault.rename(vault)
 
 
 def test_recover_or_detach_an_invalid_child_binding_in_the_original_roster(
@@ -1448,6 +1489,126 @@ def test_portable_project_center_switch_takeover_and_detach_same_name_projects(
     source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
     proc = subprocess.run(
         [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+_GUI_SPEC_VAULT_SCRIPT = r"""
+import json
+import sys
+from pathlib import Path
+
+project, vault = map(Path, sys.argv[1:3])
+if len(sys.argv) > 3:
+    sys.path.insert(0, sys.argv[3])
+from click.testing import CliRunner
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPlainTextEdit, QPushButton
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(project.with_name("sample-demo"), lambda: None)
+session.open_folder(project)
+original = {p.relative_to(project): p.read_bytes() for p in project.iterdir()}
+errors = []
+
+def report(command="onboard", *extra):
+    result = CliRunner().invoke(cli, ["-w", str(project), "agent", command, "--json", *extra])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert str(vault) not in result.output and "synthetic private body" not in result.output
+    return data
+
+def exercise():
+    dialog = app.activeModalWidget()
+    try:
+        spec = dialog.findChild(QPlainTextEdit, "projectCenterSpecifications")
+        handoff = dialog.findChild(QPlainTextEdit, "projectCenterHandoff")
+        assert "未绑定规范库" in spec.toPlainText()
+        assert "只读体检，等需求" in handoff.toPlainText()
+        assert report()["specifications"]["source_status"] == "unbound"
+        before_vault = {p.name: p.read_bytes() for p in vault.iterdir()}
+
+        def accept_vault():
+            box = app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                errors.append(AssertionError("Missing spec-vault confirmation"))
+                dialog.reject()
+                return
+            box.button(QMessageBox.StandardButton.Yes).click()
+
+        QFileDialog.getExistingDirectory = lambda *args, **kwargs: str(vault)
+        QTimer.singleShot(40, accept_vault)
+        dialog.findChild(QPushButton, "bindProjectSpecVault").click()
+        verified = report()
+        assert verified["specifications"]["verification"] == "verified"
+        item, = verified["specifications"]["applicable"]
+        assert item["spec_id"] == "PY-901" and item["version"] == "2.3"
+        assert "HAND-901" in [item["spec_id"] for item in verified["handoff_specifications"]["applicable"]]
+        for value in ("外部只读规范库", verified["specifications"]["source_id"], "PY-901", "2.3"):
+            assert value in spec.toPlainText()
+        assert {p.name: p.read_bytes() for p in vault.iterdir()} == before_vault
+        clarify_args = ["--objective", "Update the synthetic application value", "--acceptance", "VALUE is 2",
+                        "--scope", "app.py"]
+        assert report("clarify", *clarify_args)["ready_for_scope_draft"]
+
+        moved = vault.with_name("temporarily unplugged")
+        vault.rename(moved)
+        try:
+            dialog.findChild(QPushButton, "refreshProjectChecks").click()
+            unavailable = report()
+            assert unavailable["specifications"]["source_status"] == "unreadable"
+            assert unavailable["specifications"]["verification"] == "unverified"
+            assert "不可读" in spec.toPlainText() and "2.3" not in spec.toPlainText()
+            assert "只读体检，等需求" in handoff.toPlainText()
+            assert report("clarify", *clarify_args)["next_action"] == "REVIEW_SCOPE_SPECIFICATIONS"
+        finally:
+            moved.rename(vault)
+        assert {p.relative_to(project): p.read_bytes() for p in project.iterdir()} == original
+        assert not ContinuityStore(project).db_path.exists()
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        dialog.reject()
+
+QTimer.singleShot(60, exercise)
+assert not session.choose_folder()
+if errors:
+    raise errors[0]
+assert shutdown_cockpit(session.engine, session.bridge)
+"""
+
+
+def test_project_center_and_cli_share_readonly_specification_facts_and_downgrade(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    folder = tmp_path / "synthetic-project"
+    folder.mkdir()
+    (folder / ".copier-answers.yml").write_text(
+        "stack: python\nproject_id: SW-2099-543\nproject_name: Synthetic\nbusiness_line: SW\n", encoding="utf-8",
+    )
+    (folder / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    vault = tmp_path / "synthetic read-only source"
+    vault.mkdir()
+    registry: dict[str, dict[str, str]] = {}
+    for spec_id, domain, version in (("PY-901", "python", "2.3"), ("HAND-901", "handoff", "1.2")):
+        name = f"{spec_id}.md"
+        (vault / name).write_text(
+            f"---\nspec_id: {spec_id}\nversion: '{version}'\n---\nsynthetic private body\n", encoding="utf-8",
+        )
+        registry[spec_id] = {"domain": domain, "lifecycle": "active", "canonical_path": name, "version": version}
+    (vault / "spec_registry.json").write_text(json.dumps({"specs": registry}), encoding="utf-8")
+    script = tmp_path / "gui_spec_vault.py"
+    script.write_text(_GUI_SPEC_VAULT_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(folder), str(vault), *source_args],
         env=env, capture_output=True, encoding="utf-8", timeout=45,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

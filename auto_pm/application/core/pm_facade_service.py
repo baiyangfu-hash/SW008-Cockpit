@@ -60,6 +60,11 @@ from auto_pm.application.core.pm_intake_service import (
     PmIntakeError,
     PmIntakeService,
 )
+from auto_pm.application.core.project_specification import (
+    SpecificationReport,
+    inspect_project_specifications,
+    scope_spec_domains,
+)
 from auto_pm.application.core.work_registry_service import WorkRegistryError, WorkRegistryService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
@@ -157,6 +162,10 @@ def _same_path_set(left: Sequence[str], right: Sequence[str]) -> bool:
     """批准文件清单是集合语义：与书写顺序无关，但重复项也不能掩盖差异（TD-SW008-051）。"""
 
     return sorted(left) == sorted(right)
+
+
+def _studio_workspace_root(service: PmFacadeService) -> Path:
+    return service._workspace_root
 
 
 class PmFacadeService:
@@ -467,7 +476,7 @@ class PmFacadeService:
         except (ContinuityStoreError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def create_planning_scope_card(
         self,
         intent: PmIntent,
@@ -614,10 +623,17 @@ class PmFacadeService:
         )
 
         draft = self.create_planning_draft(intent)
+        spec_sources = self.bind_planning_draft_specs(intent)
+        content_hashes = self._desk_spec_hashes(execution_grant, spec_sources)
+        if not content_hashes:
+            try:
+                if resolve_spec_vault(self._workspace_root).bound:
+                    read_agent_spec_documents(self._workspace_root, spec_sources)
+            except SpecVaultError as error:
+                raise PmFacadeError("已绑定的范围规范来源或版本未核验，请先修复规范库或核对原草稿。") from error
         change_id = self.create_planning_draft_change(
             intent, classification=filing, intake_item_id=intake_item_id
         )
-        spec_sources = self.bind_planning_draft_specs(intent)
         try:
             card = PlanningScopeCard.from_draft(
                 draft,
@@ -626,7 +642,7 @@ class PmFacadeService:
                 risks=risks,
                 non_goals=non_goals,
                 spec_sources=spec_sources,
-                spec_content_sha256=self._desk_spec_hashes(execution_grant, spec_sources),
+                spec_content_sha256=content_hashes,
                 execution_grant=execution_grant,
             )
             return card, filing, intake_item_id
@@ -756,7 +772,7 @@ class PmFacadeService:
             except RuntimeError as error:
                 raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def approve_planning_scope_card(
         self,
         card: PlanningScopeCard,
@@ -1038,7 +1054,7 @@ class PmFacadeService:
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def submit_planning_scope_card(
         self,
         request_id: str,
@@ -1096,7 +1112,7 @@ class PmFacadeService:
             raise PmFacadeError("该范围卡已被新修订取代，请批准最新修订")
         self._require_card_checklist(submitted.card)
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def approve_pending_planning_scope_card(
         self,
         request_id: str,
@@ -1664,6 +1680,9 @@ class PmFacadeService:
         """Read the same effective specification revisions a scope card would bind, without creating it."""
         return self._effective_spec_sources(self._spec_domains(project_id))
 
+    def project_specification_status(self, project_id: str) -> SpecificationReport:
+        return inspect_project_specifications(self._workspace_root, self._spec_domains(project_id))
+
     def _spec_domains(self, project_id: str) -> frozenset[str]:
         """范围卡要挂哪几个领域的规范（TD-SW008-568）：Python 项目只挂 python，PLC 项目只挂 plc。
 
@@ -1675,7 +1694,7 @@ class PmFacadeService:
             ).subject.stack.lower()
         except WorkspaceContextError:
             stack = "unknown"
-        return frozenset({stack}) if stack in {"python", "plc"} else frozenset({"python", "plc"})
+        return scope_spec_domains(stack)
 
     def _effective_spec_sources(
         self, domains: frozenset[str] = frozenset({"python", "plc"})
@@ -1873,7 +1892,7 @@ class PmFacadeService:
         except (ContinuityQueryError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def accept(self, mission_id: str, *, approval_pin: str = "", approval_evidence_ref: str = "") -> PmConfirmationCard:
         """Record only the final user acceptance after verification has reached its gate.
 

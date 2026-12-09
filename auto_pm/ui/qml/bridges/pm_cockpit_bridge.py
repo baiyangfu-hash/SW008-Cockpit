@@ -23,6 +23,7 @@ from auto_pm.application.core.pm_cockpit_service import (
     closure_failure_message,
 )
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.project_specification import specification_summary
 from auto_pm.application.core.studio_state_service import (
     attach_window,
     pause_on_close,
@@ -469,7 +470,15 @@ class PmCockpitBridge(QObject):
     @Slot(str, str, result="QVariant")
     def dailyScope(self, project_id: str, item_id: str) -> dict[str, Any]:
         try:
-            return {"success": True, "scope": self._daily.prefill(project_id, item_id)}
+            scope = self._daily.prefill(project_id, item_id)
+            report = self._facade.project_specification_status(project_id)
+            scope["spec_sources"] = [(item["spec_id"], item["version"]) for item in report["applicable"]]
+            scope["specifications"] = report
+            scope["spec_problem"] = (
+                f"{specification_summary(report)}。缺项 {'、'.join(report['missing'])}。"
+                if report["missing"] else ""
+            )
+            return {"success": True, "scope": scope}
         except (ValueError, RuntimeError, OSError) as error:
             return {"success": False, "message": str(error)}
 

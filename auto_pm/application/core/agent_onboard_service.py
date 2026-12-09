@@ -38,6 +38,12 @@ from auto_pm.application.core.local_project_registration import (
 )
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.project_specification import (
+    inspect_project_specifications,
+    order_specification_status,
+    scope_spec_domains,
+    specification_summary,
+)
 from auto_pm.application.core.role_pack_service import RolePackService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
@@ -48,7 +54,7 @@ from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.intake import OPEN_INTAKE_STATUSES, NoteStatus
 from auto_pm.contracts.mission import Mission, MissionState
 from auto_pm.contracts.workspace_context import WorkspaceContext
-from auto_pm.domain.spec.core.vault import SpecVaultError, resolve_spec_vault
+from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
@@ -288,7 +294,7 @@ class AgentOnboardService:
             "1. 仅读取此项目的体检结果与列出的文档，用中文向我汇报项目现状、缺项与岗位角色后停下等我提需求；\n"
             "2. 我提出需求后、起草待批范围卡前，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
-            + "\n   若返回 ASK_CLARIFYING_QUESTIONS，必须先向我逐条追问并获确认，严禁跳过澄清或改动工程文件；\n"
+            + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
             "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
             + json.dumps(argv, ensure_ascii=False)
         )
@@ -345,6 +351,14 @@ class AgentOnboardService:
             validated_scopes.append(cleaned)
 
         needs_clarification = bool(questions)
+        specifications = inspect_project_specifications(self._control_root, scope_spec_domains(context.subject.stack))
+        ready_to_draft = not needs_clarification and specifications["verification"] == "verified"
+        if needs_clarification:
+            stage, next_action = "clarification_required", "ASK_CLARIFYING_QUESTIONS"
+        elif ready_to_draft:
+            stage, next_action = "ready_for_scope_draft", "SUBMIT_PENDING_SCOPE_CARD"
+        else:
+            stage, next_action = "scope_specification_required", "REVIEW_SCOPE_SPECIFICATIONS"
         return {
             "schema_version": CLARIFY_SCHEMA_VERSION,
             "read_only": True,
@@ -354,10 +368,11 @@ class AgentOnboardService:
                 "name": context.subject.name,
                 "binding_identity": identity,
             },
-            "stage": "clarification_required" if needs_clarification else "ready_for_scope_draft",
-            "next_action": "ASK_CLARIFYING_QUESTIONS" if needs_clarification else "SUBMIT_PENDING_SCOPE_CARD",
+            "stage": stage,
+            "next_action": next_action,
             "needs_clarification": needs_clarification,
-            "ready_for_scope_draft": not needs_clarification,
+            "ready_for_scope_draft": ready_to_draft,
+            "specifications": specifications,
             "questions": questions,
             "validated_scope_paths": validated_scopes,
             "protocol": {
@@ -412,7 +427,7 @@ class AgentOnboardService:
                 except (PmFacadeError, ContinuityStoreError, sqlite3.Error, OSError, ValueError):
                     return False
 
-            def mission_row(mission: Mission) -> dict[str, str]:
+            def mission_row(mission: Mission) -> dict[str, Any]:
                 raw_intent = store.get_execution_intent("desk:" + mission.mission_id)
                 runs: tuple[RunItem, ...] = (
                     store.list_runs(mission.root_work_id, include_terminal=True)
@@ -487,8 +502,36 @@ class AgentOnboardService:
                 else:
                     ws_status = "工位阻塞，待决策"
                     resume_action = "REVIEW_BLOCKED"
+                request_id = ""
+                approved_specifications: list[dict[str, str]] = []
+                spec_verification = "unverified"
+                try:
+                    decision = DecisionService(self._control_root, planning=True).get_decision(
+                        mission.authority.decision_id,
+                    )
+                    metadata = decision.metadata.get("planning_approval")
+                    if (
+                        isinstance(metadata, dict) and decision.project_id == mission.subject_project_id
+                        and decision.change_id == mission.authority.change_id
+                    ):
+                        requested, plan_hash = metadata.get("request_id"), metadata.get("plan_hash")
+                        if isinstance(requested, str) and isinstance(plan_hash, str):
+                            card = store.get_submitted_planning_scope_card(requested, plan_hash).card
+                            if card.subject_project_id == project_id and card.change_id == decision.change_id:
+                                request_id = requested
+                                spec_verification, approved_specifications = order_specification_status(
+                                    self._control_root, card.spec_sources, card.spec_content_sha256,
+                                )
+                except (ContinuityStoreError, DecisionError, OSError, ValueError):
+                    pass
+                if (
+                    approved_specifications and spec_verification == "unverified"
+                    and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
+                ):
+                    resume_action = "REVIEW_ORDER_SPECIFICATIONS"
                 return {
                     "mission_id": mission.mission_id,
+                    "request_id": request_id,
                     "change_id": mission.authority.change_id,
                     "title": mission.title,
                     "objective": mission.objective,
@@ -496,6 +539,8 @@ class AgentOnboardService:
                     "run_id": run_id,
                     "checkpoint_id": checkpoint.checkpoint_id if checkpoint else "",
                     "checkpoint_summary": checkpoint.summary if checkpoint else "",
+                    "approved_specifications": approved_specifications,
+                    "specification_verification": spec_verification,
                     "workstation_path": workstation_path,
                     "workstation_branch": workstation_branch,
                     "workstation_owner": workstation_owner,
@@ -503,10 +548,10 @@ class AgentOnboardService:
                     "resume_action": resume_action,
                 }
 
-            active_missions: list[dict[str, str]] = []
-            waiting_missions: list[dict[str, str]] = []
-            acceptance_pending: list[dict[str, str]] = []
-            parked_missions: list[dict[str, str]] = []
+            active_missions: list[dict[str, Any]] = []
+            waiting_missions: list[dict[str, Any]] = []
+            acceptance_pending: list[dict[str, Any]] = []
+            parked_missions: list[dict[str, Any]] = []
             confirmed_role = ""
             for mission in boards.active:
                 active_missions.append(mission_row(mission))
@@ -520,7 +565,10 @@ class AgentOnboardService:
                 else:
                     waiting_missions.append(row)
             for parked_entry in boards.parked:
-                parked_missions.append(mission_row(parked_entry.mission))
+                row = mission_row(parked_entry.mission)
+                row["checkpoint_id"] = parked_entry.park.checkpoint_id
+                row["checkpoint_summary"] = parked_entry.checkpoint_summary
+                parked_missions.append(row)
             pending_list = [
                 {
                     "request_id": item.card.request_id,
@@ -617,6 +665,8 @@ class AgentOnboardService:
                 m.get("resume_action") == "RETRY_CLAIM" for m in orders["active_missions"]
             )
             next_action = "RETRY_ORIGINAL_CLAIM" if needs_retry_claim else "RESUME_ACTIVE_MISSION"
+            if any(m.get("resume_action") == "REVIEW_ORDER_SPECIFICATIONS" for m in orders["active_missions"]):
+                next_action = "REVIEW_ORDER_SPECIFICATIONS"
             if orders["confirmed_intent_role"]:
                 chosen_role = str(orders["confirmed_intent_role"])
                 basis = "confirmed_execution_intent"
@@ -803,37 +853,14 @@ class AgentOnboardService:
                 or "尚未配置审批人口令；普通文件夹可先只读体检与草稿，进入受管审批与派工前建议登记审批人口令。",
             )
 
-        try:
-            vault = resolve_spec_vault(self._control_root)
-            vault_status = vault.status()
-        except SpecVaultError as error:
-            add_check("spec_vault", "只读规范库绑定", "user-profile", "warn", f"规范库状态异常：{error}")
-        else:
-            if vault_status == "ready":
-                source_label = "外部只读共享库" if vault.bound else "工作空间内置库"
-                add_check(
-                    "spec_vault",
-                    "只读规范库绑定",
-                    str(vault.root),
-                    "pass",
-                    f"已绑定只读规范库（{source_label}）。",
-                )
-            elif vault_status == "unconfigured":
-                add_check(
-                    "spec_vault",
-                    "只读规范库绑定",
-                    "user-profile",
-                    "unchecked",
-                    "本机未绑定外部只读规范库；如需强规范校验请由负责人通过 spec vault set 绑定。",
-                )
-            else:
-                add_check(
-                    "spec_vault",
-                    "只读规范库绑定",
-                    str(vault.root),
-                    "warn",
-                    "已绑定只读规范库但当前不可读取，请核查路径或重新绑定。",
-                )
+        specifications = inspect_project_specifications(self._control_root, scope_spec_domains(context.subject.stack))
+        handoff_specs = inspect_project_specifications(self._control_root, frozenset({"handoff"}), required=False)
+        spec_check: CheckStatus = "unchecked"
+        if specifications["verification"] == "verified":
+            spec_check = "pass"
+        elif specifications["source_status"] != "unbound":
+            spec_check = "warn"
+        add_check("spec_vault", "只读规范库绑定", "user-profile", spec_check, specification_summary(specifications))
 
         add_check(
             "remote_gates",
@@ -884,11 +911,14 @@ class AgentOnboardService:
             "missions": [
                 {
                     "mission_id": m["mission_id"],
+                    "request_id": m["request_id"],
                     "change_id": m["change_id"],
                     "state": m["state"],
                     "run_id": m["run_id"],
                     "checkpoint_id": m["checkpoint_id"],
                     "checkpoint_summary": m["checkpoint_summary"],
+                    "approved_specifications": m["approved_specifications"],
+                    "specification_verification": m["specification_verification"],
                     "workstation_path": m["workstation_path"],
                     "workstation_owner": m["workstation_owner"],
                     "workstation_status": m["workstation_status"],
@@ -898,6 +928,7 @@ class AgentOnboardService:
                     *orders["acceptance_pending_missions"],
                     *orders["active_missions"],
                     *orders["waiting_missions"],
+                    *orders["parked_missions"],
                 )
             ],
             "open_notes": [
@@ -934,6 +965,10 @@ class AgentOnboardService:
             "zero_orders": bool(orders["zero_orders"]),
             "orders": orders,
             "resume_pointers": resume_pointers,
+            "specifications": specifications,
+            "handoff_specifications": handoff_specs,
+            "handoff_source": "ledger",
+            "legacy_handoff_usage": "reference_only",
             "role": role_info,
             "checks": checks,
             "conflicts": conflicts,

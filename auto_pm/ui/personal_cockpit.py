@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
 )
 
+from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.constants import get_template_name
 from auto_pm.application.core.local_project_registration import (
@@ -38,6 +40,7 @@ from auto_pm.application.core.paths import (
     resolve_project_destination,
     write_workspace_preference,
 )
+from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.project_center import (
     CenterProject,
     center_projects,
@@ -50,9 +53,14 @@ from auto_pm.application.core.project_git_conversion import (
     preview_git_conversion,
 )
 from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.core.project_specification import (
+    SpecificationReport,
+    specification_summary,
+)
 from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.domain.plc.spec_snapshot import load_spec_registry
+from auto_pm.domain.spec.core.vault import SpecVaultError, bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
@@ -61,6 +69,7 @@ from auto_pm.infrastructure.personal_workspace import (
     register_personal_workspace,
 )
 from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
+from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
@@ -96,6 +105,57 @@ def _confirmed(parent: QDialog, title: str, message: str) -> bool:
         return dialog.exec() == QMessageBox.StandardButton.Yes
     finally:
         dialog.deleteLater()
+
+
+def _specification_text(report: SpecificationReport) -> str:
+    lines = [specification_summary(report)]
+    lines.extend(
+        f"{spec['spec_id']} · {spec['version'] or '版本未知'}"
+        for spec in report["applicable"]
+    )
+    if report["missing"]:
+        lines.append("缺项 " + "、".join(report["missing"]))
+    return "\n".join(lines)
+
+
+def _handoff_text(report: dict[str, Any]) -> str:
+    if report["conflicts"]:
+        return "交接状态无法核验，请先核对原工程及账本。"
+    if report["zero_orders"]:
+        return "只读体检，等需求"
+    lines = [
+        {
+            "clarification": "下一步 澄清原需求",
+            "scope_review": "下一步 复核原范围卡",
+            "active_execution": "下一步 按原工单阶段续办",
+            "acceptance_pending": "下一步 核对原交件与签收",
+            "mission_waiting": "下一步 核对原工单的等待条件",
+            "parked": "下一步 核对原断点并申请续办",
+        }.get(report["stage"], f"下一步 {report['next_action']}"),
+    ]
+    if report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS":
+        lines[0] = "下一步 重新核验原工单规范，再续办"
+    pointers = report["resume_pointers"]
+    for mission in pointers["missions"]:
+        lines.append(f"{mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']}")
+        if mission["run_id"]:
+            lines.append(f"工位 {mission['run_id']}")
+        if mission["checkpoint_id"]:
+            lines.append(f"断点 {mission['checkpoint_id']} · {mission['checkpoint_summary']}")
+        if mission["approved_specifications"]:
+            lines.append("工单规范 " + "、".join(
+                f"{spec['spec_id']} {spec['version']}" for spec in mission["approved_specifications"]
+            ))
+            if mission["specification_verification"] == "unverified":
+                lines.append("工单规范当前未核验")
+    for entry in pointers["pending_scope_cards"]:
+        lines.append(f"{entry['request_id']} · 范围卡第 {entry['revision']} 版")
+    for entry in (*pointers["open_notes"], *pointers["open_triage_items"]):
+        lines.append(f"{entry['request_id']} · 待澄清或分诊")
+    lines.append("交接规范")
+    lines.append(_specification_text(report["handoff_specifications"]))
+    lines.append("当前任务与断点来自原账本。遗留会话记录供人工参考。")
+    return "\n".join(lines)
 
 
 class PersonalCockpit(QObject):
@@ -330,6 +390,40 @@ class PersonalCockpit(QObject):
             project_actions.addWidget(detach)
             project_actions.addStretch()
             layout.addLayout(project_actions)
+            panels = QHBoxLayout()
+            spec_panel = QVBoxLayout()
+            spec_panel.addWidget(QLabel("规范来源与核验"))
+            spec_detail = QPlainTextEdit()
+            spec_detail.setObjectName("projectCenterSpecifications")
+            spec_detail.setAccessibleName("规范来源与核验")
+            spec_detail.setReadOnly(True)
+            spec_detail.setMaximumHeight(185)
+            spec_panel.addWidget(spec_detail)
+            spec_actions = QHBoxLayout()
+            bind_vault = QPushButton("绑定只读规范库…")
+            bind_vault.setObjectName("bindProjectSpecVault")
+            refresh_checks = QPushButton("重新核验")
+            refresh_checks.setObjectName("refreshProjectChecks")
+            spec_actions.addWidget(bind_vault)
+            spec_actions.addWidget(refresh_checks)
+            spec_actions.addStretch()
+            spec_panel.addLayout(spec_actions)
+            spec_panel.addStretch()
+            handoff_panel = QVBoxLayout()
+            handoff_panel.addWidget(QLabel("交接状态与下一步"))
+            handoff_detail = QPlainTextEdit()
+            handoff_detail.setObjectName("projectCenterHandoff")
+            handoff_detail.setAccessibleName("交接状态与下一步")
+            handoff_detail.setReadOnly(True)
+            handoff_detail.setMaximumHeight(185)
+            handoff_panel.addWidget(handoff_detail)
+            copy_entry = QPushButton("复制 Agent 入门入口")
+            copy_entry.setObjectName("copyCenterOnboard")
+            handoff_panel.addWidget(copy_entry)
+            handoff_panel.addStretch()
+            panels.addLayout(spec_panel, 1)
+            panels.addLayout(handoff_panel, 1)
+            layout.addLayout(panels)
             path_label = QLabel("工程目录")
             layout.addWidget(path_label)
             row = QHBoxLayout()
@@ -407,11 +501,15 @@ class PersonalCockpit(QObject):
                 project = selected()
                 active = project is not None and project.status == "已接管"
                 switch.setEnabled(active)
+                refresh_checks.setEnabled(active)
+                copy_entry.setEnabled(active)
                 detach.setEnabled(bool(project and not project.team_project and project.status != "已解除接管"))
                 recover.setText("恢复子工程登记…" if project and project.status == "子登记不可用"
                                 else "转为受管 Git 工程…")
                 if project is None:
                     detail.setText("选择已接管工程，或打开一个已有目录。")
+                    spec_detail.setPlainText("选择工程后核验适用规范。")
+                    handoff_detail.setPlainText("选择工程后读取原账本。")
                     return
                 entry.setText(str(project.folder))
                 try:
@@ -425,6 +523,54 @@ class PersonalCockpit(QObject):
                     detail.setText(f"{git_status} · {approval_status}")
                 except (OSError, RuntimeError, ValueError):
                     detail.setText("Git 或审批设置未核验。")
+                if not active or project.project_id.startswith("LOCAL-") and (project.root / REGISTRY).is_file():
+                    spec_detail.setPlainText("规范未核验。请选择可用的原工程。")
+                    handoff_detail.setPlainText("交接状态未核验。请选择可用的原工程。")
+                    copy_entry.setEnabled(False)
+                    return
+                try:
+                    report = AgentOnboardService(project.root).onboard(project_id=project.project_id)
+                except (OSError, RuntimeError, ValueError):
+                    spec_detail.setPlainText("原工程无法核验，适用规范未核验。")
+                    handoff_detail.setPlainText("原工程无法核验，交接状态未核验。")
+                    copy_entry.setEnabled(False)
+                    return
+                spec_detail.setPlainText(_specification_text(report["specifications"]))
+                handoff_detail.setPlainText(_handoff_text(report))
+
+            def select_spec_vault() -> None:
+                directory = QFileDialog.getExistingDirectory(dialog, "选择现有只读规范库")
+                if not directory or not _confirmed(
+                    dialog, "确认绑定只读规范库",
+                    "当前用户如有其他工程，也会使用这份规范库。只在个人设置中保存来源；规范目录保持原样。",
+                ):
+                    return
+                try:
+                    require_owner_session()
+                    bind_spec_vault(Path(directory))
+                except SpecVaultError:
+                    status.setText("规范库无法绑定。请检查所选目录是否有可读的 spec_registry.json。")
+                    return
+                except (OSError, RuntimeError, ValueError):
+                    status.setText("无法更新本机规范库设置。")
+                    return
+                project_selected()
+                status.setText("已更新当前用户的只读规范库。")
+
+            def copy_onboard() -> None:
+                project = selected()
+                if project is None or project.status != "已接管":
+                    return
+                try:
+                    argv = installed_cli_argv(str(project.root), str(project.root))
+                    handoff = AgentOnboardService(project.root).build_handoff(project.project_id, cli_argv=argv)
+                except (OSError, RuntimeError, ValueError):
+                    status.setText("无法核验所选工程的 Agent 入门入口。")
+                    return
+                clipboard = QApplication.clipboard()
+                if clipboard is not None:
+                    clipboard.setText(handoff["clipboard_text"])
+                    status.setText(f"已复制 {project.project_id} 的新入口。")
 
             def switch_project() -> None:
                 project = selected()
@@ -566,6 +712,9 @@ class PersonalCockpit(QObject):
                 status.setText("已解除接管，工程和历史已保留。")
 
             picker.currentIndexChanged.connect(project_selected)
+            bind_vault.clicked.connect(select_spec_vault)
+            refresh_checks.clicked.connect(project_selected)
+            copy_entry.clicked.connect(copy_onboard)
             switch.clicked.connect(switch_project)
             detach.clicked.connect(detach_selected)
             browse.clicked.connect(select_directory)
