@@ -89,10 +89,16 @@ internal static class TrialDesktop
 
     static AutomationElement Named(AutomationElement root, params string[] names)
     {
+        return Named(root, null, names);
+    }
+
+    static AutomationElement Named(AutomationElement root, ControlType controlType, params string[] names)
+    {
         var end = DateTime.UtcNow.AddSeconds(12);
         do
         {
-            var control = Elements(root).FirstOrDefault(e => names.Contains(e.Current.Name));
+            var control = Elements(root).FirstOrDefault(e => names.Contains(e.Current.Name) &&
+                (controlType == null || e.Current.ControlType == controlType));
             if (control != null) return control;
             Thread.Sleep(150);
         } while (DateTime.UtcNow < end);
@@ -188,7 +194,7 @@ internal static class TrialDesktop
                 var handle = (IntPtr)dialog.Current.NativeWindowHandle;
                 if (dialog.Current.Name == "新建工程")
                 {
-                    Named(dialog, "工程类型").SetFocus();
+                    Named(dialog, ControlType.ComboBox, "工程类型").SetFocus();
                     Key(handle, 0x28);
                 }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
