@@ -45,14 +45,14 @@ function Read-Drafts([string]$Root, [string]$Goal) {
     return $rows[0].draft.request_id
 }
 
-function Wait-Window($Launcher, [string]$Title) {
+function Wait-Window($Launcher, [string[]]$Title) {
     $deadline = [DateTime]::UtcNow.AddSeconds(55)
     do {
         if ($Launcher.HasExited) { throw "Launcher exited before '$Title' appeared ($($Launcher.ExitCode))" }
         $found = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Launcher.Id)" |
             Where-Object { $_.Name -eq 'pythonw.exe' -and $_.ExecutablePath -eq (Join-Path $Bundle 'runtime/pythonw.exe') } |
             ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } |
-            Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -eq $Title } |
+            Where-Object { $_.MainWindowHandle -ne 0 -and $Title -contains $_.MainWindowTitle } |
             Select-Object -First 1
         if ($found) { return $found }
         Start-Sleep -Milliseconds 250
@@ -83,7 +83,7 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
     $gui = $null
     try {
         if (-not $Reopen) {
-            $picker = Wait-Window $launcher '选择工程'
+            $picker = Wait-Window $launcher @('工程中心', '选择工程')
             if ($NewProjectName) {
                 & $client $picker.Id create-project $parent $NewProjectName
             } else {

@@ -87,16 +87,16 @@ internal static class TrialDesktop
         Thread.Sleep(150);
     }
 
-    static AutomationElement Named(AutomationElement root, string name)
+    static AutomationElement Named(AutomationElement root, params string[] names)
     {
         var end = DateTime.UtcNow.AddSeconds(12);
         do
         {
-            var control = Elements(root).FirstOrDefault(e => e.Current.Name == name);
+            var control = Elements(root).FirstOrDefault(e => names.Contains(e.Current.Name));
             if (control != null) return control;
             Thread.Sleep(150);
         } while (DateTime.UtcNow < end);
-        throw new Exception("Cannot find " + name);
+        throw new Exception("Cannot find " + string.Join(" or ", names));
     }
 
     static void Press(IntPtr handle, AutomationElement button)
@@ -106,33 +106,42 @@ internal static class TrialDesktop
         else Click(handle, button);
     }
 
-    static AutomationElement Dialog(int processId, string title)
+    static AutomationElement Dialog(int processId, params string[] titles)
     {
+        var titleRules = titles.Select(title => (Condition)new PropertyCondition(AutomationElement.NameProperty, title)).ToArray();
         var rule = new AndCondition(new PropertyCondition(AutomationElement.ProcessIdProperty, processId),
-            new PropertyCondition(AutomationElement.NameProperty, title));
+            titleRules.Length == 1 ? titleRules[0] : new OrCondition(titleRules));
         var end = DateTime.UtcNow.AddSeconds(12);
         do
         {
             var dialog = AutomationElement.RootElement.FindFirst(TreeScope.Children, rule);
             if (dialog != null) return dialog;
             // Owned modal windows can be nested beneath their parent in the UIA tree.
-            var handle = FindWindow(null, title);
-            if (handle != IntPtr.Zero)
+            foreach (var title in titles)
             {
+                var handle = FindWindow(null, title);
+                if (handle == IntPtr.Zero) continue;
                 dialog = AutomationElement.FromHandle(handle);
                 if (dialog.Current.ProcessId == processId) return dialog;
             }
             Thread.Sleep(150);
         } while (DateTime.UtcNow < end);
-        throw new Exception("No visible " + title + " for cockpit process " + processId);
+        throw new Exception("No visible " + string.Join(" or ", titles) + " for cockpit process " + processId);
     }
 
-    static void EnterFolder(AutomationElement dialog, string folder)
+    static void EnterFolder(AutomationElement dialog, string folder, bool confirm)
     {
         var handle = (IntPtr)dialog.Current.NativeWindowHandle;
         var field = Elements(dialog).First(e => e.Current.ControlType == ControlType.Edit && e.Current.Name == "工程目录");
         Type(handle, field, folder);
-        Press(handle, Named(dialog, "打开工程"));
+        var open = Named(dialog, "打开工程", "打开已有工程／接管…");
+        var previews = open.Current.Name != "打开工程";
+        Click(handle, open);
+        if (previews && confirm)
+        {
+            var preview = Dialog(dialog.Current.ProcessId, "确认打开已有工程");
+            Click((IntPtr)preview.Current.NativeWindowHandle, Named(preview, "Yes", "是"));
+        }
     }
 
     static void Snapshot(IntPtr handle, string prefix)
@@ -169,14 +178,19 @@ internal static class TrialDesktop
             SetForegroundWindow(window);
             if (args[1] == "open-project")
             {
-                EnterFolder(Dialog(int.Parse(args[0]), "选择工程"), args[2]);
+                EnterFolder(Dialog(int.Parse(args[0]), "工程中心", "选择工程"), args[2], true);
             }
             else if (args[1] == "create-project")
             {
                 // Post the click so UIA need not wait for the modal creation dialog to close.
-                Click(window, Named(root, "新建 Python 工程…"));
-                var dialog = Dialog(int.Parse(args[0]), "新建 Python 工程");
+                Click(window, Named(root, "新建工程…", "新建 Python 工程…"));
+                var dialog = Dialog(int.Parse(args[0]), "新建工程", "新建 Python 工程");
                 var handle = (IntPtr)dialog.Current.NativeWindowHandle;
+                if (dialog.Current.Name == "新建工程")
+                {
+                    Named(dialog, "工程类型").SetFocus();
+                    Key(handle, 0x28);
+                }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
                 Type(handle, edits.Single(e => e.Current.Name == "工程名称"), args[3]);
                 Type(handle, edits.Single(e => e.Current.Name == "存放目录"), args[2]);
@@ -184,9 +198,9 @@ internal static class TrialDesktop
             }
             else if (args[1] == "invalid-project")
             {
-                Press(window, Named(root, "切换工程"));
-                var dialog = Dialog(int.Parse(args[0]), "选择工程");
-                EnterFolder(dialog, args[2]);
+                Press(window, Named(root, "工程中心", "切换工程"));
+                var dialog = Dialog(int.Parse(args[0]), "工程中心", "选择工程");
+                EnterFolder(dialog, args[2], false);
                 var end = DateTime.UtcNow.AddSeconds(12);
                 while (!Elements(dialog).Any(e => e.Current.Name.Contains("打开失败")))
                 {
