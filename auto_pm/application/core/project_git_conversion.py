@@ -40,6 +40,8 @@ def _check_conversion_boundary(root: Path, slot: Path) -> None:
 def preview_git_recovery(folder: Path) -> GitRebindPlan:
     plan = preview_git_rebind(folder)
     _check_conversion_boundary(plan.root, plan.slot)
+    if plan.detached and personal_workspace.enclosing_personal_workspace(plan.root) is not None:
+        raise PersonalWorkspaceError("此目录属于原工作空间，请在原窗口核对子登记。")
     return plan
 
 
@@ -63,7 +65,10 @@ def preview_git_conversion(folder: Path) -> GitConversionPlan:
     try:
         slot = personal_state_root(root)
     except PersonalWorkspaceError:
-        return GitConversionPlan(preview_git_recovery(root), "recover")
+        binding = preview_git_recovery(root)
+        if binding.detached:
+            raise PersonalWorkspaceError("请先在工程中心恢复原登记，再确认重新接管。")
+        return GitConversionPlan(binding, "recover")
     if slot is None:
         raise PersonalWorkspaceError("请先接管此工程。")
     _check_conversion_boundary(root, slot)

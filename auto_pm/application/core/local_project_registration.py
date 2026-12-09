@@ -129,6 +129,7 @@ class ChildGitRecovery:
     project_id: str
     registration: Path
     git_identity: str
+    detached: bool
 
 
 def preview_child_git_recovery(root: Path, project_id: str) -> ChildGitRecovery:
@@ -142,7 +143,17 @@ def preview_child_git_recovery(root: Path, project_id: str) -> ChildGitRecovery:
     if plain == current or data["identity"] != plain or recorded_git not in ("", current):
         raise PersonalWorkspaceError("无法证明当前 Git 子目录是原工程，原账本已保留。")
     _check_anchor(root, folder, project_id, data)
-    return ChildGitRecovery(root, folder, project_id, local_registration_evidence(slot, project_id).parent, current)
+    detached = os.path.lexists(_detached_child(slot, project_id))
+    if detached:
+        if personal_state_root(folder, include_detached=True) is not None:
+            raise PersonalWorkspaceError("子工程已有独立登记，请在原工作空间核对归属。")
+        relative = Path(data["path"])
+        for other in _local_ids(slot):
+            if other != project_id:
+                other_path = Path(_registration(slot, other)["path"])
+                if relative.is_relative_to(other_path) or other_path.is_relative_to(relative):
+                    raise PersonalWorkspaceError("原工作空间存在重叠的子登记，请核对归属。")
+    return ChildGitRecovery(root, folder, project_id, local_registration_evidence(slot, project_id).parent, current, detached)
 
 
 def recover_child_git(plan: ChildGitRecovery) -> None:

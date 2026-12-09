@@ -44,6 +44,7 @@ from auto_pm.application.core.paths import (
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.project_center import (
     CenterProject,
+    center_project_for_path,
     center_projects,
     detach_impact,
     detach_project,
@@ -52,7 +53,6 @@ from auto_pm.application.core.project_center import (
 from auto_pm.application.core.project_git_conversion import (
     convert_git_binding,
     preview_git_conversion,
-    preview_git_recovery,
     recover_git_binding,
 )
 from auto_pm.application.core.project_service import ProjectService
@@ -66,6 +66,7 @@ from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.domain.spec.core.vault import SpecVaultError, bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
+    GitRebindPlan,
     PersonalWorkspaceError,
     enclosing_personal_workspace,
     personal_state_root,
@@ -520,7 +521,6 @@ class PersonalCockpit(QObject):
                 refresh_checks.setEnabled(active)
                 copy_entry.setEnabled(active)
                 detach.setEnabled(bool(project and not project.team_project and project.status != "已解除接管"))
-                submit.setEnabled(recovery != "原登记待恢复")
                 if project and project.status == "子登记不可用":
                     recover.setText("恢复子工程登记…")
                     recover.setEnabled(True)
@@ -528,12 +528,8 @@ class PersonalCockpit(QObject):
                     recover.setText("恢复原绑定…")
                     recover.setEnabled(True)
                 elif recovery == "绑定已恢复，仍未接管":
-                    if project and project.folder != project.root:
-                        recover.setText("重新接管子工程…")
-                        recover.setEnabled(True)
-                    else:
-                        recover.setText("恢复原绑定…（已完成）")
-                        recover.setEnabled(False)
+                    recover.setText("重新接管子工程…" if project and project.folder != project.root else "重新接管…")
+                    recover.setEnabled(True)
                 else:
                     recover.setText("转为受管 Git 工程…")
                     recover.setEnabled(True)
@@ -547,6 +543,11 @@ class PersonalCockpit(QObject):
                     detail.setText("可恢复原绑定，不修改工程文件、Git 或原账本。")
                     spec_detail.setPlainText("规范未核验。请先恢复原绑定。")
                     handoff_detail.setPlainText("交接状态未核验。请先恢复原绑定。")
+                    return
+                if recovery == "原绑定不可用":
+                    detail.setText("当前工程或 Git 身份无法核验。原登记和记录已保留。")
+                    spec_detail.setPlainText("规范未核验。请核对原工程。")
+                    handoff_detail.setPlainText("交接状态未核验。请核对原工程。")
                     return
                 if recovery == "绑定已恢复，仍未接管":
                     detail.setText("原记录保留。此时不会打开工程，Agent 也不能入门。")
@@ -630,6 +631,57 @@ class PersonalCockpit(QObject):
                 if folder:
                     entry.setText(folder)
 
+            def require_idle() -> None:
+                if self.bridge and self.bridge.pending_tasks():
+                    raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
+
+            def handle_detached_git(project: CenterProject | None) -> bool:
+                if (project is None or project.team_project or project.status != "已解除接管"
+                        or not os.path.lexists(project.folder / ".git")):
+                    return False
+                require_owner_session()
+                require_idle()
+                recovery = project.detached_recovery()
+                if recovery is None:
+                    return False
+                plan, bound = recovery
+                is_root = isinstance(plan, GitRebindPlan)
+                if bound:
+                    title = "重新接管此工程？" if is_root else "重新接管此子工程？"
+                    action = "确认后从原登记打开工程并读取原记录。"
+                else:
+                    title = "确认恢复原绑定"
+                    action = (
+                        "只补原登记的 Git 绑定，保留工程文件、Git 与原账本。"
+                        "恢复后仍为未接管状态，需本人再次确认重新接管。"
+                    )
+                if not _confirmed(dialog, title, f"{project.project_id}\n{project.folder}\n\n{action}"):
+                    return True
+                require_idle()
+                if (center_project_for_path(Path(entry.text())) != project
+                        or project.detached_recovery() != (plan, bound)):
+                    raise PersonalWorkspaceError("原登记或 Git 身份在确认后改变，请重新预览。")
+                if bound:
+                    if isinstance(plan, GitRebindPlan):
+                        self.open_folder(project.folder, reattach=True, reload=True)
+                    else:
+                        reattach_local_child(project.root, project.slot, project.project_id)
+                        self.open_folder(project.folder, restore=True, reload=True, selected_project_id=project.project_id)
+                    dialog.accept()
+                    return True
+                if isinstance(plan, GitRebindPlan):
+                    recover_git_binding(plan)
+                else:
+                    recover_child_git(plan)
+                refresh_projects()
+                for index in range(1, picker.count()):
+                    row = picker.itemData(index)
+                    if row.folder == project.folder and row.slot == project.slot and row.project_id == project.project_id:
+                        picker.setCurrentIndex(index)
+                        break
+                status.setText("绑定已恢复，仍未接管。请再次确认重新接管。")
+                return True
+
             def submit_folder(example: bool = False) -> None:
                 try:
                     if example:
@@ -641,6 +693,8 @@ class PersonalCockpit(QObject):
                             self.open_folder(selected_folder)
                         else:
                             require_owner_session()
+                            if handle_detached_git(center_project_for_path(selected_folder)):
+                                return
                             preview = preview_takeover(selected_folder)
                             vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
                                 preview.vault_status, "规范库不可读",
@@ -657,7 +711,7 @@ class PersonalCockpit(QObject):
                                 return
                             if preview_takeover(selected_folder) != preview:
                                 raise ValueError("工程或规范来源在预览后改变，请重新预览。")
-                            self.open_folder(preview.folder, reattach=True)
+                            self.open_folder(preview.folder, reattach=preview.resumes, reload=preview.resumes)
                 except Exception as error:
                     status.setText(f"打开失败：{error}")
                     return
@@ -678,50 +732,13 @@ class PersonalCockpit(QObject):
                     dialog.accept()
 
             def recover_project() -> None:
-                project = selected()
                 try:
-                    if self.bridge and self.bridge.pending_tasks():
-                        raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
-                    if project and project.folder == project.root and project.recovery_state == "原登记待恢复":
-                        binding = preview_git_recovery(project.folder)
-                        if not _confirmed(
-                            dialog, "确认恢复原绑定",
-                            f"{binding.project_id}\n{binding.root}\n\n"
-                            "只补原登记的 Git 绑定，不接管。保留工程文件、Git、原账本、草稿、工单与断点。\n\n"
-                            "恢复后仍为未接管状态；需本人再次确认重新接管才会打开工程。",
-                        ):
-                            return
-                        recover_git_binding(binding)
-                        refresh_projects()
-                        status.setText("绑定已恢复，仍未接管。请再次确认重新接管。")
+                    require_idle()
+                    folder = Path(entry.text())
+                    project = center_project_for_path(folder)
+                    if handle_detached_git(project):
                         return
-                    if project and project.folder != project.root and project.recovery_state == "原登记待恢复":
-                        child = preview_child_git_recovery(project.root, project.project_id)
-                        if not _confirmed(
-                            dialog, "确认恢复原绑定",
-                            f"{child.project_id}\n{child.folder}\n\n"
-                            "只补原子登记的 Git 绑定，不接管。保留父工作空间、工程文件、Git 与原账本。\n\n"
-                            "恢复后仍为未接管状态；需本人再次确认重新接管才会激活子登记。",
-                        ):
-                            return
-                        recover_child_git(child)
-                        refresh_projects()
-                        status.setText("绑定已恢复，仍未接管。请再次确认重新接管。")
-                        return
-                    if (project and project.folder != project.root
-                            and project.recovery_state == "绑定已恢复，仍未接管"):
-                        if not _confirmed(
-                            dialog, "重新接管此子工程？",
-                            f"{project.project_id}\n{project.folder}\n\n"
-                            "确认后从原父工作空间激活原子登记并读取原记录。取消保持未接管，绑定不回退。",
-                        ):
-                            return
-                        reattach_local_child(project.root, project.slot, project.project_id)
-                        self.open_folder(project.folder, restore=True, reload=True,
-                                         selected_project_id=project.project_id)
-                        dialog.accept()
-                        return
-                    if project and project.status == "子登记不可用" and project.folder == Path(entry.text()):
+                    if project and project.status == "子登记不可用":
                         child = preview_child_git_recovery(project.root, project.project_id)
                         if not _confirmed(
                             dialog, "确认恢复子工程登记",
@@ -734,7 +751,7 @@ class PersonalCockpit(QObject):
                         self.open_folder(child.folder, restore=True, reload=True, selected_project_id=child.project_id)
                         dialog.accept()
                         return
-                    plan = preview_git_conversion(Path(entry.text()))
+                    plan = preview_git_conversion(folder)
                 except (OSError, RuntimeError, ValueError) as error:
                     status.setText(f"无法预览恢复：{error}")
                     return

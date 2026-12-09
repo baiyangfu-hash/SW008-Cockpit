@@ -42,6 +42,7 @@ class GitRebindPlan:
     root: Path
     slot: Path
     git_identity: str
+    detached: bool = False
 
     @property
     def project_id(self) -> str:
@@ -263,6 +264,8 @@ def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = 
                 require_safe_workspace_path(active, detached, label="解除接管记录")
                 detached.unlink(missing_ok=True)
             return active
+        if reattach:
+            raise PersonalWorkspaceError("原登记已改变，请重新预览。")
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
@@ -313,7 +316,10 @@ def preview_git_rebind(workspace_root: str | Path) -> GitRebindPlan:
             raise PersonalWorkspaceError("此位置已有另一份 Git 登记，请核对两份记录；原账本已保留。")
         if os.path.lexists(original / _GIT_BINDING.parent):
             _read_binding(root, bucket, plain, current)
-        return GitRebindPlan(root, original, current)
+        detached = os.path.lexists(original / _DETACHED)
+        if detached and any(other != original and len(other.name) == 24 for other in bucket.iterdir()):
+            raise PersonalWorkspaceError("此位置有多份登记，请核对原记录。")
+        return GitRebindPlan(root, original, current, detached)
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError(f"无法核验原工程及 Git 边界：{error}") from error
 
