@@ -95,7 +95,7 @@ def observe(mode: str, bundle: Path) -> dict:
                     observation.update(failed=True, message=historical_error, version=auto_pm.__version__)
                     dialog.reject()
                     return
-                if mode not in {"seed", "existing"} or opened or dialog.windowTitle() != "选择工程":
+                if mode not in {"seed", "existing"} or opened or dialog.windowTitle() not in {"选择工程", "工程中心"}:
                     raise AssertionError(f"Unexpected chooser for {mode}: {messages}")
                 opened = True
                 next(button for button in dialog.findChildren(QPushButton) if button.text() == "体验示例").click()
