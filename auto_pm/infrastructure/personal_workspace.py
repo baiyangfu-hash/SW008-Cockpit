@@ -309,8 +309,6 @@ def preview_git_rebind(workspace_root: str | Path) -> GitRebindPlan:
             raise PersonalWorkspaceError("无法证明当前 Git 目录属于原无 Git 工程，原账本已保留。")
         require_control_root(root)
         _read_slot(original, root, plain)
-        if os.path.lexists(original / _DETACHED):
-            raise PersonalWorkspaceError("原工程已解除接管，请先核对原登记。")
         if current[:24] == plain[:24] or os.path.lexists(bucket / current[:24]):
             raise PersonalWorkspaceError("此位置已有另一份 Git 登记，请核对两份记录；原账本已保留。")
         if os.path.lexists(original / _GIT_BINDING.parent):
@@ -333,7 +331,7 @@ def apply_git_rebind(plan: GitRebindPlan, *, already_bound: bool = False) -> Pat
             raise PersonalWorkspaceError("工程或 Git 身份在确认后改变，请重新预览。")
 
         publish_git_binding(plan.slot, plan.git_identity, verify_plan)
-        if personal_state_root(plan.root) != plan.slot:
+        if personal_state_root(plan.root, include_detached=True) != plan.slot:
             raise PersonalWorkspaceError("原工程已变化，请重新核对绑定状态。")
         return plan.slot
     except (OSError, ValueError, ControlRootGuardError) as error:

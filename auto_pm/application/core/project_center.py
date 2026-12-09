@@ -10,9 +10,11 @@ from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.local_project_registration import (
     detach_local_child,
     local_child_git_identity,
+    preview_child_git_recovery,
     registered_local_children,
 )
 from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.project_git_conversion import preview_git_recovery
 from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
@@ -38,6 +40,27 @@ class CenterProject:
     project_id: str
     status: str
     team_project: bool = False
+
+    @property
+    def recovery_state(self) -> str:
+        if self.status != "已解除接管" or self.team_project or not os.path.lexists(self.folder / ".git"):
+            return ""
+        try:
+            if self.folder == self.root:
+                if rebound_git_identity(self.slot):
+                    return "绑定已恢复，仍未接管"
+                preview_git_recovery(self.folder)
+            else:
+                if local_child_git_identity(self.slot, self.project_id):
+                    return "绑定已恢复，仍未接管"
+                preview_child_git_recovery(self.root, self.project_id)
+            return "原登记待恢复"
+        except (OSError, RuntimeError, ValueError):
+            return ""
+
+    @property
+    def display_status(self) -> str:
+        return self.recovery_state or self.status
 
     @property
     def git_status(self) -> str:

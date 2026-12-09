@@ -133,7 +133,7 @@ class ChildGitRecovery:
 
 def preview_child_git_recovery(root: Path, project_id: str) -> ChildGitRecovery:
     slot = personal_state_root(root)
-    if slot is None or os.path.lexists(_detached_child(slot, project_id)):
+    if slot is None:
         raise PersonalWorkspaceError("找不到仍在接管的原子工程登记。")
     data = _registration(slot, project_id)
     folder = _folder(root, root / data["path"], allow_child_git=True)
@@ -155,6 +155,17 @@ def recover_child_git(plan: ChildGitRecovery) -> None:
             raise PersonalWorkspaceError("子工程在确认后改变，请重新预览原登记。")
 
     publish_git_binding(plan.registration, plan.git_identity, verify)
+
+
+def reattach_local_child(root: Path, slot: Path, project_id: str) -> None:
+    from auto_pm.application.core.studio_state_service import require_owner_session
+
+    require_owner_session()
+    if personal_state_root(root) != slot:
+        raise PersonalWorkspaceError("原父工作空间登记已改变，请重新打开工程中心。")
+    read_local_project(root, slot, project_id, include_detached=True)
+    flag = require_safe_workspace_path(slot, _detached_child(slot, project_id), label="解除子工程登记")
+    flag.unlink(missing_ok=True)
 
 
 def _local_ids(slot: Path) -> tuple[str, ...]:
