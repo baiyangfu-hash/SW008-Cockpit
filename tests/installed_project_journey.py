@@ -17,7 +17,7 @@ import auto_pm
 def drive_window(action: str, destination: Path) -> None:
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+    from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QPushButton
 
     from auto_pm.application.core.paths import read_workspace_preference
     from auto_pm.ui.personal_cockpit import run_personal_cockpit
@@ -55,7 +55,8 @@ def drive_window(action: str, destination: Path) -> None:
 
     def fill_dialog():
         dialog = app.activeModalWidget()
-        assert dialog is not None and dialog.windowTitle() == "新建 Python 工程"
+        assert dialog is not None and dialog.windowTitle() == "新建工程"
+        dialog.findChild(QComboBox, "newProjectType").setCurrentIndex(1)
         fields = {field.accessibleName(): field for field in dialog.findChildren(QLineEdit)}
         fields["工程名称"].setText("Greenhouse")
         fields["存放目录"].setText(str(destination))
@@ -64,9 +65,9 @@ def drive_window(action: str, destination: Path) -> None:
 
     def select_create():
         picker = app.activeModalWidget()
-        assert picker is not None and picker.windowTitle() == "选择工程"
+        assert picker is not None and picker.windowTitle() == "工程中心"
         schedule(fill_dialog)
-        QTest.mouseClick(button(picker, "新建 Python 工程…"), Qt.MouseButton.LeftButton)
+        QTest.mouseClick(button(picker, "新建工程…"), Qt.MouseButton.LeftButton)
 
     schedule(select_create if action == "create" else confirm_open)
     code = run_personal_cockpit(destination / "unused-demo", lambda: None)
@@ -162,7 +163,7 @@ def acceptance(evidence_dir: Path) -> None:
                 assert set(workspace.rglob("*")) == before, "PLC refusal changed the workspace"
                 row["vault_status"] = vault["status"]
             with step("gui-create-open", "gui", cli_paths=[["project", "list"]],
-                      gui_paths=["personal.select.createPythonProject", "personal.open"]) as row:
+                      gui_paths=["personal.select.createTypedProject", "personal.open"]) as row:
                 opened = json.loads(run(script, "--gui", "create", "--destination", destination))
                 created = destination / opened["opened"]
                 project, = json.loads(cli(created, "project", "list", "--json"))

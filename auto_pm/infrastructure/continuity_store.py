@@ -2114,6 +2114,24 @@ class ContinuityStore:
                 "SELECT 1 FROM planning_draft_decision_bindings WHERE decision_id=?", (decision_id,)
             ).fetchone() is not None
 
+    def planning_request_for_mission(self, mission: Mission) -> tuple[str, str] | None:
+        """Read the request and approved hash even when its external Decision is unavailable."""
+        with self._read_connection() as conn:
+            rows = conn.execute(
+                "SELECT b.request_id,b.plan_hash,b.change_id,d.subject_project_id "
+                "FROM planning_draft_decision_bindings b JOIN planning_drafts d ON d.request_id=b.request_id "
+                "WHERE b.decision_id=?", (mission.authority.decision_id,),
+            ).fetchall()
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        request, plan_hash = str(row["request_id"]), str(row["plan_hash"])
+        if (row["subject_project_id"] == mission.subject_project_id and row["change_id"] == mission.authority.change_id
+                and self._planning_mission_id(request, mission.authority.decision_id, row["change_id"], plan_hash)
+                == mission.mission_id):
+            return request, plan_hash
+        return None
+
     def approved_plan_hash_for_decision(self, decision_id: str) -> str | None:
         """The original approval hash, also for team ledgers and imported legacy Decisions."""
         with self._read_connection() as conn:

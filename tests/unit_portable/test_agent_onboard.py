@@ -9,9 +9,11 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +30,35 @@ from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.desk_access import DeskCredentialStore
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
+from auto_pm.application.core.local_project_registration import (
+    active_local_ids,
+    detach_local_child,
+    local_child_git_identity,
+    preview_child_git_recovery,
+    read_local_project,
+    reattach_local_child,
+    recover_child_git,
+    register_local_folder,
+)
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.project_center import center_projects, detach_project
+from auto_pm.application.core.project_git_conversion import (
+    convert_git_binding,
+    preview_git_conversion,
+    preview_git_recovery,
+    recover_git_binding,
+)
+from auto_pm.contracts.mission import AuthorityEnvelope
+from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    detach_personal_root,
+    has_git_boundary,
     personal_state_root,
     register_personal_workspace,
 )
@@ -47,6 +72,579 @@ from auto_pm.infrastructure.runtime_locator import (
     record_runtime_locator,
 )
 from auto_pm.ui.cli.__main__ import cli
+
+
+def test_recover_git_binding_keeps_original_draft_order_checkpoint_and_history(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "合成恢复工程"
+    folder.mkdir()
+    if has_git_boundary(folder):
+        # The cloud sandbox mounts an empty marker above disposable test
+        # folders. On the Windows runner these paths have no enclosing marker.
+        assert all(marker.is_dir() and not any(marker.iterdir()) for parent in folder.parents
+                   if (marker := parent / ".git").exists())
+        monkeypatch.setattr("auto_pm.infrastructure.personal_workspace.has_git_boundary",
+                            lambda path: (Path(path) / ".git").exists())
+    slot = register_personal_workspace(folder)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    service = AgentOnboardService(folder)
+    old = service.build_handoff(pid, cli_argv=[])["command"]
+    store = ContinuityStore(folder)
+    draft = PlanningDraft.from_intent(PmIntent(
+        request_id="REQ-REBIND", subject_project_id=pid,
+        objective="保留原个人草稿", acceptance_criteria=("原编号可读",),
+    ))
+    store.create_planning_draft(draft)
+    # Import a synthetic historical Run into the fixture. Plain folders cannot
+    # create real Runs through product gates, which remain in force.
+    now = "2026-12-09T00:00:00Z"
+    head = "a" * 40
+    authority = AuthorityEnvelope.model_validate({
+        "envelope_id": "AUTH-REBIND", "subject_project_id": pid,
+        "change_id": "CHG-REBIND", "decision_id": "DEC-REBIND",
+        "scope_paths": ["app.py"], "valid_from": now, "expires_at": "2099-01-01T00:00:00Z",
+        "audit": {"created_by": "fixture", "approved_by": "fixture", "created_at": now,
+                  "approved_at": now, "source_fingerprint": "sha256:" + "a" * 64},
+    })
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        db.execute("""INSERT INTO work_items (
+            work_id, subject_project_id, kind, title, state, owner, read_only, authorization_ref,
+            scope_json, scope_hash, source_fingerprint, version, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            "WORK-REBIND", pid, "FEATURE", "原工单", "ACTIVE", "fixture", 0, "DEC-REBIND",
+            '["app.py"]', "", "", 1, now, now,
+        ))
+        db.execute("INSERT INTO mission_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+            "MIS-REBIND", pid, "原工单", "恢复原工单", "ACTIVE", "WORK-REBIND",
+            '["readback"]', authority.model_dump_json(), 1, "fixture", now, now,
+        ))
+        db.execute("""INSERT INTO run_items (
+            run_id, work_id, state, executor_id, adapter, owned_paths_json, declared_dirty_paths_json,
+            git_head, worktree_path, version, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            "RUN-REBIND", "WORK-REBIND", "RUNNING", "fixture", "codex", '["app.py"]', "[]",
+            head, str(slot / ".auto-pm" / "worktrees" / "station"), 1, now, now,
+        ))
+        db.execute("INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?)", (
+            "CHECK-REBIND", "RUN-REBIND", 1, "原断点", head, "[]", "[]", now,
+        ))
+
+    runner = CliRunner()
+    before = runner.invoke(cli, ["-w", str(folder), *old])
+    assert before.exit_code == 0, before.output
+    original = json.loads(before.output)["resume_pointers"]
+    assert original["missions"][0]["checkpoint_id"] == "CHECK-REBIND"
+    assert json.loads(before.output)["next_action"] == "REVIEW_HANDOFF_EVIDENCE"
+    row, = original["missions"]
+    assert row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE" and row["workstation_path"] == ""
+    assert "原审批" in row["workstation_status"] and "原工位" in row["workstation_status"]
+    _git(folder, "init", "-b", "main")
+    _git(folder, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "--allow-empty", "-m", "existing local history")
+    _git(folder, "remote", "add", "origin", "https://example.invalid/example/project")
+    _git(folder, "config", "core.hooksPath", ".existing-hooks")
+    hooks = folder / ".existing-hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_bytes(b"existing hook\n")
+    original_git = _snapshot_tree(folder)
+    ledger_bytes = store.db_path.read_bytes()
+
+    assert runner.invoke(cli, ["-w", str(folder), *old]).exit_code != 0
+    with pytest.raises(PersonalWorkspaceError, match="工程中心"):
+        register_personal_workspace(folder)
+    plan = preview_git_recovery(folder)
+    assert plan.slot == slot and plan.project_id == pid
+    # Closing the preview leaves the old binding intact. Interrupt before the
+    # atomic publication and confirm that retry does not require data repair.
+    assert _snapshot_tree(folder) == original_git
+    assert not (slot / "managed-git").exists()
+    rename = Path.rename
+
+    def interrupt_publish(path: Path, destination: Path) -> Path:
+        if destination == slot / "managed-git":
+            raise OSError("synthetic publication interruption")
+        return rename(path, destination)
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(Path, "rename", interrupt_publish)
+        with pytest.raises(PersonalWorkspaceError, match="安全重试"):
+            recover_git_binding(plan)
+    assert not (slot / "managed-git").exists()
+    assert store.db_path.read_bytes() == ledger_bytes
+
+    assert recover_git_binding(plan) == recover_git_binding(plan) == slot
+    assert personal_state_root(folder) == slot
+    assert set(slot.parent.iterdir()) == {slot}
+    assert _snapshot_tree(folder) == original_git
+    assert store.db_path.read_bytes() == ledger_bytes
+    refused = runner.invoke(cli, ["-w", str(folder), *old])
+    assert refused.exit_code != 0 and "重新复制 Agent" in refused.output
+    new = service.build_handoff(pid, cli_argv=[])["command"]
+    readback = runner.invoke(cli, ["-w", str(folder), *new])
+    assert readback.exit_code == 0, readback.output
+    assert json.loads(readback.output)["resume_pointers"] == original
+    reopened = ContinuityStore(folder)
+    assert reopened.get_planning_draft(draft.request_id) == draft
+    assert reopened.get_checkpoint("CHECK-REBIND").summary == "原断点"
+    reopened.close_read_snapshot()
+
+    moved = tmp_path / "原目录留存"
+    folder.rename(moved)
+    folder.mkdir()
+    _git(folder, "init")
+    with pytest.raises(PersonalWorkspaceError, match="无法证明"):
+        preview_git_recovery(folder)
+    assert runner.invoke(cli, ["-w", str(folder), *new]).exit_code != 0
+    assert store.db_path.read_bytes() == ledger_bytes
+
+
+def test_converted_single_git_root_plans_and_opens_original_work_order(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "single-project"
+    folder.mkdir()
+    # Exclude only the empty guard mounts present in this Linux sandbox.
+    placeholders = {parent / ".git" for parent in folder.parents
+                    if (parent / ".git").is_dir() and not any((parent / ".git").iterdir())}
+    if placeholders:
+        normal_stat = Path.stat
+        normal_lstat = os.lstat
+
+        def stat_without_placeholders(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            if path in placeholders:
+                raise FileNotFoundError(2, "synthetic guard mount excluded")
+            return normal_stat(path, follow_symlinks=follow_symlinks)
+
+        monkeypatch.setattr(Path, "stat", stat_without_placeholders)
+        def lstat_without_placeholders(path, *args, **kwargs):
+            if not isinstance(path, int) and Path(os.fsdecode(path)) in placeholders:
+                raise FileNotFoundError(2, "synthetic guard mount excluded")
+            return normal_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "lstat", lstat_without_placeholders)
+    (folder / ".copier-answers.yml").write_text(
+        "stack: python\nproject_id: SW-2099-034\nproject_name: Synthetic\nbusiness_line: SW\n", encoding="utf-8",
+    )
+    source = folder / "app.py"
+    source.write_bytes(b"VALUE = 1\n")
+    original_source = source.read_bytes()
+    slot = register_personal_workspace(folder)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    original_draft = PlanningDraft.from_intent(PmIntent(
+        request_id="REQ-ORIGINAL-ROOT", subject_project_id=pid,
+        objective="原目录草稿", acceptance_criteria=("保留原草稿",),
+    ))
+    ContinuityStore(folder).create_planning_draft(original_draft)
+    plan = preview_git_conversion(folder)
+    assert plan.action == "initialize"
+    assert convert_git_binding(plan) == slot
+    assert source.read_bytes() == original_source
+    assert ContinuityStore(folder).get_planning_draft(original_draft.request_id) == original_draft
+    assert not ApprovalProofService(folder).registry_path.exists()
+    assert AgentOnboardService(folder).onboard(project_id=pid)["project"]["managed_git"]
+
+    # Only the synthetic user sets up the approval policy and Git baseline.
+    pin = "ProjectCenterFixture01"
+    ApprovalProofService(folder).write_working_keys([make_key("SyntheticOwner", pin, n=1024)])
+    _git(folder, "add", ".")
+    _git(folder, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "-m", "synthetic baseline")
+    vault = _bind_synthetic_spec_vault(tmp_path)
+    AgentRegistryService(folder).register("gemini")
+    credential = tmp_path / "agent.key"
+    DeskCredentialStore(folder).issue_to_file("gemini", pin=pin, destination=credential)
+
+    runner = CliRunner()
+    req = "REQ-ROOT-GIT-CONVERSION"
+
+    def approve(req: str, scope: str):
+        planned = runner.invoke(cli, [
+            "-w", str(folder), "pm", "plan", "--project-id", pid, "--request-id", req,
+            "--objective", "把 VALUE 改为 2 并通过合成校验", "--acceptance", "VALUE is 2",
+            "--kind", "iteration", "--scope", scope, "--declared-dirty", scope,
+            "--risk", "常量更新", "--non-goal", "不改其他文件", "--allowed-provider", "gemini",
+            "--original-request", "把 VALUE 改为 2", "--safety-circuit", "否",
+            "--check", "git -C {worktree} diff --check => 0", "--rollback", "恢复常量",
+        ])
+        assert planned.exit_code == 0, planned.output
+        return PmFacadeService(folder).approve_pending_planning_scope_card(
+            req, expected_plan_hash=json.loads(planned.output)["plan_hash"], approver="",
+            approval_evidence_ref="", approval_pin=pin,
+        )
+
+    approval = approve(req, "app.py")
+    MissionSwitchService(folder).switch(
+        project_id=pid, to_mission_id=approval.mission_id, reason="合成测试", summary="领取原单",
+        as_owner="", approval_evidence_ref="", approval_pin=pin,
+    )
+    for key in tuple(os.environ):
+        if key.upper().startswith("CODEX_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
+    monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(credential))
+    claimed = runner.invoke(cli, [
+        "-w", str(folder), "agent", "desk", "claim", "--project-id", pid, "--request-id", req,
+    ])
+    assert claimed.exit_code == 0, claimed.output
+    receipt = json.loads(claimed.output)
+    assert Path(receipt["workstation"]).is_relative_to(slot)
+    checkpoint = runner.invoke(cli, [
+        "-w", str(folder), "continuity", "checkpoint", "create", "--checkpoint-id", "CHECK-ROOT-GIT",
+        "--run-id", receipt["run_id"], "--owner", "manual:gemini", "--lease-wallet", "--summary",
+        "原工作断点", "--evidence", "synthetic readback", "--idempotency-key", "checkpoint-root-git",
+    ])
+    assert checkpoint.exit_code == 0, checkpoint.output
+    service = AgentOnboardService(folder)
+    order, = service.onboard(project_id=pid)["resume_pointers"]["missions"]
+    assert order["mission_id"] == approval.mission_id and order["run_id"] == receipt["run_id"]
+    assert order["request_id"] == req and order["checkpoint_id"] == "CHECK-ROOT-GIT"
+    assert order["approved_specifications"] == [{"spec_id": "PY-101", "version": "1.0"}]
+    assert order["specification_verification"] == "verified"
+    assert source.read_bytes() == original_source
+    # Separate entry-point processes must locate the same Run from the ledger.
+    # A retained Markdown file references a fictitious competing work order.
+    (folder / "README.md").write_text("Legacy transcript: REQ-FAKE and RUN-FAKE", encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    cli_argv = [sys.executable, "-I", "-X", "utf8", "-m", "auto_pm"] if installed else [
+        sys.executable, "-X", "utf8", "-m", "auto_pm",
+    ]
+    handoff = service.build_handoff(pid, cli_argv=[*cli_argv, "-w", str(folder)])
+    before = _snapshot_tree(slot)
+    for session in ("first", "second"):
+        observed = subprocess.run(
+            handoff["command"], env={**env, "AUTO_PM_AGENT": "gemini", "GEMINI_CLI_SESSION_ID": session},
+            capture_output=True, encoding="utf-8", timeout=45,
+        )
+        assert observed.returncode == 0, observed.stdout or observed.stderr
+        report = json.loads(observed.stdout)
+        assert report["resume_pointers"]["missions"] == [order]
+        assert report["handoff_source"] == "ledger" and report["legacy_handoff_usage"] == "reference_only"
+        assert "REQ-FAKE" not in observed.stdout
+    assert _snapshot_tree(slot) == before
+    _check_refused_handoffs(folder, slot, pid, req, receipt, approval.decision_id)
+    moved_vault = vault.with_name("temporarily unplugged")
+    vault.rename(moved_vault)
+    try:
+        report = service.onboard(project_id=pid)
+        unavailable, = report["resume_pointers"]["missions"]
+        assert unavailable["checkpoint_id"] == order["checkpoint_id"]
+        assert unavailable["approved_specifications"] == order["approved_specifications"]
+        assert unavailable["specification_verification"] == "unverified"
+        assert report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS"
+    finally:
+        moved_vault.rename(vault)
+
+    # Park two independently approved orders through the owner and desk entry points.
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    switch = MissionSwitchService(folder)
+    with monkeypatch.context() as owner:
+        owner.delenv("AUTO_PM_AGENT")
+        switch.park(mission_id=approval.mission_id, reason="合成暂停", summary="第一个断点", approval_pin=pin)
+        second = approve("REQ-SECOND-STATION", "extra.py")
+        switch.switch(project_id=pid, to_mission_id=second.mission_id, reason="合成测试", summary="第二张单",
+                      as_owner="", approval_evidence_ref="", approval_pin=pin)
+    second_claim = runner.invoke(cli, [
+        "-w", str(folder), "agent", "desk", "claim", "--project-id", pid, "--request-id", "REQ-SECOND-STATION",
+    ])
+    assert second_claim.exit_code == 0, second_claim.output
+    with monkeypatch.context() as owner:
+        owner.delenv("AUTO_PM_AGENT")
+        switch.park(mission_id=second.mission_id, reason="合成暂停", summary="第二个断点", approval_pin=pin)
+    unchanged = _snapshot_tree(slot)
+    result = runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--project-id", pid, "--json"])
+    assert result.exit_code == 0, result.output
+    parked = json.loads(result.output)
+    assert parked["next_action"] == "CONFIRM_ORIGINAL_MISSION" and parked["zero_orders"] is False
+    rows = parked["resume_pointers"]["missions"]
+    assert {row["request_id"] for row in rows} == {req, "REQ-SECOND-STATION"}
+    assert all(row["resume_action"] == parked["next_action"] and row["checkpoint_id"] for row in rows)
+    assert "请本人确认" in _handoff_text(parked)
+    assert all(row["request_id"] in _handoff_text(parked) for row in rows)
+    assert _snapshot_tree(slot) == unchanged
+
+    decisions = slot / ".auto-pm" / "decisions"
+    first_file = decisions / (approval.decision_id + ".json")
+    second_file = decisions / (second.decision_id + ".json")
+    original_bytes = first_file.read_bytes()
+    first_file.write_bytes(second_file.read_bytes())
+    try:
+        swapped = runner.invoke(cli, ["-w", str(folder), "agent", "desk", "orient", "--project-id", pid, "--request-id", req])
+        assert swapped.exit_code == 1 and "原审批" in json.loads(swapped.output)["reason"]
+        rows = service.onboard(project_id=pid)["resume_pointers"]["missions"]
+        assert {row["request_id"]: row["resume_action"] for row in rows} == {
+            req: "REVIEW_HANDOFF_EVIDENCE", "REQ-SECOND-STATION": "CONFIRM_ORIGINAL_MISSION",
+        }
+    finally:
+        first_file.write_bytes(original_bytes)
+    assert _snapshot_tree(slot) == unchanged
+
+
+def _check_refused_handoffs(folder: Path, slot: Path, pid: str, req: str, receipt: dict, decision_id: str) -> None:
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    runner = CliRunner()
+    station = Path(receipt["workstation"])
+    decision = slot / ".auto-pm" / "decisions" / (decision_id + ".json")
+    saved_decision = decision.read_bytes()
+    db = ContinuityStore(folder).db_path
+    # Reproduce the READY interval before a claim would write its first RUNNING receipt.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE run_items SET state='READY' WHERE run_id=?", (receipt["run_id"],))
+
+    def refused(*reasons: str) -> None:
+        ledger = {f.name: f.read_bytes() for f in db.parent.glob(db.name + "*")}
+        cmd = ["-w", str(folder), "agent"]
+        result = runner.invoke(cli, [*cmd, "onboard", "--project-id", pid, "--json"])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.output)
+        assert report["zero_orders"] is False and report["next_action"] == "REVIEW_HANDOFF_EVIDENCE"
+        row, = report["resume_pointers"]["missions"]
+        assert row["request_id"] == req and row["run_id"] == receipt["run_id"]
+        assert row["checkpoint_id"] == "CHECK-ROOT-GIT" and row["workstation_path"] == ""
+        assert row["resume_action"] == report["next_action"]
+        board = PmCockpitService(folder).snapshot().boards[0].active[0]
+        assert board.workstation_path == "" and board.workstation_status == row["workstation_status"]
+        for reason in reasons:
+            assert reason in row["workstation_status"] and reason in _handoff_text(report)
+        for action in ("orient", "claim"):
+            result = runner.invoke(cli, [*cmd, "desk", action, "--project-id", pid, "--request-id", req])
+            assert result.exit_code == 1 and all(r in json.loads(result.output)["reason"] for r in reasons), result.output
+        # Includes all events, draft, Run, lease, and checkpoint rows.
+        assert {f.name: f.read_bytes() for f in db.parent.glob(db.name + "*")} == ledger
+
+    decision.unlink()
+    refused("原审批")
+    # The file is well-formed and still names this Decision, but its approved order is different.
+    foreign = json.loads(saved_decision)
+    foreign["metadata"]["planning_approval"]["request_id"] = "REQ-ANOTHER-ORDER"
+    decision.write_text(json.dumps(foreign), encoding="utf-8")
+    refused("原审批")
+    decision.write_bytes(saved_decision)
+    saved = station.with_name("saved-original")
+    station.rename(saved)
+    refused("原工位")
+    decision.unlink()
+    refused("原审批", "原工位")
+    decision.write_bytes(saved_decision)
+    # Even a replacement at the same pathname carrying the original Git pointer must be refused.
+    station.mkdir()
+    shutil.copyfile(saved / ".git", station / ".git")
+    refused("原工位")
+    (station / ".git").unlink()
+    station.rmdir()
+    saved.rename(station)
+    result = runner.invoke(cli, ["-w", str(folder), "agent", "desk", "claim", "--project-id", pid, "--request-id", req])
+    assert result.exit_code == 0 and json.loads(result.output)["run_id"] == receipt["run_id"], result.output
+
+
+def test_recover_or_detach_an_invalid_child_binding_in_the_original_roster(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    folders = [parent / name for name in ("original", "stale")]
+    for folder in folders:
+        folder.mkdir()
+    if has_git_boundary(parent):
+        assert all(marker.is_dir() and not any(marker.iterdir()) for part in parent.parents
+                   if (marker := part / ".git").exists())
+        monkeypatch.setattr(
+            "auto_pm.application.core.local_project_registration.has_git_boundary",
+            lambda folder: any((part / ".git").exists() for part in (folder, *folder.parents) if part != Path("/tmp")),
+        )
+    slot = register_personal_workspace(parent)
+    original, stale = [register_local_folder(parent, folder) for folder in folders]
+    service = AgentOnboardService(parent)
+    old = service.build_handoff(original.project_id, cli_argv=[])["binding_identity"]
+    _git(folders[0], "init")
+    assert next(item for item in center_projects() if item.project_id == original.project_id).status == "子登记不可用"
+    with pytest.raises(AgentOnboardError):
+        service.onboard(project_id=original.project_id, expect_identity=old)
+    recover_child_git(preview_child_git_recovery(parent, original.project_id))
+    result = service.onboard(project_id=original.project_id)
+    assert result["project"]["project_id"] == original.project_id
+    assert result["project"]["has_git"] and result["project"]["binding_identity"] != old
+    assert personal_state_root(parent) == slot
+
+    folders[1].rename(parent / "preserved")
+    folders[1].mkdir()
+    _git(folders[1], "init")
+    with pytest.raises(PersonalWorkspaceError, match="无法证明"):
+        preview_child_git_recovery(parent, stale.project_id)
+    entry = next(item for item in center_projects() if item.project_id == stale.project_id)
+    existing = _snapshot_tree(parent)
+    detach_project(entry)
+    assert _snapshot_tree(parent) == existing
+    assert next(item for item in center_projects() if item.project_id == stale.project_id).status == "已解除接管"
+    assert (slot / "local-projects" / stale.project_id / "registration.json").is_file()
+    with pytest.raises(AgentOnboardError, match="已解除接管"):
+        service.onboard(project_id=stale.project_id)
+
+
+@pytest.mark.parametrize("order", ["detach-first", "init-first"])
+def test_detached_original_registration_recovers_git_in_two_confirmations(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, order: str,
+) -> None:
+    folder = tmp_path / "合成解除恢复工程"
+    folder.mkdir()
+    (folder / "note.txt").write_bytes(b"synthetic note")
+    if has_git_boundary(folder):
+        assert all(marker.is_dir() and not any(marker.iterdir()) for parent in folder.parents
+                   if (marker := parent / ".git").exists())
+        monkeypatch.setattr("auto_pm.infrastructure.personal_workspace.has_git_boundary",
+                            lambda path: (Path(path) / ".git").exists())
+    slot = register_personal_workspace(folder)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    store = ContinuityStore(folder)
+    draft = PlanningDraft.from_intent(PmIntent(
+        request_id="REQ-DETACHED", subject_project_id=pid,
+        objective="保留原个人草稿", acceptance_criteria=("原编号可读",),
+    ))
+    store.create_planning_draft(draft)
+    ledger = store.db_path.read_bytes()
+    if order == "detach-first":
+        detach_personal_root(folder, slot)
+        _git(folder, "init", "-b", "main")
+    else:
+        _git(folder, "init", "-b", "main")
+        detach_personal_root(folder, slot)
+    original_git = _snapshot_tree(folder)
+    runner = CliRunner()
+    with pytest.raises(PersonalWorkspaceError, match="工程中心"):
+        personal_state_root(folder)
+    with pytest.raises(PersonalWorkspaceError):
+        register_personal_workspace(folder)
+    assert runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--json"]).exit_code != 0
+
+    plan = preview_git_recovery(folder)
+    assert plan.slot == slot and plan.project_id == pid
+    assert _snapshot_tree(folder) == original_git
+    assert not (slot / "managed-git").exists()
+    assert recover_git_binding(plan) == slot
+    assert (slot / "managed-git").exists()
+    row, = center_projects()
+    assert row.recovery_state == "绑定已恢复，仍未接管"
+    (folder / ".git").rename(tmp_path / "original-git")
+    _git(folder, "init")
+    assert row.recovery_state == "原绑定不可用"
+    (folder / ".git").rename(tmp_path / "replacement-git")
+    (tmp_path / "original-git").rename(folder / ".git")
+    duplicate = slot.parent / ("a" * 24)
+    duplicate.mkdir()
+    try:
+        assert row.recovery_state == "原绑定不可用"
+        with pytest.raises(PersonalWorkspaceError, match="多份登记"):
+            recover_git_binding(plan)
+    finally:
+        duplicate.rmdir()
+    assert (slot / "detached").exists()
+    with pytest.raises(PersonalWorkspaceError, match="已解除接管"):
+        personal_state_root(folder)
+    assert runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--json"]).exit_code != 0
+    assert _snapshot_tree(folder) == original_git
+    assert store.db_path.read_bytes() == ledger
+    # Closing and reopening keeps the same registration; recovery is idempotent.
+    assert preview_git_recovery(folder).slot == slot
+    assert recover_git_binding(plan) == slot
+    # Cancelling the second confirmation neither rolls back the binding nor activates.
+    with pytest.raises(PersonalWorkspaceError):
+        register_personal_workspace(folder)
+    assert (slot / "detached").exists() and (slot / "managed-git").exists()
+    assert register_personal_workspace(folder, reattach=True) == slot
+    assert personal_state_root(folder) == slot
+    assert not (slot / "detached").exists()
+    reopened = ContinuityStore(folder)
+    assert reopened.get_planning_draft(draft.request_id) == draft
+    reopened.close_read_snapshot()
+    assert _snapshot_tree(folder) == original_git
+    assert store.db_path.read_bytes() == ledger
+
+
+def test_detached_child_registration_recovers_from_parent_workspace(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    child = parent / "child"
+    child.mkdir()
+    (child / "note.txt").write_bytes(b"synthetic child")
+    if has_git_boundary(parent):
+        assert all(marker.is_dir() and not any(marker.iterdir()) for part in parent.parents
+                   if (marker := part / ".git").exists())
+        monkeypatch.setattr(
+            "auto_pm.application.core.local_project_registration.has_git_boundary",
+            lambda folder: any((part / ".git").exists() for part in (folder, *folder.parents)
+                               if part != Path(folder.anchor)),
+        )
+    slot = register_personal_workspace(parent)
+    pid = register_local_folder(parent, child).project_id
+    detach_local_child(slot, pid, Path("child"))
+    _git(child, "init", "-b", "main")
+    original = _snapshot_tree(parent)
+    with pytest.raises(PersonalWorkspaceError, match="已解除接管"):
+        read_local_project(parent, slot, pid)
+    assert pid not in active_local_ids(slot)
+
+    recovery = preview_child_git_recovery(parent, pid)
+    assert recovery.project_id == pid and recovery.folder == child
+    recover_child_git(recovery)
+    assert local_child_git_identity(slot, pid) == recovery.git_identity
+    row = next(item for item in center_projects() if item.project_id == pid)
+    assert row.recovery_state == "绑定已恢复，仍未接管"
+    (child / ".git").rename(tmp_path / "original-child-git")
+    assert row.recovery_state == "原绑定不可用"
+    _git(child, "init")
+    assert row.recovery_state == "原绑定不可用"
+    (child / ".git").rename(tmp_path / "replacement-child-git")
+    (tmp_path / "original-child-git").rename(child / ".git")
+    assert (slot / "local-projects" / pid / "detached").exists()
+    with pytest.raises(PersonalWorkspaceError, match="已解除接管"):
+        read_local_project(parent, slot, pid)
+    assert pid not in active_local_ids(slot)
+    assert _snapshot_tree(parent) == original
+    # Cancelling the second confirmation keeps the child detached.
+    assert personal_state_root(parent) == slot
+    reattach_local_child(parent, slot, pid)
+    assert read_local_project(parent, slot, pid).project_id == pid
+    assert pid in active_local_ids(slot)
+    assert personal_state_root(parent) == slot
+    assert _snapshot_tree(parent) == original
+
+
+def test_detached_recovery_refuses_replaced_directory_and_changed_identity(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "合成拒绝工程"
+    folder.mkdir()
+    if has_git_boundary(folder):
+        assert all(marker.is_dir() and not any(marker.iterdir()) for parent in folder.parents
+                   if (marker := parent / ".git").exists())
+        monkeypatch.setattr("auto_pm.infrastructure.personal_workspace.has_git_boundary",
+                            lambda path: (Path(path) / ".git").exists())
+    slot = register_personal_workspace(folder)
+    detach_personal_root(folder, slot)
+    _git(folder, "init", "-b", "main")
+    plan = preview_git_recovery(folder)
+    # A replaced directory at the same path cannot inherit the original registration.
+    moved = tmp_path / "原目录留存"
+    folder.rename(moved)
+    folder.mkdir()
+    _git(folder, "init")
+    with pytest.raises(PersonalWorkspaceError, match="无法证明"):
+        preview_git_recovery(folder)
+    # The original registration must stay detached and unbound.
+    assert not (slot / "managed-git").exists() and (slot / "detached").exists()
+    shutil.rmtree(folder)
+    moved.rename(folder)
+    # A replaced .git after preview invalidates the confirmed plan.
+    shutil.rmtree(folder / ".git")
+    _git(folder, "init", "-b", "main")
+    with pytest.raises(PersonalWorkspaceError, match="重新核对"):
+        recover_git_binding(plan)
+    assert not (slot / "managed-git").exists()
+    assert (slot / "detached").exists()
 
 
 @pytest.fixture
@@ -233,6 +831,15 @@ def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
     assert _snapshot_tree(isolated_profile) == before_profile
     slot_a = personal_state_root(dir_a)
     assert slot_a is not None and not (slot_a / ".auto-pm" / "continuity.db").exists()
+
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    unreadable = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard", "--json"])
+    assert unreadable.exit_code == 1, unreadable.output
+    damaged = json.loads(unreadable.output)
+    assert damaged["ok"] is False and damaged["zero_orders"] is damaged["orders"]["zero_orders"] is None
+    assert damaged["next_action"] == "RESOLVE_CONFLICTS" and not damaged["resume_pointers"]["missions"]
+    assert "无法核验" in _handoff_text(damaged) and _snapshot_tree(isolated_profile) == before_profile
 
     identity_a = payload["project"]["binding_identity"]
     pid_a = payload["project"]["project_id"]
@@ -940,6 +1547,635 @@ def _child_env(profile: Path) -> tuple[dict[str, str], bool]:
     else:
         env.pop("PYTHONPATH", None)
     return env, installed
+
+
+_GUI_DIALOG_DRIVER = r"""
+from contextlib import contextmanager
+from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+
+@contextmanager
+def expect_dialog(dialog_type, title, action):
+    app = QApplication.instance()
+
+    class Driver(QObject):
+        seen = False
+        failure = None
+
+        def eventFilter(self, widget, event):
+            if (not self.seen and event.type() == QEvent.Type.Show
+                    and isinstance(widget, dialog_type) and widget.windowTitle() == title):
+                self.seen = True
+                QTimer.singleShot(0, lambda: self.dispatch(widget))
+            return False
+
+        def dispatch(self, widget):
+            try:
+                action(widget)
+            except BaseException as error:
+                self.failure = error
+                widget.reject()
+
+    driver = Driver()
+    app.installEventFilter(driver)
+    try:
+        yield
+    finally:
+        app.removeEventFilter(driver)
+    if driver.failure is not None:
+        raise driver.failure
+    assert driver.seen, f"Expected {dialog_type.__name__} to show with title {title!r}"
+
+
+def answer_question(title, choice, trigger):
+    def click(dialog):
+        button = dialog.button(choice)
+        assert button is not None and button.isEnabled()
+        assert dialog.defaultButton() == dialog.button(QMessageBox.StandardButton.Cancel)
+        button.click()
+
+    with expect_dialog(QMessageBox, title, click):
+        trigger()
+"""
+
+
+_GUI_REBIND_SCRIPT = r"""
+import sys
+from pathlib import Path
+import subprocess
+
+project = Path(sys.argv[1])
+scenario = sys.argv[2]
+if len(sys.argv) > 3:
+    sys.path.insert(0, sys.argv[3])
+
+from PySide6.QtCore import QMetaObject, QTimer
+from PySide6.QtWidgets import QPushButton
+from auto_pm.infrastructure import personal_workspace
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+if personal_workspace.has_git_boundary(project):
+    assert all(marker.is_dir() and not any(marker.iterdir()) for parent in project.parents
+               if (marker := parent / ".git").exists())
+    personal_workspace.has_git_boundary = lambda path: (Path(path) / ".git").exists()
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(project.with_name("demo"), lambda: None)
+errors = []
+
+def exercise():
+    try:
+        session.open_folder(project)
+        original_bridge = session.bridge
+        slot = personal_workspace.personal_state_root(project)
+        if scenario == "external-init":
+            subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
+            try:
+                session.open_folder(project)
+            except personal_workspace.PersonalWorkspaceError:
+                pass
+            else:
+                raise AssertionError("Same-folder open skipped the identity check")
+
+        def recover(dialog, choice):
+            button = dialog.findChild(QPushButton, "recoverGitBinding")
+            assert button is not None
+            answer_question("确认转为受管 Git 工程", choice, button.click)
+            if choice == QMessageBox.StandardButton.Cancel:
+                assert session.bridge is original_bridge
+                assert not (slot / "managed-git").exists()
+                assert (project / ".git").is_dir() == (scenario == "external-init")
+                dialog.reject()
+            else:
+                assert session.bridge is not original_bridge
+                assert personal_workspace.personal_state_root(project) == slot
+                assert (project / ".git").is_dir()
+
+        for choice in (QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes):
+            window = session.engine.rootObjects()[0]
+            from PySide6.QtCore import QObject
+            button = window.findChild(QObject, "projectCenterButton")
+            assert button is not None
+            with expect_dialog(QDialog, "工程中心", lambda dialog: recover(dialog, choice)):
+                assert QMetaObject.invokeMethod(button, "clicked")
+                while session._choosing:
+                    app.processEvents()
+        assert shutdown_cockpit(session.engine, session.bridge)
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        app.quit()
+
+QTimer.singleShot(0, exercise)
+app.exec()
+if errors:
+    raise errors[0]
+"""
+
+
+@pytest.mark.parametrize("scenario", ["external-init", "no-git"])
+def test_portable_project_center_confirms_or_cancels_git_recovery(
+    tmp_path: Path, isolated_profile: Path, scenario: str,
+) -> None:
+    folder = tmp_path / "合成便携恢复工程"
+    folder.mkdir()
+    script = tmp_path / "gui_git_rebind_probe.py"
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_REBIND_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(folder), scenario, *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+_GUI_PROJECT_CENTER_SCRIPT = r"""
+import subprocess
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
+from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QPushButton
+from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(base / "demo", lambda: None)
+left, right = [base / letter / "同名工程" for letter in ("a", "b")]
+for folder in (left, right):
+    folder.mkdir(parents=True)
+    (folder / "note.txt").write_bytes(b"synthetic note")
+subprocess.run(["git", "-C", str(right), "init", "-q"], check=True)
+config = (right / ".git" / "config").read_bytes()
+session.open_folder(left)
+left_slot = personal_state_root(left)
+def take_over(dialog, choice, title="确认打开已有工程"):
+    dialog.findChild(QLineEdit).setText(str(right))
+    answer_question(title, choice, dialog.findChild(QPushButton, "takeOverExistingProject").click)
+    if choice == QMessageBox.StandardButton.Cancel:
+        assert personal_state_root(right) is None
+        dialog.reject()
+
+def pick(dialog, folder):
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    index = next(i for i in range(1, picker.count()) if picker.itemData(i).folder == folder)
+    picker.setCurrentIndex(index)
+
+def switch(dialog, folder, *, replace=False):
+    pick(dialog, folder)
+    moved = folder.with_name("moved")
+    if replace:
+        folder.rename(moved)
+    try:
+        dialog.findChild(QPushButton, "switchRegisteredProject").click()
+        if replace:
+            assert session.workspace == left
+            assert "切换失败" in dialog.findChild(QLabel, "projectCenterStatus").text()
+            dialog.reject()
+    finally:
+        if replace:
+            moved.rename(folder)
+
+def detach(dialog, choice):
+    pick(dialog, right)
+    answer_question("确认解除接管", choice, dialog.findChild(QPushButton, "detachRegisteredProject").click)
+    if choice == QMessageBox.StandardButton.Yes:
+        assert "已解除接管" in dialog.findChild(QLabel, "projectCenterStatus").text()
+    dialog.reject()
+
+def center(action):
+    with expect_dialog(QDialog, "工程中心", action):
+        return session.choose_folder()
+
+assert not center(lambda dlg: take_over(dlg, QMessageBox.StandardButton.Cancel))
+assert session.workspace == left
+assert center(lambda dlg: take_over(dlg, QMessageBox.StandardButton.Yes))
+assert session.workspace == right
+right_slot = personal_state_root(right)
+assert left_slot != right_slot
+assert center(lambda dlg: switch(dlg, left))
+assert not center(lambda dlg: switch(dlg, right, replace=True))
+assert not center(lambda dlg: detach(dlg, QMessageBox.StandardButton.Cancel))
+assert personal_state_root(right) == right_slot
+assert not center(lambda dlg: detach(dlg, QMessageBox.StandardButton.Yes))
+assert session.workspace == left
+try:
+    personal_state_root(right)
+except PersonalWorkspaceError:
+    pass
+else:
+    raise AssertionError("Detached project still resolves")
+assert center(lambda dlg: take_over(dlg, QMessageBox.StandardButton.Yes, "重新接管此工程？"))
+assert personal_state_root(right) == right_slot
+assert (right / ".git" / "config").read_bytes() == config
+assert (right / "note.txt").read_bytes() == b"synthetic note"
+assert shutdown_cockpit(session.engine, session.bridge)
+"""
+
+
+def test_portable_project_center_switch_takeover_and_detach_same_name_projects(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    script = tmp_path / "gui_project_center.py"
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_PROJECT_CENTER_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+_GUI_DETACHED_REBIND_SCRIPT = r"""
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import Mock
+
+base = Path(sys.argv[1])
+route, kind, order = sys.argv[2:5]
+if len(sys.argv) > 5:
+    sys.path.insert(0, sys.argv[5])
+from click.testing import CliRunner
+from PySide6.QtWidgets import QComboBox, QFileDialog, QLabel, QLineEdit, QPushButton
+from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+from auto_pm.application.core.local_project_registration import register_local_folder
+from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
+from auto_pm.infrastructure import personal_workspace
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+workspace = base / "合成解除恢复工程"
+project = workspace if kind == "root" else workspace / "child"
+project.mkdir(parents=True)
+(project / "note.txt").write_bytes(b"synthetic note")
+if personal_workspace.has_git_boundary(project):
+    assert all(marker.is_dir() and not any(marker.iterdir()) for parent in project.parents
+               if (marker := parent / ".git").exists())
+    personal_workspace.has_git_boundary = lambda path: (Path(path) / ".git").exists()
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(base / "demo", lambda: None)
+slot = personal_workspace.register_personal_workspace(workspace)
+pid = (f"LOCAL-{slot.name[:16].upper()}" if kind == "root"
+       else register_local_folder(workspace, project).project_id)
+registration = slot if kind == "root" else slot / "local-projects" / pid
+draft = PlanningDraft.from_intent(PmIntent(request_id="REQ-GUI-RECOVERY", subject_project_id=pid,
+    objective="Read the original draft", acceptance_criteria=("Original request ID survives",)))
+store = ContinuityStore(workspace)
+store.create_planning_draft(draft)
+before = store.db_path.read_bytes()
+old = AgentOnboardService(workspace).build_handoff(pid, cli_argv=[])["command"]
+runner = CliRunner()
+assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code == 0
+def git_init():
+    subprocess.run(["git", "-C", str(project), "init", "-q", "-b", "main"], check=True)
+
+if order == "init-first":
+    git_init()
+
+def pick(dialog, folder):
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    index = next(i for i in range(1, picker.count()) if picker.itemData(i).folder == folder)
+    picker.setCurrentIndex(index)
+    return picker
+
+def center(action):
+    with expect_dialog(QDialog, "工程中心", action):
+        return session.choose_folder()
+
+def detach(dialog):
+    pick(dialog, project)
+    answer_question("确认解除接管", QMessageBox.StandardButton.Yes,
+                    dialog.findChild(QPushButton, "detachRegisteredProject").click)
+    dialog.reject()
+
+assert not center(detach)
+assert session.workspace is None
+if order == "detach-first":
+    git_init()
+config = (project / ".git" / "config").read_bytes()
+assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code != 0
+
+def target(dialog):
+    if route == "selected":
+        pick(dialog, project)
+    elif route == "typed":
+        if kind == "child":
+            pick(dialog, workspace)  # The path takes precedence over the stale selection.
+        dialog.findChild(QLineEdit).setText(str(project))
+    else:
+        QFileDialog.getExistingDirectory = lambda *args: str(project)
+        next(button for button in dialog.findChildren(QPushButton) if button.text() == "选择目录…").click()
+
+def pending(dialog):
+    target(dialog)
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert picker.currentData().folder == project
+    assert "原登记待恢复" in picker.currentText()
+    recover = dialog.findChild(QPushButton, "recoverGitBinding")
+    submit = dialog.findChild(QPushButton, "takeOverExistingProject")
+    assert recover.isEnabled() and recover.text() == "恢复原绑定…"
+    assert not submit.isEnabled()
+    submit.click()
+    assert session.workspace is None and not (registration / "managed-git").exists()
+    if route == "selected" and kind == "root":
+        session.bridge = Mock()
+        session.bridge.pending_tasks.return_value = True
+        try:
+            recover.click()
+            assert "仍在处理任务" in dialog.findChild(QLabel, "projectCenterStatus").text()
+        finally:
+            session.bridge = None
+    answer_question("确认恢复原绑定", QMessageBox.StandardButton.Cancel, recover.click)
+    assert not (registration / "managed-git").exists()
+    assert (registration / "detached").exists()
+    assert recover.isEnabled() and not submit.isEnabled()
+    if route == "typed":
+        other = base / "another-project"
+        other.mkdir()
+        entry = dialog.findChild(QLineEdit)
+        entry.setText(str(other))
+        assert picker.currentData() is None
+        assert submit.isEnabled() and recover.text() == "转为受管 Git 工程…"
+        answer_question("确认打开已有工程", QMessageBox.StandardButton.Cancel, submit.click)
+        assert personal_state_root(other) is None
+        entry.setText(str(project))
+        assert picker.currentData().folder == project and not submit.isEnabled()
+    dialog.reject()
+
+assert not center(pending)
+
+def recover(dialog):
+    target(dialog)
+    answer_question("确认恢复原绑定", QMessageBox.StandardButton.Yes,
+                    dialog.findChild(QPushButton, "recoverGitBinding").click)
+    assert "绑定已恢复，仍未接管" in dialog.findChild(QLabel, "projectCenterStatus").text()
+    assert session.workspace is None
+    assert (registration / "managed-git").exists() and (registration / "detached").exists()
+    dialog.reject()
+
+assert not center(recover)
+assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code != 0
+assert store.db_path.read_bytes() == before
+# Recreate the launcher with its persistent profile between the confirmations.
+session = PersonalCockpit(base / "demo", lambda: None)
+title = "重新接管此工程？" if kind == "root" else "重新接管此子工程？"
+
+def second_confirmation(dialog):
+    target(dialog)
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert picker.currentData().folder == project and "绑定已恢复，仍未接管" in picker.currentText()
+    recover = dialog.findChild(QPushButton, "recoverGitBinding")
+    submit = dialog.findChild(QPushButton, "takeOverExistingProject")
+    if kind == "root":
+        assert not recover.isEnabled() and recover.text() == "恢复原绑定…（已完成）"
+        assert submit.isEnabled()
+        return submit
+    assert recover.isEnabled() and recover.text() == "重新接管子工程…"
+    assert not submit.isEnabled()
+    return recover
+
+def bound(dialog):
+    answer_question(title, QMessageBox.StandardButton.Cancel, second_confirmation(dialog).click)
+    assert (registration / "detached").exists() and (registration / "managed-git").exists()
+    assert session.workspace is None
+    dialog.reject()
+
+assert not center(bound)
+
+def unavailable(dialog):
+    target(dialog)
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert "原绑定不可用" in picker.currentText()
+    assert "无法核验" in dialog.findChild(QLabel, "projectCenterDetail").text()
+    assert not dialog.findChild(QPushButton, "recoverGitBinding").isEnabled()
+    assert not dialog.findChild(QPushButton, "takeOverExistingProject").isEnabled()
+    assert (registration / "detached").exists()
+    dialog.reject()
+
+git_dir = project / ".git"
+moved_git = base / "saved-git"
+git_dir.rename(moved_git)
+try:
+    assert not center(unavailable)
+finally:
+    moved_git.rename(git_dir)
+assert session.workspace is None and (registration / "detached").exists()
+assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code != 0
+
+def retake(dialog):
+    answer_question(title, QMessageBox.StandardButton.Yes, second_confirmation(dialog).click)
+
+assert center(retake)
+assert session.workspace == workspace
+assert personal_state_root(workspace) == slot
+if kind == "child":
+    assert personal_state_root(project) is None
+assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code != 0
+new = AgentOnboardService(workspace).build_handoff(pid, cli_argv=[])["command"]
+report = runner.invoke(cli, ["-w", str(workspace), *new])
+assert report.exit_code == 0, report.output
+assert ContinuityStore(workspace).get_planning_draft(draft.request_id) == draft
+assert store.db_path.read_bytes() == before
+assert not (registration / "detached").exists()
+assert (project / ".git" / "config").read_bytes() == config
+assert (project / "note.txt").read_bytes() == b"synthetic note"
+assert shutdown_cockpit(session.engine, session.bridge)
+"""
+
+
+@pytest.mark.parametrize(("route", "kind", "order"), [
+    ("selected", "root", "detach-first"),
+    ("typed", "root", "init-first"),
+    ("browse", "root", "detach-first"),
+    ("selected", "child", "detach-first"),
+    ("typed", "child", "init-first"),
+    ("browse", "child", "detach-first"),
+])
+def test_portable_project_center_detached_recovery_needs_two_confirmations(
+    tmp_path: Path, isolated_profile: Path, route: str, kind: str, order: str,
+) -> None:
+    script = tmp_path / "gui_detached_rebind.py"
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_DETACHED_REBIND_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(tmp_path), route, kind, order, *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+_GUI_SPEC_VAULT_SCRIPT = r"""
+import json
+import sys
+from pathlib import Path
+
+project, vault = map(Path, sys.argv[1:3])
+if len(sys.argv) > 3:
+    sys.path.insert(0, sys.argv[3])
+from click.testing import CliRunner
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(project.with_name("sample-demo"), lambda: None)
+session.open_folder(project)
+original = {p.relative_to(project): p.read_bytes() for p in project.iterdir()}
+destination = project.with_name("created-projects")
+destination.mkdir()
+errors = []
+
+def report(command="onboard", *extra):
+    result = CliRunner().invoke(cli, ["-w", str(project), "agent", command, "--json", *extra])
+    assert result.exit_code == 0, result.output
+    data = json.loads(result.output)
+    assert str(vault) not in result.output and "synthetic private body" not in result.output
+    return data
+
+def open_plc_wizard(center, create_project):
+    def fill():
+        wizard = app.activeModalWidget()
+        try:
+            chooser = wizard.findChild(QComboBox, "newProjectType")
+            assert chooser.currentIndex() == 0
+            chooser.setCurrentIndex(2)
+            for field in wizard.findChildren(QLineEdit):
+                field.setText("Synthetic PLC" if field.accessibleName() == "工程名称" else str(destination))
+            create = next(button for button in wizard.findChildren(QPushButton) if button.text() == "创建并打开")
+            descriptions = [label.text() for label in wizard.findChildren(QLabel)]
+            assert any("plc-starter" in text for text in descriptions)
+            assert create.isEnabled() == create_project
+            if create_project:
+                assert any("PLC-901 3.1" in text and str(destination) in text for text in descriptions)
+                create.click()
+            else:
+                assert any("PLC 新建要求已核验" in text for text in descriptions)
+                assert not list(destination.iterdir())
+                wizard.reject()
+        except BaseException as error:
+            errors.append(error)
+            wizard.reject()
+            center.reject()
+    QTimer.singleShot(40, fill)
+    center.findChild(QPushButton, "createTypedProject").click()
+
+def exercise():
+    dialog = app.activeModalWidget()
+    try:
+        spec = dialog.findChild(QPlainTextEdit, "projectCenterSpecifications")
+        handoff = dialog.findChild(QPlainTextEdit, "projectCenterHandoff")
+        assert "未绑定规范库" in spec.toPlainText()
+        assert "只读体检，等需求" in handoff.toPlainText()
+        assert report()["specifications"]["source_status"] == "unbound"
+        open_plc_wizard(dialog, False)
+        before_vault = {p.name: p.read_bytes() for p in vault.iterdir()}
+
+        def accept_vault():
+            box = app.activeModalWidget()
+            if not isinstance(box, QMessageBox):
+                errors.append(AssertionError("Missing spec-vault confirmation"))
+                dialog.reject()
+                return
+            box.button(QMessageBox.StandardButton.Yes).click()
+
+        QFileDialog.getExistingDirectory = lambda *args, **kwargs: str(vault)
+        QTimer.singleShot(40, accept_vault)
+        dialog.findChild(QPushButton, "bindProjectSpecVault").click()
+        verified = report()
+        assert verified["specifications"]["verification"] == "verified"
+        item, = verified["specifications"]["applicable"]
+        assert item["spec_id"] == "PY-901" and item["version"] == "2.3"
+        assert "HAND-901" in [item["spec_id"] for item in verified["handoff_specifications"]["applicable"]]
+        for value in ("外部只读规范库", verified["specifications"]["source_id"], "PY-901", "2.3"):
+            assert value in spec.toPlainText()
+        assert {p.name: p.read_bytes() for p in vault.iterdir()} == before_vault
+        clarify_args = ["--objective", "Update the synthetic application value", "--acceptance", "VALUE is 2",
+                        "--scope", "app.py"]
+        assert report("clarify", *clarify_args)["ready_for_scope_draft"]
+
+        moved = vault.with_name("temporarily unplugged")
+        vault.rename(moved)
+        try:
+            dialog.findChild(QPushButton, "refreshProjectChecks").click()
+            unavailable = report()
+            assert unavailable["specifications"]["source_status"] == "unreadable"
+            assert unavailable["specifications"]["verification"] == "unverified"
+            assert "不可读" in spec.toPlainText() and "2.3" not in spec.toPlainText()
+            assert "只读体检，等需求" in handoff.toPlainText()
+            assert report("clarify", *clarify_args)["next_action"] == "REVIEW_SCOPE_SPECIFICATIONS"
+        finally:
+            moved.rename(vault)
+        assert {p.relative_to(project): p.read_bytes() for p in project.iterdir()} == original
+        assert not ContinuityStore(project).db_path.exists()
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        dialog.reject()
+
+QTimer.singleShot(60, exercise)
+assert not session.choose_folder()
+if errors:
+    raise errors[0]
+QTimer.singleShot(60, lambda: open_plc_wizard(app.activeModalWidget(), True))
+assert session.choose_folder()
+if errors:
+    raise errors[0]
+created, = list(destination.iterdir())
+assert created == session.workspace
+assert (created / ".plc.json").is_file() and not (created / "main.py").exists()
+assert "standard-project" in (created / ".copier-answers.yml").read_text(encoding="utf-8")
+assert shutdown_cockpit(session.engine, session.bridge)
+"""
+
+
+def test_project_center_and_cli_share_readonly_specification_facts_and_downgrade(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    folder = tmp_path / "synthetic-project"
+    folder.mkdir()
+    (folder / ".copier-answers.yml").write_text(
+        "stack: python\nproject_id: SW-2099-543\nproject_name: Synthetic\nbusiness_line: SW\n", encoding="utf-8",
+    )
+    (folder / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    vault = tmp_path / "synthetic read-only source"
+    vault.mkdir()
+    registry: dict[str, dict[str, str]] = {}
+    for spec_id, domain, version in (("PY-901", "python", "2.3"), ("HAND-901", "handoff", "1.2"), ("PLC-901", "plc", "3.1")):
+        name = f"{spec_id}.md"
+        (vault / name).write_text(
+            f"---\nspec_id: {spec_id}\nversion: '{version}'\n---\nsynthetic private body\n", encoding="utf-8",
+        )
+        registry[spec_id] = {"domain": domain, "lifecycle": "active", "canonical_path": name, "version": version}
+    (vault / "spec_registry.json").write_text(json.dumps({"specs": registry}), encoding="utf-8")
+    script = tmp_path / "gui_spec_vault.py"
+    script.write_text(_GUI_SPEC_VAULT_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(folder), str(vault), *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(

@@ -215,7 +215,9 @@ def onboard(
             click.echo(f"拒绝：{error}", err=True)
         ctx.exit(1)
     if as_json:
-        click.echo(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+        click.echo(json.dumps({"ok": result["zero_orders"] is not None, **result}, ensure_ascii=False, indent=2))
+        if result["zero_orders"] is None:
+            ctx.exit(1)
         return
     project = result["project"]
     role = result["role"]
@@ -224,8 +226,22 @@ def onboard(
     click.echo(f"岗位角色：{role['role_id']}（依据：{role['selection_basis']}；执行栈参考：{role['stack_execution_role']}）")
     for check in result["checks"]:
         click.echo(f"  [{check['status']}] {check['label']}：{check['summary']}")
+    for spec in result["specifications"]["applicable"]:
+        click.echo(f"  {spec['spec_id']} {spec['version']} · {spec['status']}")
+    if result["specifications"]["missing"]:
+        click.echo("  缺项 " + "、".join(result["specifications"]["missing"]))
+    for mission in result["resume_pointers"]["missions"]:
+        click.echo(f"  原工单 {mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']} · {mission['resume_action']}")
+        if mission["checkpoint_id"]:
+            click.echo(f"  原 Run {mission['run_id']} · 断点 {mission['checkpoint_id']}")
+        for spec in mission["approved_specifications"]:
+            click.echo(f"  原卡规范 {spec['spec_id']} {spec['version']} · {mission['specification_verification']}")
+    for spec in result["handoff_specifications"]["applicable"]:
+        click.echo(f"  交接规范 {spec['spec_id']} {spec['version']} · {spec['status']}")
     if result["suggested_docs"]:
         click.echo("建议优先阅读：" + "、".join(result["suggested_docs"]))
+    if result["zero_orders"] is None:
+        ctx.exit(1)
 
 
 @agent_group.command("clarify")
@@ -251,6 +267,7 @@ def clarify(
         AgentOnboardError,
         AgentOnboardService,
     )
+    from auto_pm.application.core.project_specification import specification_summary
 
     root_ctx = ctx.find_root()
     app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
@@ -287,5 +304,11 @@ def clarify(
         click.echo(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
         return
     click.echo(f"阶段：{result['stage']}  下一步：{result['next_action']}")
+    specs = result["specifications"]
+    click.echo(specification_summary(specs))
+    for item in specs["applicable"]:
+        click.echo(f"  {item['spec_id']} {item['version']} · {item['status']}")
+    if specs["missing"]:
+        click.echo("  缺项 " + "、".join(specs["missing"]))
     for question in result["questions"]:
         click.echo(f"  - {question}")

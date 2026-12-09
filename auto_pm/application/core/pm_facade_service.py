@@ -60,17 +60,28 @@ from auto_pm.application.core.pm_intake_service import (
     PmIntakeError,
     PmIntakeService,
 )
+from auto_pm.application.core.project_specification import (
+    SpecificationReport,
+    inspect_project_specifications,
+    scope_spec_domains,
+)
 from auto_pm.application.core.work_registry_service import WorkRegistryError, WorkRegistryService
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
 from auto_pm.contracts.acceptance_command import shell_fragility_problem
-from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS, RunState, WorkItem, WorkState
+from auto_pm.contracts.continuity import (
+    DEFAULT_LEASE_SECONDS,
+    RunItem,
+    RunState,
+    WorkItem,
+    WorkState,
+)
 from auto_pm.contracts.continuity_resume import ContinuityResume, validate_query_resume
 from auto_pm.contracts.decision_package import DecisionPackageDTO
 from auto_pm.contracts.declared_dirty import declared_dirty_mismatch
-from auto_pm.contracts.execution_adapter import ForegroundExecutionReceipt
+from auto_pm.contracts.execution_adapter import ForegroundExecutionReceipt, WorktreeMode
 from auto_pm.contracts.intake import IntakeClassification, IntakeKind
 from auto_pm.contracts.mission import InternalRoutingPolicy, Mission, MissionState
 from auto_pm.contracts.plan_checklist import (
@@ -122,11 +133,18 @@ from auto_pm.domain.spec.core.vault import (
     validate_vault_document,
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
-from auto_pm.infrastructure.control_root_guard import clean_git_environment
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    authority_paths_covered,
+    clean_git_environment,
+    require_governed_worktree,
+)
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
     is_plain_personal_workspace,
     personal_state_root,
+    require_original_workstation,
 )
 from auto_pm.infrastructure.studio_guard import studio_action
 
@@ -157,6 +175,10 @@ def _same_path_set(left: Sequence[str], right: Sequence[str]) -> bool:
     """批准文件清单是集合语义：与书写顺序无关，但重复项也不能掩盖差异（TD-SW008-051）。"""
 
     return sorted(left) == sorted(right)
+
+
+def _studio_workspace_root(service: PmFacadeService) -> Path:
+    return service._workspace_root
 
 
 class PmFacadeService:
@@ -467,7 +489,7 @@ class PmFacadeService:
         except (ContinuityStoreError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def create_planning_scope_card(
         self,
         intent: PmIntent,
@@ -614,10 +636,17 @@ class PmFacadeService:
         )
 
         draft = self.create_planning_draft(intent)
+        spec_sources = self.bind_planning_draft_specs(intent)
+        content_hashes = self._desk_spec_hashes(execution_grant, spec_sources)
+        if not content_hashes:
+            try:
+                if resolve_spec_vault(self._workspace_root).bound:
+                    read_agent_spec_documents(self._workspace_root, spec_sources)
+            except SpecVaultError as error:
+                raise PmFacadeError("已绑定的范围规范来源或版本未核验，请先修复规范库或核对原草稿。") from error
         change_id = self.create_planning_draft_change(
             intent, classification=filing, intake_item_id=intake_item_id
         )
-        spec_sources = self.bind_planning_draft_specs(intent)
         try:
             card = PlanningScopeCard.from_draft(
                 draft,
@@ -626,7 +655,7 @@ class PmFacadeService:
                 risks=risks,
                 non_goals=non_goals,
                 spec_sources=spec_sources,
-                spec_content_sha256=self._desk_spec_hashes(execution_grant, spec_sources),
+                spec_content_sha256=content_hashes,
                 execution_grant=execution_grant,
             )
             return card, filing, intake_item_id
@@ -756,7 +785,7 @@ class PmFacadeService:
             except RuntimeError as error:
                 raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def approve_planning_scope_card(
         self,
         card: PlanningScopeCard,
@@ -1038,7 +1067,7 @@ class PmFacadeService:
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def submit_planning_scope_card(
         self,
         request_id: str,
@@ -1096,7 +1125,7 @@ class PmFacadeService:
             raise PmFacadeError("该范围卡已被新修订取代，请批准最新修订")
         self._require_card_checklist(submitted.card)
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def approve_pending_planning_scope_card(
         self,
         request_id: str,
@@ -1461,9 +1490,7 @@ class PmFacadeService:
             message=_VERIFIED_MESSAGE,
         ), protected_note
 
-    def _approved_acceptance_checks(self, mission: Mission) -> tuple[AcceptanceCheck, ...] | None:
-        """The acceptance commands the user approved with the plan; None for a mission approved without any."""
-
+    def _original_approval(self, mission: Mission) -> tuple[DecisionPackageDTO, str | None]:
         decision_id = mission.authority.decision_id
         try:
             plan_hash = self._store.approved_plan_hash_for_decision(decision_id)
@@ -1475,10 +1502,94 @@ class PmFacadeService:
             raise PmFacadeError("批准凭据与当前任务的工程或变更单不符")
         if decision.decision_conclusion not in {"approved", "conditionally_approved"}:
             raise PmFacadeError("批准凭据没有有效的批准结论")
-        approval = decision.metadata.get("planning_approval")
         if plan_hash is not None:
             if planning_source_fingerprint(decision, plan_hash) != mission.authority.audit.source_fingerprint:
                 raise PmFacadeError("批准凭据与创建任务时的原始记录不符，请恢复后重验")
+        return decision, plan_hash
+
+    def _handoff_approval(self, mission: Mission) -> tuple[PlanningScopeCard | None, str]:
+        decision, plan_hash = self._original_approval(mission)
+        authority = mission.authority
+        if not authority_paths_covered(authority.scope_paths, decision.approved_files):
+            raise PmFacadeError("工单范围超出原批准")
+        metadata = decision.metadata.get("planning_approval")
+        legacy = metadata is None or (isinstance(metadata, dict) and metadata.get("schema_version") == "planning-approval.v1"
+                                      and "execution_grant" not in metadata)
+        if legacy and not authority.routing.allowed_providers:
+            # Older Decisions can authorize a scope without a submitted checklist or a dispatch receipt.
+            return None, ""
+        if not isinstance(metadata, dict) or not plan_hash or metadata.get("plan_hash") != plan_hash:
+            raise PmFacadeError("原审批与范围绑定不符")
+        request = metadata.get("request_id")
+        if not isinstance(request, str) or self._store.resolve_planning_draft_mission_id(
+            request, decision.decision_id, decision.change_id, plan_hash,
+        ) != mission.mission_id:
+            raise PmFacadeError("原审批属于另一张工单")
+        if not authority.routing.allowed_providers:
+            return None, f"planning-execute:{request}:{plan_hash}"
+        card = self._store.get_submitted_planning_scope_card(request, plan_hash).card
+        self._validate_planning_decision(decision, card=card, approver=decision.approver,
+                                         approval_evidence_ref=metadata.get("approval_evidence_ref", ""))
+        grant = card.execution_grant
+        if (authority.scope_paths != card.scope_paths or authority.routing.allowed_providers != grant.allowed_providers
+                or authority.routing.required_worktree_mode != grant.required_worktree_mode
+                or authority.routing.declared_dirty_paths != grant.declared_dirty_paths
+                or authority.routing.prerequisite_work_ids != grant.prerequisite_work_ids):
+            raise PmFacadeError("工单与原范围卡不符")
+        return card, "desk:" + mission.mission_id
+
+    def _check_handoff_station(self, mission: Mission, run: RunItem, operation: str) -> None:
+        work = self._store.get_work(run.work_id)
+        if (work.work_id != mission.root_work_id or work.subject_project_id != mission.subject_project_id
+                or work.authorization_ref != mission.authority.decision_id
+                or not authority_paths_covered(run.owned_paths, work.scope_paths)
+                or not authority_paths_covered(work.scope_paths, mission.authority.scope_paths)):
+            raise PmFacadeError("原工位不属于这张工单")
+        intent = self._store.get_execution_intent(operation) if operation else None
+        receipt = intent.receipt if intent else None
+        path = Path(run.worktree_path)
+        if operation and receipt is None:
+            raise PmFacadeError("缺少原工位回执")
+        if receipt and (
+            receipt.mission_id != mission.mission_id or receipt.subject_project_id != mission.subject_project_id
+            or receipt.work_id != work.work_id or receipt.run_id != run.run_id
+            or receipt.owner_id != run.executor_id or receipt.git_head != run.git_head
+            or Path(receipt.worktree_path) != path
+        ):
+            raise PmFacadeError("工位回执与原 Run 不符")
+        isolated = mission.authority.routing.required_worktree_mode is WorktreeMode.ISOLATED
+        if not run.git_head:
+            raise PmFacadeError("原 Run 缺少 Git 基线")
+        if isolated and (path == self._workspace_root or (receipt and receipt.worktree_mode is not WorktreeMode.ISOLATED)):
+            raise PmFacadeError("原隔离工位缺失")
+        require_governed_worktree(
+            self._workspace_root, path, expected_head=run.git_head, allow_external_linked=True,
+            expected_branch=receipt.branch_name if receipt and receipt.branch_name else None,
+        )
+        if path != self._workspace_root:
+            require_original_workstation(path, run.created_at)
+
+    def handoff_evidence(self, mission: Mission, run: RunItem | None) -> tuple[PlanningScopeCard | None, str]:
+        """Inspect the original authorization and station independently; never materialize either."""
+        issues: list[str] = []
+        card = None
+        operation = "desk:" + mission.mission_id if mission.authority.routing.allowed_providers else ""
+        try:
+            card, operation = self._handoff_approval(mission)
+        except (PmFacadeError, ContinuityStoreError, DecisionError, OSError, ValueError):
+            issues.append("原审批或范围绑定无法核验")
+        if run is not None:
+            try:
+                self._check_handoff_station(mission, run, operation)
+            except (PmFacadeError, PersonalWorkspaceError, ControlRootGuardError, ContinuityStoreError, OSError, ValueError):
+                issues.append("原工位不存在或与原 Run 的 Git 身份不符")
+        return card, "；".join(issues)
+
+    def _approved_acceptance_checks(self, mission: Mission) -> tuple[AcceptanceCheck, ...] | None:
+        """The acceptance commands the user approved with the plan; None for a mission approved without any."""
+
+        decision, plan_hash = self._original_approval(mission)
+        approval = decision.metadata.get("planning_approval")
         if approval is None and plan_hash is None:
             return None  # a readable, non-planning legacy Decision
         if not isinstance(approval, dict):
@@ -1664,6 +1775,9 @@ class PmFacadeService:
         """Read the same effective specification revisions a scope card would bind, without creating it."""
         return self._effective_spec_sources(self._spec_domains(project_id))
 
+    def project_specification_status(self, project_id: str) -> SpecificationReport:
+        return inspect_project_specifications(self._workspace_root, self._spec_domains(project_id))
+
     def _spec_domains(self, project_id: str) -> frozenset[str]:
         """范围卡要挂哪几个领域的规范（TD-SW008-568）：Python 项目只挂 python，PLC 项目只挂 plc。
 
@@ -1675,7 +1789,7 @@ class PmFacadeService:
             ).subject.stack.lower()
         except WorkspaceContextError:
             stack = "unknown"
-        return frozenset({stack}) if stack in {"python", "plc"} else frozenset({"python", "plc"})
+        return scope_spec_domains(stack)
 
     def _effective_spec_sources(
         self, domains: frozenset[str] = frozenset({"python", "plc"})
@@ -1873,7 +1987,7 @@ class PmFacadeService:
         except (ContinuityQueryError, ValueError) as error:
             raise PmFacadeError(str(error)) from error
 
-    @studio_action(lambda self: self._workspace_root, PmFacadeError)
+    @studio_action(_studio_workspace_root, PmFacadeError)
     def accept(self, mission_id: str, *, approval_pin: str = "", approval_evidence_ref: str = "") -> PmConfirmationCard:
         """Record only the final user acceptance after verification has reached its gate.
 

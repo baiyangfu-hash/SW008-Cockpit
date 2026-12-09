@@ -25,6 +25,7 @@ ApplicationWindow {
     }
 
     readonly property bool canRegisterLocal: typeof localWorkspaceRegistration !== "undefined" && localWorkspaceRegistration.available
+    readonly property string currentProjectId: cockpitView.selectedProjectId || ""
 
     function selectRegisteredProject(projectId) {
         cockpitView.selectRegisteredProject(projectId)
@@ -97,8 +98,9 @@ ApplicationWindow {
                 }
             }
             Button {
+                objectName: "projectCenterButton"
                 visible: typeof personalWorkspacePicker !== "undefined"
-                text: "切换工程"
+                text: "工程中心"
                 Accessible.name: text
                 onClicked: personalWorkspacePicker.chooseWorkspace()
             }
