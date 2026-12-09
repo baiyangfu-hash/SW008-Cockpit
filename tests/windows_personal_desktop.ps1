@@ -81,6 +81,7 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
     $start.WorkingDirectory = $scratch
     $launcher = [Diagnostics.Process]::Start($start)
     $gui = $null
+    $picker = $null
     try {
         if (-not $Reopen) {
             $picker = Wait-Window $launcher @('工程中心', '选择工程')
@@ -162,6 +163,11 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         return $requestId
     } catch {
         if ($gui -and -not $gui.HasExited) { & $client $gui.Id capture (Join-Path $Evidence "failed-$stage") }
+        elseif ($NewProjectName -and $picker) {
+            "pickerPid=$($picker.Id) exited=$($picker.HasExited) launcherExited=$($launcher.HasExited)" |
+                Set-Content -LiteralPath (Join-Path $Evidence "failed-$stage-process.txt")
+            if (-not $picker.HasExited) { & $client $picker.Id capture-create (Join-Path $Evidence "failed-$stage") }
+        }
         throw
     } finally {
         if (-not $launcher.HasExited) { $launcher.Kill($true); $null = $launcher.WaitForExit(5000) }

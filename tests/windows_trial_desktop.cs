@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -18,6 +19,8 @@ internal static class TrialDesktop
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
 
     static AutomationElement[] Elements(AutomationElement root)
@@ -112,6 +115,172 @@ internal static class TrialDesktop
         else Click(handle, button);
     }
 
+    static string ValueMatches(AutomationElement element, string expected)
+    {
+        object pattern;
+        if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return "unavailable";
+        return ((ValuePattern)pattern).Current.Value == expected ? "yes" : "no";
+    }
+
+    // SendInput uses a union sized for both mouse and keyboard events on x64.
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+        public int x, y;
+        public uint data, flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct KeyboardInput {
+        public ushort key, scan;
+        public uint flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Explicit)] struct InputData {
+        [FieldOffset(0)] public MouseInput mouse;
+        [FieldOffset(0)] public KeyboardInput keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputData data; }
+    [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo {
+        public uint size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public Rect bounds;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flag);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    static void SendDesktopInput(Input input)
+    {
+        if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)
+            throw new Exception("Cannot send foreground input: " + Marshal.GetLastWin32Error());
+    }
+
+    static Point VisibleCenter(AutomationElement element)
+    {
+        var bounds = element.Current.BoundingRectangle;
+        if (bounds.IsEmpty || element.Current.IsOffscreen || !element.Current.IsEnabled)
+            throw new Exception("Picker control is unavailable: " + element.Current.Name);
+        return new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
+    }
+
+    static void RequirePickerTarget(Point point, uint pid)
+    {
+        uint hitOwner, foregroundOwner;
+        if (GetWindowThreadProcessId(WindowFromPoint(point), out hitOwner) == 0 || hitOwner != pid ||
+            GetWindowThreadProcessId(GetForegroundWindow(), out foregroundOwner) == 0 || foregroundOwner != pid)
+            throw new Exception("Picker is outside the foreground cockpit");
+    }
+
+    static void OpenPicker(AutomationElement stack, uint pid)
+    {
+        var point = VisibleCenter(stack);
+        RequirePickerTarget(point, pid);
+        // Absolute mouse coordinates use the full virtual desktop.
+        var mouse = new Input();
+        mouse.data.mouse.x = (int)Math.Round((point.X - GetSystemMetrics(76)) * 65535.0 / (GetSystemMetrics(78) - 1));
+        mouse.data.mouse.y = (int)Math.Round((point.Y - GetSystemMetrics(77)) * 65535.0 / (GetSystemMetrics(79) - 1));
+        mouse.data.mouse.flags = 0xC001; // MOVE | VIRTUALDESK | ABSOLUTE
+        SendDesktopInput(mouse);
+        Thread.Sleep(60);
+        RequirePickerTarget(point, pid);
+        mouse = new Input();
+        mouse.data.mouse.flags = 2; // LEFTDOWN
+        SendDesktopInput(mouse);
+        mouse.data.mouse.flags = 4; // LEFTUP
+        SendDesktopInput(mouse);
+        Thread.Sleep(180);
+    }
+
+    static void PopupKey(ushort key, uint pid, IntPtr dialog, IntPtr popup)
+    {
+        uint owner;
+        uint thread = GetWindowThreadProcessId(GetForegroundWindow(), out owner);
+        var gui = new GuiThreadInfo();
+        gui.size = (uint)Marshal.SizeOf(gui);
+        if (owner != pid || !GetGUIThreadInfo(thread, ref gui) || gui.focus == IntPtr.Zero)
+            throw new Exception("No native keyboard focus in the cockpit");
+        var focusRoot = GetAncestor(gui.focus, 2); // GA_ROOT
+        if (focusRoot != dialog && focusRoot != popup) throw new Exception("Focus left the picker");
+
+        var input = new Input();
+        input.type = 1; // INPUT_KEYBOARD
+        input.data.keyboard.key = key;
+        if (key == 0x24 || key == 0x28) input.data.keyboard.flags = 1; // Extended navigation key
+        SendDesktopInput(input);
+        input.data.keyboard.flags |= 2; // KEYUP
+        SendDesktopInput(input);
+    }
+
+    static bool VisibleSelection(AutomationElement stack, string expected)
+    {
+        var selected = Elements(stack).Where(item => item.Current.ControlType == ControlType.ListItem &&
+            !item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty &&
+            ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Current.IsSelected)
+            .Select(item => item.Current.Name).ToArray();
+        return selected.Length == 1 && selected[0] == expected;
+    }
+
+    static void WaitForPicker(Func<bool> condition, string failure)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(12);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) throw new Exception(failure);
+            Thread.Sleep(40);
+        }
+    }
+
+    static void ChoosePython(IntPtr dialog, AutomationElement stack, bool cancel)
+    {
+        uint pid = (uint)stack.Current.ProcessId;
+        OpenPicker(stack, pid);
+        var list = (ExpandCollapsePattern)stack.GetCurrentPattern(ExpandCollapsePattern.Pattern);
+        WaitForPicker(() => list.Current.ExpandCollapseState == ExpandCollapseState.Expanded, "List did not open");
+        var point = VisibleCenter(Named(stack, ControlType.ListItem, "Python"));
+        var popup = WindowFromPoint(point);
+        uint owner;
+        if (GetWindowThreadProcessId(popup, out owner) == 0 || owner != pid) throw new Exception("Unexpected popup owner");
+
+        PopupKey(0x24, pid, dialog, popup); // Home
+        WaitForPicker(() => VisibleSelection(stack, "选择工程类型…"), "Home did not highlight the placeholder");
+        PopupKey(0x28, pid, dialog, popup); // Down highlights without committing
+        WaitForPicker(() => VisibleSelection(stack, "Python"), "Down did not highlight Python");
+        PopupKey(cancel ? (ushort)0x1b : (ushort)0x0d, pid, dialog, popup);
+        WaitForPicker(() => list.Current.ExpandCollapseState == ExpandCollapseState.Collapsed, "List did not close");
+        Console.Error.WriteLine("Picker closed after {0}; Python value match={1}",
+            cancel ? "Esc" : "Enter", ValueMatches(stack, "Python"));
+    }
+
+    static string CreateStatus(AutomationElement dialog, string name, string directory)
+    {
+        var labels = Elements(dialog).Where(item => item.Current.ControlType == ControlType.Text)
+            .Select(item => item.Current.Name).ToArray();
+        if (labels.Any(label => label.Contains("请选择工程类型"))) return "missing-type";
+        if (labels.Any(label => label.Contains("请输入工程名称并选择已存在的存放目录"))) return "invalid-name-or-directory";
+        if (labels.Any(label => label.Contains("可用模板（需要"))) return "missing-template";
+        if (labels.Any(label => label.Contains("PLC 新建要求"))) return "plc-spec-required";
+        var prefix = Regex.Escape("模板 python-starter\n创建位置 " + Path.Combine(directory, "SW-"));
+        var preview = "^" + prefix + @"[0-9]{4}-[0-9]{3,}_" + Regex.Escape(name) + "$";
+        if (labels.Any(label => Regex.IsMatch(label.Replace("\r\n", "\n"), preview, RegexOptions.IgnoreCase)))
+            return "python-target-confirmed";
+        if (labels.Any(label => label.Contains("创建位置"))) return "wrong-preview";
+        return "unavailable";
+    }
+
+    static void ReportCreateState(AutomationElement dialog, AutomationElement stack, AutomationElement name,
+        AutomationElement directory, AutomationElement create, string expectedName, string expectedDirectory)
+    {
+        try
+        {
+            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonValueMatches={2}; nameMatches={3}; directoryMatches={4}; status={5}; processAlive={6}",
+                create.Current.IsEnabled, create.Current.BoundingRectangle.IsEmpty,
+                stack == null ? "unavailable" : ValueMatches(stack, "Python"),
+                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), CreateStatus(dialog, expectedName, expectedDirectory),
+                !Process.GetProcessById(dialog.Current.ProcessId).HasExited);
+        }
+        catch (Exception error) { Console.Error.WriteLine("Could not inspect the create form: " + error.GetType().Name); }
+    }
+
     static AutomationElement Dialog(int processId, params string[] titles)
     {
         var titleRules = titles.Select(title => (Condition)new PropertyCondition(AutomationElement.NameProperty, title)).ToArray();
@@ -192,15 +361,37 @@ internal static class TrialDesktop
                 Click(window, Named(root, "新建工程…", "新建 Python 工程…"));
                 var dialog = Dialog(int.Parse(args[0]), "新建工程", "新建 Python 工程");
                 var handle = (IntPtr)dialog.Current.NativeWindowHandle;
+                AutomationElement stack = null;
                 if (dialog.Current.Name == "新建工程")
                 {
-                    Named(dialog, ControlType.ComboBox, "工程类型").SetFocus();
-                    Key(handle, 0x28);
+                    stack = Named(dialog, ControlType.ComboBox, "工程类型");
                 }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
-                Type(handle, edits.Single(e => e.Current.Name == "工程名称"), args[3]);
-                Type(handle, edits.Single(e => e.Current.Name == "存放目录"), args[2]);
-                Click(handle, Named(dialog, "创建并打开"));
+                var name = edits.Single(e => e.Current.Name == "工程名称");
+                var directory = edits.Single(e => e.Current.Name == "存放目录");
+                Type(handle, name, args[3]);
+                Type(handle, directory, args[2]);
+                var create = Named(dialog, ControlType.Button, "创建并打开");
+                if (stack != null)
+                {
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (create.Current.IsEnabled || CreateStatus(dialog, args[3], args[2]) != "missing-type")
+                        throw new Exception("The untyped project form did not reject creation");
+                    ChoosePython(handle, stack, true);
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (create.Current.IsEnabled || ValueMatches(stack, "选择工程类型…") != "yes" ||
+                        CreateStatus(dialog, args[3], args[2]) != "missing-type")
+                        throw new Exception("Esc did not preserve the untyped form");
+
+                    ChoosePython(handle, stack, false);
+                    WaitForPicker(() => create.Current.IsEnabled && CreateStatus(dialog, args[3], args[2]) == "python-target-confirmed",
+                        "Python starter preview and create button did not become ready");
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (ValueMatches(stack, "Python") != "yes" || ValueMatches(name, args[3]) != "yes" ||
+                        ValueMatches(directory, args[2]) != "yes")
+                        throw new Exception("The Python create form was not ready to submit");
+                }
+                Click(handle, create);
             }
             else if (args[1] == "invalid-project")
             {
@@ -232,6 +423,28 @@ internal static class TrialDesktop
                 object invoke;
                 if (save.TryGetCurrentPattern(InvokePattern.Pattern, out invoke)) ((InvokePattern)invoke).Invoke();
                 else Click(window, save);
+            }
+            else if (args[1] == "capture-create")
+            {
+                // MainWindowHandle can still be the project center behind the modal.
+                var modal = FindWindow(null, "新建工程");
+                uint owner;
+                if (modal != IntPtr.Zero && GetWindowThreadProcessId(modal, out owner) != 0 && owner == (uint)int.Parse(args[0]))
+                {
+                    window = modal;
+                    root = AutomationElement.FromHandle(window);
+                }
+                Snapshot(window, args[2]);
+                File.WriteAllLines(args[2] + "-accessibility.txt", Elements(root).Select(item =>
+                {
+                    var detail = item.Current.ControlType.ProgrammaticName + " " + item.Current.Name;
+                    object pattern;
+                    if (item.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                        detail += " value=" + ((ValuePattern)pattern).Current.Value;
+                    if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+                        detail += " selected=" + ((SelectionItemPattern)pattern).Current.IsSelected;
+                    return detail;
+                }));
             }
             else if (args[1] == "capture")
             {
