@@ -112,6 +112,40 @@ internal static class TrialDesktop
         else Click(handle, button);
     }
 
+    static string ValueMatches(AutomationElement element, string expected)
+    {
+        object pattern;
+        if (!element.TryGetCurrentPattern(ValuePattern.Pattern, out pattern)) return "unavailable";
+        return ((ValuePattern)pattern).Current.Value == expected ? "yes" : "no";
+    }
+
+    static void ReportCreateState(AutomationElement dialog, AutomationElement stack, AutomationElement name,
+        AutomationElement directory, AutomationElement create, string expectedName, string expectedDirectory)
+    {
+        try
+        {
+            string python = "unavailable";
+            object pattern;
+            if (stack != null && stack.TryGetCurrentPattern(SelectionPattern.Pattern, out pattern))
+            {
+                var selected = ((SelectionPattern)pattern).Current.GetSelection();
+                if (selected.Length != 0) python = selected.Any(item => item.Current.Name == "Python") ? "yes" : "no";
+            }
+            var labels = Elements(dialog).Where(item => item.Current.ControlType == ControlType.Text)
+                .Select(item => item.Current.Name).ToArray();
+            string status = "unavailable";
+            if (labels.Any(label => label.Contains("请选择工程类型"))) status = "missing-type";
+            else if (labels.Any(label => label.Contains("请输入工程名称并选择已存在的存放目录"))) status = "invalid-name-or-directory";
+            else if (labels.Any(label => label.Contains("可用模板（需要"))) status = "missing-template";
+            else if (labels.Any(label => label.Contains("PLC 新建要求"))) status = "plc-spec-required";
+            else if (labels.Any(label => label.Contains("创建位置"))) status = "preview-visible";
+            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonSelected={2}; nameMatches={3}; directoryMatches={4}; status={5}",
+                create.Current.IsEnabled, create.Current.BoundingRectangle.IsEmpty, python,
+                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), status);
+        }
+        catch (Exception error) { Console.Error.WriteLine("Could not inspect the create form: " + error.GetType().Name); }
+    }
+
     static AutomationElement Dialog(int processId, params string[] titles)
     {
         var titleRules = titles.Select(title => (Condition)new PropertyCondition(AutomationElement.NameProperty, title)).ToArray();
@@ -192,15 +226,22 @@ internal static class TrialDesktop
                 Click(window, Named(root, "新建工程…", "新建 Python 工程…"));
                 var dialog = Dialog(int.Parse(args[0]), "新建工程", "新建 Python 工程");
                 var handle = (IntPtr)dialog.Current.NativeWindowHandle;
+                AutomationElement stack = null;
                 if (dialog.Current.Name == "新建工程")
                 {
-                    Named(dialog, ControlType.ComboBox, "工程类型").SetFocus();
+                    stack = Named(dialog, ControlType.ComboBox, "工程类型");
+                    stack.SetFocus();
                     Key(handle, 0x28);
                 }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
-                Type(handle, edits.Single(e => e.Current.Name == "工程名称"), args[3]);
-                Type(handle, edits.Single(e => e.Current.Name == "存放目录"), args[2]);
-                Click(handle, Named(dialog, "创建并打开"));
+                var name = edits.Single(e => e.Current.Name == "工程名称");
+                var directory = edits.Single(e => e.Current.Name == "存放目录");
+                Type(handle, name, args[3]);
+                Type(handle, directory, args[2]);
+                var create = Named(dialog, "创建并打开");
+                if (!create.Current.IsEnabled || create.Current.BoundingRectangle.IsEmpty)
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                Click(handle, create);
             }
             else if (args[1] == "invalid-project")
             {
