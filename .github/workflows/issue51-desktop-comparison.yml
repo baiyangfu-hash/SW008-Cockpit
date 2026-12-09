@@ -1,0 +1,64 @@
+name: Issue 51 frozen desktop input comparison
+on:
+  push:
+    branches: [diag/issue51-desktop-83f2b6c]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  compare:
+    if: github.event.created && github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      PRODUCT_COMMIT: 83f2b6cd0ccce752ae6d4c5603a1044408c1c54b
+      PYTHONUTF8: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prove foreground mouse and keyboard input in a separate harmless process
+        timeout-minutes: 1
+        run: ./diagnostics/issue51/preflight.ps1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 83f2b6cd0ccce752ae6d4c5603a1044408c1c54b
+          path: product
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Verify previous accepted wheel and freeze a single rebuild
+        id: build
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./diagnostics/issue51/build.ps1
+      - name: Archive the single diagnostic rebuild
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diagnostic-only-frozen-83f2b6c
+          path: ${{ runner.temp }}/kit/SW008-Cockpit-Windows-x64.zip
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+      - name: A - fixed driver selection
+        id: a
+        timeout-minutes: 4
+        continue-on-error: true
+        run: ./diagnostics/issue51/arm.ps1 A
+      - name: B - foreground mouse selection
+        id: b
+        if: steps.a.outcome == 'success' || steps.a.outcome == 'failure'
+        timeout-minutes: 4
+        run: ./diagnostics/issue51/arm.ps1 B
+      - name: Preserve synthetic observations
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: diagnostic-only-desktop-evidence
+          path: ${{ runner.temp }}/evidence/
+          retention-days: 3
+          if-no-files-found: error
