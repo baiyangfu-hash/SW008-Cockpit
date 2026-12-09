@@ -1073,6 +1073,57 @@ def _child_env(profile: Path) -> tuple[dict[str, str], bool]:
     return env, installed
 
 
+_GUI_DIALOG_DRIVER = r"""
+from contextlib import contextmanager
+from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+
+
+@contextmanager
+def expect_dialog(dialog_type, title, action):
+    app = QApplication.instance()
+
+    class Driver(QObject):
+        seen = False
+        failure = None
+
+        def eventFilter(self, widget, event):
+            if (not self.seen and event.type() == QEvent.Type.Show
+                    and isinstance(widget, dialog_type) and widget.windowTitle() == title):
+                self.seen = True
+                QTimer.singleShot(0, lambda: self.dispatch(widget))
+            return False
+
+        def dispatch(self, widget):
+            try:
+                action(widget)
+            except BaseException as error:
+                self.failure = error
+                widget.reject()
+
+    driver = Driver()
+    app.installEventFilter(driver)
+    try:
+        yield
+    finally:
+        app.removeEventFilter(driver)
+    if driver.failure is not None:
+        raise driver.failure
+    assert driver.seen, f"Expected {dialog_type.__name__} to show with title {title!r}"
+
+
+def answer_question(title, choice, trigger):
+    def click(dialog):
+        button = dialog.button(choice)
+        assert button is not None and button.isEnabled()
+        assert dialog.defaultButton() == dialog.button(QMessageBox.StandardButton.Cancel)
+        button.click()
+
+    with expect_dialog(QMessageBox, title, click):
+        trigger()
+"""
+
+
 _GUI_REBIND_SCRIPT = r"""
 import sys
 from pathlib import Path
@@ -1083,7 +1134,7 @@ if len(sys.argv) > 2:
     sys.path.insert(0, sys.argv[2])
 
 from PySide6.QtCore import QMetaObject, QTimer
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
+from PySide6.QtWidgets import QPushButton
 from auto_pm.infrastructure import personal_workspace
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.ui.personal_cockpit import PersonalCockpit
@@ -1111,47 +1162,28 @@ def exercise():
         else:
             raise AssertionError("Same-folder open skipped the identity check")
 
-        def click_confirmation(choice):
-            try:
-                confirmation = QApplication.activeModalWidget()
-                assert isinstance(confirmation, QMessageBox)
-                confirmation.button(choice).click()
-            except BaseException as error:
-                errors.append(error)
-                if confirmation is not None:
-                    confirmation.reject()
-
-        def recover(choice):
-            dialog = QApplication.activeModalWidget()
-            try:
-                assert isinstance(dialog, QDialog)
-                button = dialog.findChild(QPushButton, "recoverGitBinding")
-                assert button is not None
-                QTimer.singleShot(20, lambda: click_confirmation(choice))
-                button.click()
-                if choice == QMessageBox.StandardButton.Cancel:
-                    assert session.bridge is original_bridge
-                    assert not (slot / "managed-git").exists()
-                    dialog.reject()
-                else:
-                    assert session.bridge is not original_bridge
-                    assert personal_workspace.personal_state_root(project) == slot
-            except BaseException as error:
-                errors.append(error)
-                if dialog is not None:
-                    dialog.reject()
+        def recover(dialog, choice):
+            button = dialog.findChild(QPushButton, "recoverGitBinding")
+            assert button is not None
+            answer_question("确认恢复 Git 绑定", choice, button.click)
+            if choice == QMessageBox.StandardButton.Cancel:
+                assert session.bridge is original_bridge
+                assert not (slot / "managed-git").exists()
+                assert (project / ".git").is_dir()
+                dialog.reject()
+            else:
+                assert session.bridge is not original_bridge
+                assert personal_workspace.personal_state_root(project) == slot
 
         for choice in (QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes):
             window = session.engine.rootObjects()[0]
             from PySide6.QtCore import QObject
             button = window.findChild(QObject, "projectCenterButton")
             assert button is not None
-            QTimer.singleShot(50, lambda choice=choice: recover(choice))
-            assert QMetaObject.invokeMethod(button, "clicked")
-            while session._choosing and not errors:
-                app.processEvents()
-            if errors:
-                raise errors[0]
+            with expect_dialog(QDialog, "工程中心", lambda dialog: recover(dialog, choice)):
+                assert QMetaObject.invokeMethod(button, "clicked")
+                while session._choosing:
+                    app.processEvents()
         assert shutdown_cockpit(session.engine, session.bridge)
     except BaseException as error:
         errors.append(error)
@@ -1171,7 +1203,7 @@ def test_portable_project_center_confirms_or_cancels_git_recovery(
     folder = tmp_path / "合成便携恢复工程"
     folder.mkdir()
     script = tmp_path / "gui_git_rebind_probe.py"
-    script.write_text(_GUI_REBIND_SCRIPT, encoding="utf-8")
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_REBIND_SCRIPT, encoding="utf-8")
     env, installed = _child_env(isolated_profile)
     source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
     proc = subprocess.run(
