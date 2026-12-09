@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, QTimer, QUrl, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, QUrl, Slot
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import (
@@ -25,14 +25,34 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from auto_pm.application.core.local_project_registration import local_member_for_path
-from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.constants import get_template_name
+from auto_pm.application.core.local_project_registration import (
+    local_member_for_path,
+    preview_child_git_recovery,
+    recover_child_git,
+)
+from auto_pm.application.core.paths import (
+    project_folder_name,
+    read_workspace_preference,
+    resolve_project_destination,
+    write_workspace_preference,
+)
+from auto_pm.application.core.project_center import (
+    CenterProject,
+    center_projects,
+    detach_impact,
+    detach_project,
+    preview_takeover,
+)
 from auto_pm.application.core.project_git_conversion import (
-    preview_git_recovery,
-    recover_git_binding,
+    convert_git_binding,
+    preview_git_conversion,
 )
 from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
+from auto_pm.domain.plc.spec_snapshot import load_spec_registry
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
@@ -67,6 +87,17 @@ def _exec_picker(dialog: QDialog) -> bool:
         QCoreApplication.sendPostedEvents(dialog, QEvent.Type.DeferredDelete)
 
 
+def _confirmed(parent: QDialog, title: str, message: str) -> bool:
+    buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel
+    dialog = QMessageBox(QMessageBox.Icon.Question, title, message, buttons, parent)
+    dialog.setTextFormat(Qt.TextFormat.PlainText)
+    dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    try:
+        return dialog.exec() == QMessageBox.StandardButton.Yes
+    finally:
+        dialog.deleteLater()
+
+
 class PersonalCockpit(QObject):
     """Keep the previous window and selection until its replacement opens successfully."""
 
@@ -80,14 +111,17 @@ class PersonalCockpit(QObject):
         self.bridge: PmCockpitBridge | None = None
         self._choosing = False
 
-    def open_folder(self, folder: Path, *, restore: bool = False, reload: bool = False) -> None:
+    def open_folder(
+        self, folder: Path, *, restore: bool = False, reload: bool = False,
+        reattach: bool = False, selected_project_id: str = "",
+    ) -> None:
         if not folder.is_absolute() or not folder.is_dir():
             raise ValueError(f"请选择存在的工程目录：{folder}")
         example = folder == self.demo or (self.examples is not None and is_archived_example(folder, self.examples))
         if example:
             validate_example(folder)
         folder = folder.resolve()
-        project_id = ""
+        project_id = selected_project_id
         if not example:
             owner = enclosing_personal_workspace(folder)
             if owner is not None:
@@ -112,7 +146,7 @@ class PersonalCockpit(QObject):
                 if personal_state_root(folder) is None:
                     raise ValueError("请确认要打开的本地工程目录。")
             else:
-                register_personal_workspace(folder)
+                register_personal_workspace(folder, reattach=reattach)
 
         store = ContinuityStore(folder)
         try:
@@ -163,11 +197,18 @@ class PersonalCockpit(QObject):
             self._choosing = True
             QTimer.singleShot(0, self.choose_folder)
 
-    def _new_python_project(self, parent: QDialog, initial_parent: str) -> Path | None:
+    def _new_project(self, parent: QDialog, initial_parent: str) -> Path | None:
         dialog = QDialog(parent)
-        dialog.setWindowTitle("新建 Python 工程")
+        dialog.setWindowTitle("新建工程")
         dialog.setMinimumWidth(480)
         form = QFormLayout(dialog)
+        stack_picker = QComboBox()
+        stack_picker.setObjectName("newProjectType")
+        stack_picker.setAccessibleName("工程类型")
+        stack_picker.addItem("选择工程类型…", "")
+        stack_picker.addItem("Python", "python")
+        stack_picker.addItem("PLC", "plc")
+        form.addRow("工程类型", stack_picker)
         name = QLineEdit()
         name.setAccessibleName("工程名称")
         form.addRow("工程名称", name)
@@ -179,6 +220,7 @@ class PersonalCockpit(QObject):
         row.addWidget(browse)
         form.addRow("存放目录", row)
         message = QLabel()
+        message.setTextFormat(Qt.TextFormat.PlainText)
         message.setWordWrap(True)
         form.addRow(message)
         buttons = QHBoxLayout()
@@ -197,18 +239,50 @@ class PersonalCockpit(QObject):
             if chosen:
                 location.setText(chosen)
 
-        def create_project() -> None:
-            nonlocal created
+        def creation_inputs() -> tuple[Path, str, str, str, str, WorkbenchUseCases, str]:
             directory = Path(location.text().strip())
             project_name = name.text().strip()
+            stack = str(stack_picker.currentData() or "")
+            if not stack:
+                raise ValueError("请选择工程类型。")
             if not project_name or not directory.is_absolute() or not directory.is_dir():
-                message.setText("请输入工程名称并选择已存在的存放目录。")
-                return
+                raise ValueError("请输入工程名称并选择已存在的存放目录。")
+            template_service = make_template_service(str(directory))
+            available = template_service.list_templates() if template_service else []
+            template = get_template_name(stack, available=available)
+            if template not in available:
+                raise ValueError(f"当前没有 {stack_picker.currentText()} 可用模板（需要 {template}）。")
+            if stack == "plc" and not load_spec_registry(str(directory)):
+                raise ValueError(f"模板 {template}。PLC 新建要求可读且含版本的规范登记表。")
+            projects = ProjectService(str(directory))
+            business_line = "DJ" if stack == "plc" else "SW"
+            code = projects.generate_project_code(business_line)
+            destination = Path(resolve_project_destination(str(directory), stack, str(directory)))
+            target = destination / project_folder_name(code, project_name)
+            projects.check_project_destination(code, str(target))
+            return directory, project_name, stack, business_line, code, WorkbenchUseCases(
+                projects, template_service=template_service,
+            ), f"模板 {template}\n创建位置 {target}"
+
+        def show_preview() -> None:
             try:
-                projects = ProjectService(str(directory))
-                use_cases = WorkbenchUseCases(projects, template_service=make_template_service(str(directory)))
-                code = projects.generate_project_code("SW")
-                outcome = use_cases.create_project(code, project_name, "python", "", "SW", str(directory))
+                *_, preview = creation_inputs()
+            except (OSError, ValueError, RuntimeError) as error:
+                message.setText(str(error))
+                create.setEnabled(False)
+            else:
+                message.setText(preview)
+                create.setEnabled(True)
+
+        def create_project() -> None:
+            nonlocal created
+            try:
+                require_owner_session()
+                directory, project_name, stack, business_line, code, use_cases, preview = creation_inputs()
+                if message.text() != preview:
+                    show_preview()
+                    return
+                outcome = use_cases.create_project(code, project_name, stack, "", business_line, str(directory))
             except (OSError, ValueError, RuntimeError) as error:
                 message.setText(str(error))
                 return
@@ -219,7 +293,11 @@ class PersonalCockpit(QObject):
             dialog.accept()
 
         browse.clicked.connect(browse_parent)
+        stack_picker.currentIndexChanged.connect(show_preview)
+        name.textChanged.connect(show_preview)
+        location.textChanged.connect(show_preview)
         create.clicked.connect(create_project)
+        show_preview()
         name.setFocus()
         _exec_picker(dialog)
         return created
@@ -229,8 +307,29 @@ class PersonalCockpit(QObject):
         try:
             dialog = QDialog()
             dialog.setWindowTitle("工程中心")
-            dialog.setMinimumWidth(520)
+            dialog.setMinimumWidth(690)
             layout = QVBoxLayout(dialog)
+            picker = QComboBox()
+            picker.setObjectName("registeredProjects")
+            picker.setAccessibleName("已接管工程")
+            picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            picker.setMinimumContentsLength(44)
+            layout.addWidget(QLabel("已接管工程"))
+            layout.addWidget(picker)
+            detail = QLabel()
+            detail.setTextFormat(Qt.TextFormat.PlainText)
+            detail.setWordWrap(True)
+            detail.setObjectName("projectCenterDetail")
+            layout.addWidget(detail)
+            project_actions = QHBoxLayout()
+            switch = QPushButton("切换到所选工程")
+            switch.setObjectName("switchRegisteredProject")
+            detach = QPushButton("解除接管…")
+            detach.setObjectName("detachRegisteredProject")
+            project_actions.addWidget(switch)
+            project_actions.addWidget(detach)
+            project_actions.addStretch()
+            layout.addLayout(project_actions)
             path_label = QLabel("工程目录")
             layout.addWidget(path_label)
             row = QHBoxLayout()
@@ -252,7 +351,7 @@ class PersonalCockpit(QObject):
                     older = []
                     problem = f"{problem} 无法列出已有示例：{error}".strip()
                 if older:
-                    layout.addWidget(QLabel("已有版本的示例（选中后点“打开工程”）"))
+                    layout.addWidget(QLabel("已有版本的示例（选中后点“打开已有工程”）"))
                     chooser = QComboBox()
                     chooser.setAccessibleName("已有版本的示例")
                     chooser.addItem("选择已有示例…")
@@ -261,24 +360,83 @@ class PersonalCockpit(QObject):
                     chooser.activated.connect(lambda index: entry.setText(chooser.itemData(index) or ""))
                     layout.addWidget(chooser)
             status = QLabel(problem)
+            status.setObjectName("projectCenterStatus")
+            status.setTextFormat(Qt.TextFormat.PlainText)
             status.setWordWrap(True)
             layout.addWidget(status)
             actions = QHBoxLayout()
             demo = QPushButton("体验示例")
             actions.addWidget(demo)
-            create = QPushButton("新建 Python 工程…")
-            create.setObjectName("createPythonProject")
+            create = QPushButton("新建工程…")
+            create.setObjectName("createTypedProject")
             actions.addWidget(create)
-            recover = QPushButton("恢复 Git 绑定…")
+            recover = QPushButton("转为受管 Git 工程…")
             recover.setObjectName("recoverGitBinding")
             actions.addWidget(recover)
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
-            submit = QPushButton("打开工程")
+            submit = QPushButton("打开已有工程／接管…")
+            submit.setObjectName("takeOverExistingProject")
             submit.setDefault(True)
             actions.addWidget(submit)
             layout.addLayout(actions)
+
+            def selected() -> CenterProject | None:
+                return cast(CenterProject | None, picker.currentData())
+
+            def current_pid() -> str:
+                if self.engine is None:
+                    return ""
+                return str(self.engine.rootObjects()[0].property("currentProjectId") or "")
+
+            def refresh_projects() -> None:
+                picker.clear()
+                picker.addItem("选择已接管工程…", None)
+                current = current_pid()
+                for project in center_projects():
+                    active = project.root == self.workspace and project.project_id == current
+                    suffix = " · 当前" if active else ""
+                    picker.addItem(
+                        f"{project.project_id} · {project.folder} · {project.status}{suffix}", project,
+                    )
+                    if active or (project.folder == initial and picker.currentIndex() == 0):
+                        picker.setCurrentIndex(picker.count() - 1)
+
+            def project_selected() -> None:
+                project = selected()
+                active = project is not None and project.status == "已接管"
+                switch.setEnabled(active)
+                detach.setEnabled(bool(project and not project.team_project and project.status != "已解除接管"))
+                recover.setText("恢复子工程登记…" if project and project.status == "子登记不可用"
+                                else "转为受管 Git 工程…")
+                if project is None:
+                    detail.setText("选择已接管工程，或打开一个已有目录。")
+                    return
+                entry.setText(str(project.folder))
+                try:
+                    git_status = project.git_status
+                    approval = ApprovalProofService(project.root).cockpit_readiness() if active else None
+                    approval_status = {
+                        "PIN_REQUIRED": "批准口令已配置",
+                        "BLOCKED": "审批设置不可用",
+                        "LEGACY_CONFIRMATION": "批准口令未登记",
+                    }.get(approval.status, "审批设置未核验") if approval else "审批设置未核验"
+                    detail.setText(f"{git_status} · {approval_status}")
+                except (OSError, RuntimeError, ValueError):
+                    detail.setText("Git 或审批设置未核验。")
+
+            def switch_project() -> None:
+                project = selected()
+                if project is None or project.status != "已接管":
+                    return
+                try:
+                    self.open_folder(project.root if project.team_project else project.folder,
+                                     restore=True, selected_project_id=project.project_id)
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"切换失败：{error}")
+                    return
+                dialog.accept()
 
             def select_directory() -> None:
                 folder = QFileDialog.getExistingDirectory(dialog, "选择工程目录", entry.text())
@@ -291,7 +449,27 @@ class PersonalCockpit(QObject):
                         self.prepare_demo()
                         self.open_folder(self.demo)
                     else:
-                        self.open_folder(Path(entry.text()))
+                        selected_folder = Path(entry.text())
+                        if self.examples is not None and is_archived_example(selected_folder, self.examples):
+                            self.open_folder(selected_folder)
+                        else:
+                            require_owner_session()
+                            preview = preview_takeover(selected_folder)
+                            vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
+                                preview.vault_status, "规范库不可读",
+                            )
+                            identity = preview.detected_id or "未检测到工程内编号，将使用本机登记编号"
+                            records = "将核验原登记并恢复历史可见性。" if preview.resumes else "待只读体检核对交接记录。"
+                            if not _confirmed(
+                                dialog, "确认打开已有工程",
+                                f"{preview.name} · {preview.stack}\n{preview.folder}\n{identity}\n\n"
+                                f"{vault}。{records}\n"
+                                "在个人数据目录登记工程。工程文件、Git 和工单保持原样。",
+                            ):
+                                return
+                            if preview_takeover(selected_folder) != preview:
+                                raise ValueError("工程或规范来源在预览后改变，请重新预览。")
+                            self.open_folder(preview.folder, reattach=True)
                 except Exception as error:
                     status.setText(f"打开失败：{error}")
                     return
@@ -301,51 +479,104 @@ class PersonalCockpit(QObject):
                 parent = entry.text().strip()
                 if initial is not None and parent == str(initial):
                     parent = str(initial.parent)
-                created = self._new_python_project(dialog, parent)
+                created = self._new_project(dialog, parent)
                 if created is not None:
                     entry.setText(str(created))
-                    submit_folder()
+                    try:
+                        self.open_folder(created)
+                    except (OSError, RuntimeError, ValueError) as error:
+                        status.setText(f"工程已创建，窗口尚未打开：{error}")
+                        return
+                    dialog.accept()
 
             def recover_project() -> None:
+                project = selected()
                 try:
                     if self.bridge and self.bridge.pending_tasks():
                         raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
-                    plan = preview_git_recovery(Path(entry.text()))
+                    if project and project.status == "子登记不可用" and project.folder == Path(entry.text()):
+                        child = preview_child_git_recovery(project.root, project.project_id)
+                        if not _confirmed(
+                            dialog, "确认恢复子工程登记",
+                            f"{child.project_id}\n{child.folder}\n\n"
+                            "已核验原目录及编号。只更新原工作空间的子登记，保留原账本、Git 和工程文件。"
+                            "恢复后可在原工作空间只读续办，并重新复制 Agent 入门入口。",
+                        ):
+                            return
+                        recover_child_git(child)
+                        self.open_folder(child.folder, restore=True, reload=True, selected_project_id=child.project_id)
+                        dialog.accept()
+                        return
+                    plan = preview_git_conversion(Path(entry.text()))
                 except (OSError, RuntimeError, ValueError) as error:
                     status.setText(f"无法预览恢复：{error}")
                     return
-                answer = QMessageBox.question(
-                    dialog,
-                    "确认恢复 Git 绑定",
-                    f"工程 {plan.project_id}\n{plan.root}\n\n"
-                    "已核验原工程目录，检测到此目录内已有本地 Git。确认后仅在个人数据目录补记 Git 身份。"
-                    "保留原草稿、工单、断点、历史以及 Git 历史、配置、远端和钩子。\n\n"
-                    "取消会保留当前状态。若确认后中断，可在这里重新核验；恢复后请重新复制 Agent 入门入口。"
-                    "批准口令仍需本人另行配置。",
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                    QMessageBox.StandardButton.Cancel,
-                )
-                if answer != QMessageBox.StandardButton.Yes:
+                binding = plan.binding
+                action = {
+                    "initialize": "当前独立工程无 Git。将在工程根写入一个空的本地 .git，再更新个人绑定。",
+                    "bind": "当前工程已是独立 Git 根。只在原个人数据目录补记 Git 身份。",
+                    "recover": "已核验原工程目录，此处新增了本地 Git。只在原个人数据目录恢复绑定。",
+                }[plan.action]
+                if not _confirmed(
+                    dialog, "确认转为受管 Git 工程",
+                    f"工程 {binding.project_id}\n{binding.root}\n\n{action}\n"
+                    "保留原草稿、工单、断点、历史以及现有 Git 历史、配置、远端和钩子。\n\n"
+                    "取消会保留当前状态。若初始化后中断，可在这里续办绑定。"
+                    "转换后请重新复制 Agent 入门入口。基线提交和审批设置由本人另行准备。",
+                ):
                     return
                 try:
-                    recover_git_binding(plan)
+                    convert_git_binding(plan)
                 except (OSError, RuntimeError, ValueError) as error:
                     status.setText(f"恢复未能确认：{error}")
                     return
                 try:
-                    self.open_folder(plan.root, restore=True, reload=True)
+                    self.open_folder(binding.root, restore=True, reload=True)
                 except (OSError, RuntimeError, ValueError) as error:
                     status.setText(f"原绑定已恢复，窗口尚未打开。请重新打开本工程：{error}")
                     return
                 dialog.accept()
 
+            def detach_selected() -> None:
+                project = selected()
+                if project is None or project.team_project:
+                    return
+                if self.bridge and self.bridge.pending_tasks():
+                    status.setText("当前工程仍在处理任务，请稍后再解除接管。")
+                    return
+                if not _confirmed(
+                    dialog, "确认解除接管",
+                    f"{project.project_id}\n{project.folder}\n\n{detach_impact(project)}\n"
+                    "只解除本机驾驶舱关联，保留工程目录、Git、个人账本和历史。",
+                ):
+                    return
+                try:
+                    detach_project(project)
+                    if self.workspace == project.root and project.folder == project.root:
+                        if self.engine is not None and self.bridge is not None:
+                            shutdown_cockpit(self.engine, self.bridge)
+                        self.engine = self.bridge = self.workspace = None
+                        write_workspace_preference("")
+                    elif self.workspace == project.root:
+                        self.open_folder(project.root, restore=True, reload=True)
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"解除接管未能全部确认：{error}")
+                    return
+                refresh_projects()
+                status.setText("已解除接管，工程和历史已保留。")
+
+            picker.currentIndexChanged.connect(project_selected)
+            switch.clicked.connect(switch_project)
+            detach.clicked.connect(detach_selected)
             browse.clicked.connect(select_directory)
             create.clicked.connect(new_project)
             recover.clicked.connect(recover_project)
             submit.clicked.connect(lambda: submit_folder())
             demo.clicked.connect(lambda: submit_folder(True))
             cancel.clicked.connect(dialog.reject)
-            entry.setFocus()
+            refresh_projects()
+            project_selected()
+            picker.setFocus()
             return _exec_picker(dialog)
         finally:
             self._choosing = False

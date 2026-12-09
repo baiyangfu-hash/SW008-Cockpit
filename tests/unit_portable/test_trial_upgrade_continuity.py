@@ -127,15 +127,18 @@ def _choose_widgets(trials, monkeypatch):
     monkeypatch.setattr(cockpit, "open_folder", selected.append)
 
     def interact(dialog):
-        chooser = dialog.findChild(QComboBox)
+        chooser = next(
+            combo for combo in dialog.findChildren(QComboBox) if combo.accessibleName() == "已有版本的示例"
+        )
         entry = dialog.findChild(QLineEdit)
-        assert chooser.accessibleName() == "已有版本的示例"
         assert entry.text() == ""
         assert [chooser.itemData(i) for i in range(1, chooser.count())] == [str(folder) for folder in roots]
         chooser.setCurrentIndex(2)
         chooser.activated.emit(2)
         assert selected == [] and entry.text() == str(roots[1])
-        next(button for button in dialog.findChildren(QPushButton) if button.text() == "打开工程").click()
+        open_existing = dialog.findChild(QPushButton, "takeOverExistingProject")
+        assert open_existing is not None
+        open_existing.click()
         return dialog.result() == QDialog.DialogCode.Accepted
 
     monkeypatch.setattr(personal_cockpit, "_exec_picker", interact)
