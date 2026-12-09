@@ -338,6 +338,10 @@ class PmCockpitService:
         else:
             ws_status = ""
 
+        if mission.state in {MissionState.ACTIVE, MissionState.PARKED}:
+            _, issue = PmFacadeService(self._control_root, store=self._store).handoff_evidence(mission, latest_run)
+            if issue:
+                return issue, run_id, "", "", workstation_owner
         return ws_status, run_id, workstation_path, workstation_branch, workstation_owner
 
     def _board(

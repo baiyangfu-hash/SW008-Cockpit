@@ -194,6 +194,7 @@ def require_governed_worktree(
     worktree_path: str | Path,
     *,
     expected_head: str | None = None,
+    expected_branch: str | None = None,
     allow_external_linked: bool = False,
 ) -> Path:
     """Require the primary root or one governed linked worktree from the same repository."""
@@ -275,6 +276,9 @@ def require_governed_worktree(
             raise ControlRootGuardError("无法核实 Git 登记的 linked 工位") from error
     if expected_head is not None and head != expected_head:
         raise ControlRootGuardError("Run git_head 与受管 worktree 当前 HEAD 不一致")
+
+    if expected_branch and _git_output(candidate, "symbolic-ref", "HEAD") != "refs/heads/" + expected_branch:
+        raise ControlRootGuardError("Run 分支与原工位回执不一致")
 
     final_candidate = checked_location()
     if _canonical_key(final_candidate) != candidate_key or is_link_like(final_candidate / ".git"):

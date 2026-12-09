@@ -27,7 +27,6 @@ from auto_pm.application.core.worktree_policy_service import WorktreePolicyServi
 from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS
 from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.mission import MissionState
-from auto_pm.domain.change.decision_service import DecisionService
 from auto_pm.domain.spec.core.vault import read_agent_spec_documents
 from auto_pm.infrastructure import lease_wallet
 from auto_pm.infrastructure.control_root_guard import governed_worktree_snapshot
@@ -59,15 +58,8 @@ class AgentDeskService:
                 or mission.authority.scope_paths != card.scope_paths
                 or mission.authority.routing.declared_dirty_paths != grant.declared_dirty_paths):
             raise DeskAccessError("工单范围、申报清单或前置 Work 与批准版本不符")
-        decision = DecisionService(self.root, planning=True).get_decision(mission.authority.decision_id)
-        approval = decision.metadata.get("planning_approval") or {}
-        PmFacadeService._validate_planning_decision(
-            decision, card=card, approver=decision.approver, approval_evidence_ref=approval.get("approval_evidence_ref", ""),
-        )
         active = mission.state == MissionState.ACTIVE
         terminal_review = mission.state == MissionState.ACCEPTANCE_PENDING
-        validate_work_order(self.store, mission, work, actor, check_dependencies=action != "orient" and not terminal_review)
-        docs = read_agent_spec_documents(self.root, card.spec_sources, expected_sha256=card.spec_content_sha256)
         run_id = order_run_id(mission.mission_id)
         owner = "manual:" + actor
         operation = "desk:" + mission.mission_id
@@ -75,6 +67,13 @@ class AgentDeskService:
         run = runs[0] if runs else None
         if run and (run.run_id != run_id or run.executor_id != owner):
             raise DeskAccessError("该工单已由另一主办或另一运行持有")
+        facade = PmFacadeService(self.root, store=self.store)
+        station = run if active or mission.state == MissionState.PARKED else None
+        checked_card, issue = facade.handoff_evidence(mission, station)
+        if issue or checked_card != card:
+            raise DeskAccessError(issue or "原审批与当前工单不符")
+        validate_work_order(self.store, mission, work, actor, check_dependencies=action != "orient" and not terminal_review)
+        docs = read_agent_spec_documents(self.root, card.spec_sources, expected_sha256=card.spec_content_sha256)
         response: dict[str, Any] = {
             "schema_version": "agent-desk.v1", "project_id": project_id, "request_id": request_id,
             "plan_hash": card.plan_hash, "mission_id": mission.mission_id, "work_id": work.work_id,
@@ -124,6 +123,9 @@ class AgentDeskService:
                     raise DeskAccessError(f"获准范围与其他占位冲突：{other.card}")
             self._claim(mission, work, actor, secret, run_id, operation)
             run = self.store.get_run(run_id)
+            _, issue = facade.handoff_evidence(mission, run)
+            if issue:
+                raise DeskAccessError(issue)
         if run is None:
             raise DeskAccessError("请先领取工单")
         lease = self.store.get_lease(run_id)
