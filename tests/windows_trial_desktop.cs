@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Automation;
 
@@ -136,10 +137,25 @@ internal static class TrialDesktop
             processId != (uint)stack.Current.ProcessId)
             throw new Exception("The Python option is outside the cockpit window");
         Click(popup, choice);
-        if (ValueMatches(stack, "Python") != "yes") throw new Exception("The form did not select Python");
     }
 
-    static string CreateStatus(AutomationElement dialog)
+    static bool PythonRowSelected(AutomationElement stack)
+    {
+        // Inspect the visible list after the click without selecting another item.
+        var popup = (ExpandCollapsePattern)stack.GetCurrentPattern(ExpandCollapsePattern.Pattern);
+        popup.Expand();
+        Named(stack, ControlType.ListItem, "Python");
+        var selectedRows = Elements(stack).Where(item => item.Current.ControlType == ControlType.ListItem &&
+            !item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty &&
+            ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Current.IsSelected)
+            .Select(item => item.Current.Name).ToArray();
+        Console.WriteLine("Selected visible rows=[{0}]; combo ValuePattern match={1}",
+            string.Join(", ", selectedRows), ValueMatches(stack, "Python"));
+        popup.Collapse();
+        return selectedRows.Length == 1 && selectedRows[0] == "Python";
+    }
+
+    static string CreateStatus(AutomationElement dialog, string name, string directory)
     {
         var labels = Elements(dialog).Where(item => item.Current.ControlType == ControlType.Text)
             .Select(item => item.Current.Name).ToArray();
@@ -147,7 +163,11 @@ internal static class TrialDesktop
         if (labels.Any(label => label.Contains("请输入工程名称并选择已存在的存放目录"))) return "invalid-name-or-directory";
         if (labels.Any(label => label.Contains("可用模板（需要"))) return "missing-template";
         if (labels.Any(label => label.Contains("PLC 新建要求"))) return "plc-spec-required";
-        if (labels.Any(label => label.Contains("创建位置"))) return "preview-visible";
+        var prefix = Regex.Escape("模板 python-starter\n创建位置 " + Path.Combine(directory, "SW-"));
+        var preview = "^" + prefix + @"[0-9]{4}-[0-9]{3,}_" + Regex.Escape(name) + "$";
+        if (labels.Any(label => Regex.IsMatch(label.Replace("\r\n", "\n"), preview, RegexOptions.IgnoreCase)))
+            return "python-target-confirmed";
+        if (labels.Any(label => label.Contains("创建位置"))) return "wrong-preview";
         return "unavailable";
     }
 
@@ -156,10 +176,10 @@ internal static class TrialDesktop
     {
         try
         {
-            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonSelected={2}; nameMatches={3}; directoryMatches={4}; status={5}; processAlive={6}",
+            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonValueMatches={2}; nameMatches={3}; directoryMatches={4}; status={5}; processAlive={6}",
                 create.Current.IsEnabled, create.Current.BoundingRectangle.IsEmpty,
                 stack == null ? "unavailable" : ValueMatches(stack, "Python"),
-                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), CreateStatus(dialog),
+                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), CreateStatus(dialog, expectedName, expectedDirectory),
                 !Process.GetProcessById(dialog.Current.ProcessId).HasExited);
         }
         catch (Exception error) { Console.Error.WriteLine("Could not inspect the create form: " + error.GetType().Name); }
@@ -249,7 +269,6 @@ internal static class TrialDesktop
                 if (dialog.Current.Name == "新建工程")
                 {
                     stack = Named(dialog, ControlType.ComboBox, "工程类型");
-                    SelectPython(handle, stack);
                 }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
                 var name = edits.Single(e => e.Current.Name == "工程名称");
@@ -259,12 +278,18 @@ internal static class TrialDesktop
                 var create = Named(dialog, ControlType.Button, "创建并打开");
                 if (stack != null)
                 {
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (create.Current.IsEnabled || CreateStatus(dialog, args[3], args[2]) != "missing-type")
+                        throw new Exception("The untyped project form did not reject creation");
+                    SelectPython(handle, stack);
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    bool selected = PythonRowSelected(stack);
                     var deadline = DateTime.UtcNow.AddSeconds(12);
-                    while ((!create.Current.IsEnabled || CreateStatus(dialog) != "preview-visible") &&
+                    while ((!create.Current.IsEnabled || CreateStatus(dialog, args[3], args[2]) != "python-target-confirmed") &&
                            DateTime.UtcNow < deadline) Thread.Sleep(150);
                     ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
-                    if (ValueMatches(stack, "Python") != "yes" || ValueMatches(name, args[3]) != "yes" ||
-                        ValueMatches(directory, args[2]) != "yes" || CreateStatus(dialog) != "preview-visible")
+                    if (!selected || !create.Current.IsEnabled || ValueMatches(name, args[3]) != "yes" ||
+                        ValueMatches(directory, args[2]) != "yes" || CreateStatus(dialog, args[3], args[2]) != "python-target-confirmed")
                         throw new Exception("The Python create form was not ready to submit");
                 }
                 Click(handle, create);
@@ -299,6 +324,28 @@ internal static class TrialDesktop
                 object invoke;
                 if (save.TryGetCurrentPattern(InvokePattern.Pattern, out invoke)) ((InvokePattern)invoke).Invoke();
                 else Click(window, save);
+            }
+            else if (args[1] == "capture-create")
+            {
+                // MainWindowHandle can still be the project center behind the modal.
+                var modal = FindWindow(null, "新建工程");
+                uint owner;
+                if (modal != IntPtr.Zero && GetWindowThreadProcessId(modal, out owner) != 0 && owner == (uint)int.Parse(args[0]))
+                {
+                    window = modal;
+                    root = AutomationElement.FromHandle(window);
+                }
+                Snapshot(window, args[2]);
+                File.WriteAllLines(args[2] + "-accessibility.txt", Elements(root).Select(item =>
+                {
+                    var detail = item.Current.ControlType.ProgrammaticName + " " + item.Current.Name;
+                    object pattern;
+                    if (item.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+                        detail += " value=" + ((ValuePattern)pattern).Current.Value;
+                    if (item.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern))
+                        detail += " selected=" + ((SelectionItemPattern)pattern).Current.IsSelected;
+                    return detail;
+                }));
             }
             else if (args[1] == "capture")
             {
