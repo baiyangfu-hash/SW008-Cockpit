@@ -25,6 +25,7 @@ ApplicationWindow {
     }
 
     readonly property bool canRegisterLocal: typeof localWorkspaceRegistration !== "undefined" && localWorkspaceRegistration.available
+    readonly property string currentProjectId: cockpitView.selectedProjectId || ""
 
     function selectRegisteredProject(projectId) {
         cockpitView.selectRegisteredProject(projectId)

@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -32,6 +33,7 @@ class PersonalWorkspaceError(RuntimeError):
 
 
 _GIT_BINDING = Path("managed-git", "identity.json")
+_DETACHED = "detached"
 
 
 @dataclass(frozen=True)
@@ -87,7 +89,7 @@ def _file_identity(path: Path) -> str:
     return f"{metadata.st_dev}/{metadata.st_ino}/{birth}"
 
 
-def _checkout_identities(root: Path) -> tuple[str, str]:
+def checkout_identities(root: Path) -> tuple[str, str]:
     # A reclone can replace .git while preserving the outer directory, or replace both.
     root_identity = identity = _file_identity(root)
     marker = root / ".git"
@@ -99,7 +101,7 @@ def _checkout_identities(root: Path) -> tuple[str, str]:
 
 
 def checkout_identity(root: Path) -> str:
-    return _checkout_identities(root)[1]
+    return checkout_identities(root)[1]
 
 
 def personal_data_directory() -> Path:
@@ -161,7 +163,12 @@ def _read_binding(root: Path, bucket: Path, plain: str, current: str) -> Path | 
     original = bucket / plain[:24]
     direct = bucket / current[:24]
     if not os.path.lexists(original):
-        return _read_slot(direct, root, current) if os.path.lexists(direct) else None
+        if not os.path.lexists(direct):
+            return None
+        _read_slot(direct, root, current)
+        if rebound_git_identity(direct) not in ("", current):
+            raise PersonalWorkspaceError("受管 Git 身份已改变，原账本已保留。")
+        return direct
     _read_slot(original, root, plain)
     if os.path.lexists(original / _GIT_BINDING.parent):
         if (
@@ -191,7 +198,7 @@ def _managed_worktree_slot(path: Path, registry: Path) -> Path:
     return slot
 
 
-def personal_state_root(workspace_root: str | Path) -> Path | None:
+def personal_state_root(workspace_root: str | Path, *, include_detached: bool = False) -> Path | None:
     """Look up the current user's explicit binding; an ambiguous binding raises, never falls back."""
     try:
         root = Path(workspace_root).resolve()
@@ -201,9 +208,11 @@ def personal_state_root(workspace_root: str | Path) -> Path | None:
         if not os.path.lexists(bucket):
             return None
         _require_separate(root, bucket)
-        slot = _read_binding(root, bucket, *_checkout_identities(root))
+        slot = _read_binding(root, bucket, *checkout_identities(root))
         if slot is None:
             raise PersonalWorkspaceError("此位置的本地工程已更换。请重新选择工程；前一份工程的个人记录已保留。")
+        if not include_detached and os.path.lexists(slot / _DETACHED):
+            raise PersonalWorkspaceError("此工程已解除接管。请从工程中心确认重新接管；个人记录已保留。")
         return slot
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError(f"无法核实个人工作区：{error}") from error
@@ -214,7 +223,7 @@ def enclosing_personal_workspace(folder: Path) -> Path | None:
     return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
 
 
-def register_personal_workspace(workspace_root: str | Path) -> Path:
+def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = False) -> Path:
     """Bind an explicit selection. Concurrent openers publish one complete immutable identity."""
     try:
         root = Path(workspace_root).resolve(strict=True)
@@ -223,9 +232,15 @@ def register_personal_workspace(workspace_root: str | Path) -> Path:
         bucket = _path_bucket(root)
         _require_separate(root, bucket)
         require_no_legacy_ledger(root)
-        plain, identity = _checkout_identities(root)
+        plain, identity = checkout_identities(root)
         active = _read_binding(root, bucket, plain, identity)
         if active is not None:
+            detached = active / _DETACHED
+            if os.path.lexists(detached):
+                if not reattach:
+                    raise PersonalWorkspaceError("此工程已解除接管，请到工程中心确认重新接管。")
+                require_safe_workspace_path(active, detached, label="解除接管记录")
+                detached.unlink(missing_ok=True)
             return active
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
@@ -267,12 +282,14 @@ def preview_git_rebind(workspace_root: str | Path) -> GitRebindPlan:
         _require_separate(root, bucket)
         if has_git_boundary(root.parent):
             raise PersonalWorkspaceError("此工程位于另一个 Git 仓库内，请先核对原治理边界。")
-        plain, current = _checkout_identities(root)
+        plain, current = checkout_identities(root)
         original = bucket / plain[:24]
         if plain == current or not os.path.lexists(original):
             raise PersonalWorkspaceError("无法证明当前 Git 目录属于原无 Git 工程，原账本已保留。")
         require_control_root(root)
         _read_slot(original, root, plain)
+        if os.path.lexists(original / _DETACHED):
+            raise PersonalWorkspaceError("原工程已解除接管，请先核对原登记。")
         if current[:24] == plain[:24] or os.path.lexists(bucket / current[:24]):
             raise PersonalWorkspaceError("此位置已有另一份 Git 登记，请核对两份记录；原账本已保留。")
         if os.path.lexists(original / _GIT_BINDING.parent):
@@ -282,32 +299,46 @@ def preview_git_rebind(workspace_root: str | Path) -> GitRebindPlan:
         raise PersonalWorkspaceError(f"无法核验原工程及 Git 边界：{error}") from error
 
 
-def apply_git_rebind(plan: GitRebindPlan) -> Path:
+def apply_git_rebind(plan: GitRebindPlan, *, already_bound: bool = False) -> Path:
     """Publish only a binding. Retries accept the same result after an interruption."""
     try:
-        if preview_git_rebind(plan.root) != plan:
+        def verify_plan() -> None:
+            if already_bound:
+                root = require_control_root(plan.root)
+                if personal_state_root(root) == plan.slot and checkout_identity(root) == plan.git_identity:
+                    return
+            elif preview_git_rebind(plan.root) == plan:
+                return
             raise PersonalWorkspaceError("工程或 Git 身份在确认后改变，请重新预览。")
-        destination = plan.slot / _GIT_BINDING.parent
-        if not os.path.lexists(destination):
-            with tempfile.TemporaryDirectory(prefix=".rebind-", dir=plan.slot) as temporary:
-                staged = Path(temporary) / destination.name
-                staged.mkdir(mode=0o700)
-                with (staged / _GIT_BINDING.name).open("w", encoding="utf-8") as stream:
-                    json.dump({"schema": 1, "git_identity": plan.git_identity}, stream)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if preview_git_rebind(plan.root) != plan:
-                    raise PersonalWorkspaceError("工程或 Git 身份在确认后改变，请重新预览。")
-                try:
-                    staged.rename(destination)
-                except OSError:
-                    if not os.path.lexists(destination):
-                        raise
+
+        publish_git_binding(plan.slot, plan.git_identity, verify_plan)
         if personal_state_root(plan.root) != plan.slot:
             raise PersonalWorkspaceError("原工程已变化，请重新核对绑定状态。")
         return plan.slot
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError("Git 保持原样，绑定未能确认。请回工程中心重新预览后安全重试。") from error
+
+
+def publish_git_binding(slot: Path, identity: str, verify_plan: Callable[[], None]) -> None:
+    """Publish a complete identity once, keeping every file under the original binding."""
+    verify_plan()
+    destination = require_safe_workspace_path(slot, slot / _GIT_BINDING.parent, label="Git 绑定记录")
+    if not os.path.lexists(destination):
+        with tempfile.TemporaryDirectory(prefix=".rebind-", dir=slot) as temporary:
+            staged = Path(temporary) / destination.name
+            staged.mkdir(mode=0o700)
+            with (staged / _GIT_BINDING.name).open("w", encoding="utf-8") as stream:
+                json.dump({"schema": 1, "git_identity": identity}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            verify_plan()
+            try:
+                staged.rename(destination)
+            except OSError:
+                if not os.path.lexists(destination):
+                    raise
+    if rebound_git_identity(slot) != identity:
+        raise PersonalWorkspaceError("Git 绑定记录在确认后改变，原账本已保留。")
 
 
 def rebound_git_identity(slot: Path) -> str:
@@ -318,6 +349,44 @@ def rebound_git_identity(slot: Path) -> str:
     if not isinstance(identity, str) or len(identity) != 64:
         raise PersonalWorkspaceError("受管 Git 身份记录无效。")
     return identity
+
+
+def registered_personal_roots() -> tuple[tuple[Path, Path, str], ...]:
+    """List existing local bindings, including unavailable and detached entries."""
+    directory = personal_data_directory() / "personal-workspaces"
+    if not directory.is_dir():
+        return ()
+    rows = []
+    for slot in directory.glob("*/*"):
+        if len(slot.parent.name) != 24 or len(slot.name) != 24:
+            continue
+        try:
+            record = _identity_record(slot)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        checkout = record.get("checkout")
+        if not isinstance(checkout, str):
+            continue
+        root = Path(checkout)
+        if not root.is_absolute() or _path_bucket(root) != slot.parent:
+            continue
+        try:
+            if os.path.lexists(slot / _DETACHED):
+                status = "已解除接管"
+            else:
+                status = "已接管" if personal_state_root(root) == slot else "原绑定不可用"
+        except (OSError, ValueError, RuntimeError):
+            status = "原绑定不可用"
+        rows.append((root, slot, status))
+    return tuple(rows)
+
+
+def detach_personal_root(root: Path, slot: Path) -> None:
+    if slot.parent != _path_bucket(root) or _identity_record(slot).get("checkout") != os.path.normcase(str(root)):
+        raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
+    flag = require_safe_workspace_path(slot, slot / _DETACHED, label="解除接管记录")
+    with flag.open("xb"):
+        pass
 
 
 def private_checkout_root(path: Path) -> Path | None:

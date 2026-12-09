@@ -31,7 +31,11 @@ from pathlib import Path
 from typing import Any, Literal
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
-from auto_pm.application.core.local_project_registration import local_registration_evidence
+from auto_pm.application.core.local_project_registration import (
+    active_local_ids,
+    local_child_git_identity,
+    local_registration_evidence,
+)
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.role_pack_service import RolePackService
@@ -128,7 +132,9 @@ def _binding_identity(
     ]
     if slot is not None:
         parts.append(f"slot_root={os.path.normcase(str(slot.resolve()))}")
-        git_identity = rebound_git_identity(slot)
+        git_identity = (
+            rebound_git_identity(slot) if project_root == control_root else local_child_git_identity(slot, project_id)
+        )
         if git_identity:
             parts.append(f"managed_git={git_identity}")
     else:
@@ -215,12 +221,7 @@ class AgentOnboardService:
             raise AgentOnboardError(
                 "当前目录尚未在驾驶舱登记；请先在驾驶舱打开该工程目录，再由窗口复制项目入门入口。"
             )
-        local_dir = slot / "local-projects"
-        child_ids = (
-            sorted(entry.name for entry in local_dir.iterdir() if not entry.name.startswith("."))
-            if local_dir.is_dir()
-            else []
-        )
+        child_ids = active_local_ids(slot)
         if child_ids:
             raise AgentOnboardError(
                 f"当前个人工作空间下已登记多个本地项目（共 {len(child_ids) + 1} 项），"
@@ -727,14 +728,14 @@ class AgentOnboardService:
                 "控制根身份一致，无运行漂移。",
             )
 
-        has_git = (self._control_root / ".git").exists()
+        has_git = (project_root / ".git").exists()
         if has_git:
             add_check(
                 "git_isolation_readiness",
                 "本地 Git 与隔离工位条件",
                 str(self._control_root),
                 "pass",
-                "已检测到本地 Git。创建隔离工位仍需有效基线、审批设置和对应工单批准。",
+                "已检测到本地 Git。创建隔离工位仍需原控制根的有效基线、审批设置和对应工单批准。",
             )
         else:
             add_check(
@@ -925,6 +926,8 @@ class AgentOnboardService:
                 "control_root": str(self._control_root),
                 "binding_identity": identity,
                 "has_git": has_git,
+                "managed_git": bool(slot and rebound_git_identity(slot)),
+                "approval_readiness": proof.status,
             },
             "stage": stage,
             "next_action": next_action,

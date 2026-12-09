@@ -164,7 +164,7 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from PySide6.QtCore import QObject, QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QLineEdit, QPushButton
 from auto_pm.ui.personal_cockpit import PersonalCockpit
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.application.core.studio_state_service import studio_status
@@ -176,19 +176,20 @@ destination.mkdir()
 session = PersonalCockpit(base / "demo", lambda: None)
 def fill():
     dialog = app.activeModalWidget()
-    assert dialog.windowTitle() == "新建 Python 工程"
+    assert dialog.windowTitle() == "新建工程"
+    dialog.findChild(QComboBox, "newProjectType").setCurrentIndex(1)
     for field in dialog.findChildren(QLineEdit):
         field.setText("Greenhouse" if field.accessibleName() == "工程名称" else str(destination))
     next(b for b in dialog.findChildren(QPushButton) if b.text() == "创建并打开").click()
 def launch():
     chooser = app.activeModalWidget()
     QTimer.singleShot(100, fill)
-    chooser.findChild(QPushButton, "createPythonProject").click()
+    chooser.findChild(QPushButton, "createTypedProject").click()
 QTimer.singleShot(100, launch)
 assert session.choose_folder()
 window, = session.engine.rootObjects()
 assert window.isVisible() and window.title() == "我的驾驶舱"
-assert not any(w.title() in ("选择工程", "新建 Python 工程") for w in app.topLevelWindows())
+assert not any(w.title() in ("工程中心", "新建工程") for w in app.topLevelWindows())
 assert (session.workspace / "main.py").is_file()
 def item(name):
     return window.findChild(QObject, name)
@@ -222,13 +223,13 @@ prior = session.workspace
 def cancel_new():
     chooser = app.activeModalWidget()
     QTimer.singleShot(100, lambda: app.activeModalWidget().reject())
-    chooser.findChild(QPushButton, "createPythonProject").click()
+    chooser.findChild(QPushButton, "createTypedProject").click()
     assert app.activeModalWidget() == chooser
     chooser.reject()
 QTimer.singleShot(100, cancel_new)
 assert not session.choose_folder()
 assert session.workspace == prior and session.engine.rootObjects()[0] == window and window.isVisible()
-assert [w for w in app.topLevelWindows() if w.title() in ("选择工程", "新建 Python 工程")] == []
+assert [w for w in app.topLevelWindows() if w.title() in ("工程中心", "新建工程")] == []
 QTimer.singleShot(0, window.close)
 assert app.exec() == 0
 assert shutdown_cockpit(session.engine, session.bridge)

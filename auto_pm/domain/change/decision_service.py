@@ -150,7 +150,7 @@ class DecisionService:
             }
         }
 
-    @studio_action(lambda self: self.workspace_root, DecisionError)
+    @studio_action(lambda self: cast(DecisionService, self).workspace_root, DecisionError)
     def create_decision(
         self,
         change_id: str,
@@ -816,7 +816,7 @@ class DecisionService:
             try:
                 resolved = require_safe_workspace_path(
                     self.workspace_root,
-                    raw,
+                    self.workspace_root if raw == "." else raw,
                     label=f"Workspace Registry {label}",
                 )
             except ControlRootGuardError as error:

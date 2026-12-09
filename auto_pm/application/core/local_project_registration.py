@@ -6,18 +6,27 @@ import json
 import os
 import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.project_scanner import ProjectScanner, unfindable_project_folder
 from auto_pm.contracts.project_id import is_project_id
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping
-from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
+from auto_pm.domain.models import ProjectInfo
+from auto_pm.infrastructure.control_root_guard import (
+    require_control_root,
+    require_safe_workspace_path,
+)
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
+    checkout_identities,
     checkout_identity,
     has_git_boundary,
     personal_state_root,
+    publish_git_binding,
+    rebound_git_identity,
     register_personal_workspace,
     require_no_legacy_ledger,
 )
@@ -35,11 +44,17 @@ def local_registration_evidence(slot: Path, project_id: str) -> Path:
     return require_safe_workspace_path(slot, slot / "local-projects" / project_id / "registration.json", label="本地登记")
 
 
-def _folder(root: Path, selected: Path) -> Path:
+def _folder(root: Path, selected: Path, *, allow_child_git: bool = False) -> Path:
     target = require_safe_workspace_path(root, selected, label="登记工程目录")
     if not target.is_dir() or any(unfindable_project_folder(part) for part in target.relative_to(root).parts):
         raise PersonalWorkspaceError("请选择工作空间内已有的工程目录。")
-    if not local_registration_available(target):
+    if allow_child_git:
+        if has_git_boundary(target.parent) or any(
+            os.path.lexists(parent / REGISTRY) for parent in (target, *target.parents)
+        ):
+            raise PersonalWorkspaceError("子工程处于其他 Git 或团队治理边界内。")
+        require_control_root(target)
+    elif not local_registration_available(target):
         raise PersonalWorkspaceError("此目录属于 Git 或团队登记的工作空间，请从原治理工作空间打开。")
     for parent in (target, *target.parents):
         require_no_legacy_ledger(parent)
@@ -48,7 +63,7 @@ def _folder(root: Path, selected: Path) -> Path:
     return target
 
 
-def _registration(slot: Path, project_id: str) -> dict:
+def _registration(slot: Path, project_id: str) -> dict[str, Any]:
     record = local_registration_evidence(slot, project_id)
     if not record.exists():
         raise PersonalWorkspaceError(f"工作空间未登记工程 {project_id}。")
@@ -64,26 +79,82 @@ def _registration(slot: Path, project_id: str) -> dict:
     path = data.get("path")
     if not isinstance(path, str) or path in ("", ".") or Path(path).is_absolute() or ".." in Path(path).parts:
         raise PersonalWorkspaceError("本地登记路径无效。")
+    identity = data.get("identity")
+    if not isinstance(identity, str) or len(identity) != 64:
+        raise PersonalWorkspaceError("本地工程身份记录无效。")
     return data
 
 
-def _project_anchor(root: Path, project: Path):
+def _project_anchor(root: Path, project: Path) -> ProjectInfo | None:
     for anchor in (project / ".copier-answers.yml", project / ".plc.json", *project.glob("PM_SESSION_*.md")):
         require_safe_workspace_path(project, anchor, label="工程身份文件")
     return ProjectScanner(str(root)).try_identify_project(str(project))
 
 
-def read_local_project(root: Path, slot: Path, project_id: str) -> WorkspaceProjectMapping:
+def _detached_child(slot: Path, project_id: str) -> Path:
+    return local_registration_evidence(slot, project_id).with_name("detached")
+
+
+def read_local_project(
+    root: Path, slot: Path, project_id: str, *, include_detached: bool = False,
+) -> WorkspaceProjectMapping:
+    if not include_detached and os.path.lexists(_detached_child(slot, project_id)):
+        raise PersonalWorkspaceError("此子工程已解除接管，历史仍保存在原工作空间。")
     data = _registration(slot, project_id)
     path = data["path"]
-    project = _folder(root, root / path)
-    if data.get("identity") != checkout_identity(project):
+    git_identity = local_child_git_identity(slot, project_id)
+    project = _folder(root, root / path, allow_child_git=bool(git_identity))
+    plain, current = checkout_identities(project)
+    if data.get("identity") != (plain if git_identity else current) or (git_identity and git_identity != current):
         raise PersonalWorkspaceError("登记后的工程目录已被替换；已保留原记录。")
+    _check_anchor(root, project, project_id, data)
+    return WorkspaceProjectMapping(project_id=project_id, project_root=path, development_root=path)
+
+
+def _check_anchor(root: Path, project: Path, project_id: str, data: dict[str, Any]) -> None:
     known = _project_anchor(root, project)
     expected_id = known.project_id if known else f"LOCAL-{data['identity'][:16].upper()}"
     if project_id != expected_id or data.get("anchor_id") != (known.project_id if known else None):
         raise PersonalWorkspaceError("登记后的工程编号已改变；请核实原项目。")
-    return WorkspaceProjectMapping(project_id=project_id, project_root=path, development_root=path)
+
+
+def local_child_git_identity(slot: Path, project_id: str) -> str:
+    return rebound_git_identity(local_registration_evidence(slot, project_id).parent)
+
+
+@dataclass(frozen=True)
+class ChildGitRecovery:
+    root: Path
+    folder: Path
+    project_id: str
+    registration: Path
+    git_identity: str
+
+
+def preview_child_git_recovery(root: Path, project_id: str) -> ChildGitRecovery:
+    slot = personal_state_root(root)
+    if slot is None or os.path.lexists(_detached_child(slot, project_id)):
+        raise PersonalWorkspaceError("找不到仍在接管的原子工程登记。")
+    data = _registration(slot, project_id)
+    folder = _folder(root, root / data["path"], allow_child_git=True)
+    plain, current = checkout_identities(folder)
+    recorded_git = local_child_git_identity(slot, project_id)
+    if plain == current or data["identity"] != plain or recorded_git not in ("", current):
+        raise PersonalWorkspaceError("无法证明当前 Git 子目录是原工程，原账本已保留。")
+    _check_anchor(root, folder, project_id, data)
+    return ChildGitRecovery(root, folder, project_id, local_registration_evidence(slot, project_id).parent, current)
+
+
+def recover_child_git(plan: ChildGitRecovery) -> None:
+    from auto_pm.application.core.studio_state_service import require_owner_session
+
+    require_owner_session()
+
+    def verify() -> None:
+        if preview_child_git_recovery(plan.root, plan.project_id) != plan:
+            raise PersonalWorkspaceError("子工程在确认后改变，请重新预览原登记。")
+
+    publish_git_binding(plan.registration, plan.git_identity, verify)
 
 
 def _local_ids(slot: Path) -> tuple[str, ...]:
@@ -93,9 +164,41 @@ def _local_ids(slot: Path) -> tuple[str, ...]:
     return tuple(sorted(entry.name for entry in directory.iterdir() if not entry.name.startswith(".")))
 
 
+def active_local_ids(slot: Path) -> tuple[str, ...]:
+    return tuple(pid for pid in _local_ids(slot) if not os.path.lexists(_detached_child(slot, pid)))
+
+
+def registered_local_children(root: Path, slot: Path) -> tuple[tuple[str, Path, str], ...]:
+    rows = []
+    for pid in _local_ids(slot):
+        try:
+            project = root / _registration(slot, pid)["path"]
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if os.path.lexists(_detached_child(slot, pid)):
+            status = "已解除接管"
+        else:
+            try:
+                read_local_project(root, slot, pid)
+            except (OSError, RuntimeError, ValueError):
+                status = "子登记不可用"
+            else:
+                status = "已接管"
+        rows.append((pid, project, status))
+    return tuple(rows)
+
+
+def detach_local_child(slot: Path, project_id: str, relative: Path) -> None:
+    if Path(_registration(slot, project_id)["path"]) != relative:
+        raise PersonalWorkspaceError("子工程登记已变化，请重新打开工程中心。")
+    flag = require_safe_workspace_path(slot, _detached_child(slot, project_id), label="解除子工程登记")
+    with flag.open("xb"):
+        pass
+
+
 def local_member_for_path(root: Path, slot: Path, folder: Path) -> WorkspaceProjectMapping | None:
     """Use only a stored path to find a candidate; verify its current filesystem identity before use."""
-    for project_id in _local_ids(slot):
+    for project_id in active_local_ids(slot):
         path = root / _registration(slot, project_id)["path"]
         if folder.is_relative_to(path):
             return read_local_project(root, slot, project_id)
@@ -104,7 +207,7 @@ def local_member_for_path(root: Path, slot: Path, folder: Path) -> WorkspaceProj
 
 def local_children(root: Path, slot: Path, notices: list[str] | None = None) -> tuple[WorkspaceProjectMapping, ...]:
     mappings = []
-    for project_id in _local_ids(slot):
+    for project_id in active_local_ids(slot):
         try:
             mappings.append(read_local_project(root, slot, project_id))
         except (OSError, RuntimeError, ValueError) as error:
