@@ -122,37 +122,133 @@ internal static class TrialDesktop
         return ((ValuePattern)pattern).Current.Value == expected ? "yes" : "no";
     }
 
-    static void SelectPython(IntPtr handle, AutomationElement stack)
+    // SendInput uses a union sized for both mouse and keyboard events on x64.
+    [StructLayout(LayoutKind.Sequential)] struct MouseInput {
+        public int x, y;
+        public uint data, flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct KeyboardInput {
+        public ushort key, scan;
+        public uint flags, time;
+        public UIntPtr extra;
+    }
+    [StructLayout(LayoutKind.Explicit)] struct InputData {
+        [FieldOffset(0)] public MouseInput mouse;
+        [FieldOffset(0)] public KeyboardInput keyboard;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Input { public uint type; public InputData data; }
+    [StructLayout(LayoutKind.Sequential)] struct GuiThreadInfo {
+        public uint size, flags;
+        public IntPtr active, focus, capture, menu, move, caret;
+        public Rect bounds;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flag);
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint count, Input[] inputs, int size);
+
+    static void SendDesktopInput(Input input)
     {
-        // The Qt combo's accessible focus action does not give it keyboard focus.
-        // Click the actual popup row, posting to the popup's native window.
-        Click(handle, stack);
-        var choice = Named(stack, ControlType.ListItem, "Python");
-        var bounds = choice.Current.BoundingRectangle;
-        if (bounds.IsEmpty) throw new Exception("The Python option is not visible");
-        var point = new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
-        IntPtr popup = WindowFromPoint(point);
-        uint processId;
-        if (popup == IntPtr.Zero || GetWindowThreadProcessId(popup, out processId) == 0 ||
-            processId != (uint)stack.Current.ProcessId)
-            throw new Exception("The Python option is outside the cockpit window");
-        Click(popup, choice);
+        if (SendInput(1, new[] { input }, Marshal.SizeOf(typeof(Input))) != 1)
+            throw new Exception("Cannot send foreground input: " + Marshal.GetLastWin32Error());
     }
 
-    static bool PythonRowSelected(AutomationElement stack)
+    static Point VisibleCenter(AutomationElement element)
     {
-        // Inspect the visible list after the click without selecting another item.
-        var popup = (ExpandCollapsePattern)stack.GetCurrentPattern(ExpandCollapsePattern.Pattern);
-        popup.Expand();
-        Named(stack, ControlType.ListItem, "Python");
-        var selectedRows = Elements(stack).Where(item => item.Current.ControlType == ControlType.ListItem &&
+        var bounds = element.Current.BoundingRectangle;
+        if (bounds.IsEmpty || element.Current.IsOffscreen || !element.Current.IsEnabled)
+            throw new Exception("Picker control is unavailable: " + element.Current.Name);
+        return new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
+    }
+
+    static void RequirePickerTarget(Point point, uint pid)
+    {
+        uint hitOwner, foregroundOwner;
+        if (GetWindowThreadProcessId(WindowFromPoint(point), out hitOwner) == 0 || hitOwner != pid ||
+            GetWindowThreadProcessId(GetForegroundWindow(), out foregroundOwner) == 0 || foregroundOwner != pid)
+            throw new Exception("Picker is outside the foreground cockpit");
+    }
+
+    static void OpenPicker(AutomationElement stack, uint pid)
+    {
+        var point = VisibleCenter(stack);
+        RequirePickerTarget(point, pid);
+        // Absolute mouse coordinates use the full virtual desktop.
+        var mouse = new Input();
+        mouse.data.mouse.x = (int)Math.Round((point.X - GetSystemMetrics(76)) * 65535.0 / (GetSystemMetrics(78) - 1));
+        mouse.data.mouse.y = (int)Math.Round((point.Y - GetSystemMetrics(77)) * 65535.0 / (GetSystemMetrics(79) - 1));
+        mouse.data.mouse.flags = 0xC001; // MOVE | VIRTUALDESK | ABSOLUTE
+        SendDesktopInput(mouse);
+        Thread.Sleep(60);
+        RequirePickerTarget(point, pid);
+        mouse = new Input();
+        mouse.data.mouse.flags = 2; // LEFTDOWN
+        SendDesktopInput(mouse);
+        mouse.data.mouse.flags = 4; // LEFTUP
+        SendDesktopInput(mouse);
+        Thread.Sleep(180);
+    }
+
+    static void PopupKey(ushort key, uint pid, IntPtr dialog, IntPtr popup)
+    {
+        uint owner;
+        uint thread = GetWindowThreadProcessId(GetForegroundWindow(), out owner);
+        var gui = new GuiThreadInfo();
+        gui.size = (uint)Marshal.SizeOf(gui);
+        if (owner != pid || !GetGUIThreadInfo(thread, ref gui) || gui.focus == IntPtr.Zero)
+            throw new Exception("No native keyboard focus in the cockpit");
+        var focusRoot = GetAncestor(gui.focus, 2); // GA_ROOT
+        if (focusRoot != dialog && focusRoot != popup) throw new Exception("Focus left the picker");
+
+        var input = new Input();
+        input.type = 1; // INPUT_KEYBOARD
+        input.data.keyboard.key = key;
+        if (key == 0x24 || key == 0x28) input.data.keyboard.flags = 1; // Extended navigation key
+        SendDesktopInput(input);
+        input.data.keyboard.flags |= 2; // KEYUP
+        SendDesktopInput(input);
+    }
+
+    static bool VisibleSelection(AutomationElement stack, string expected)
+    {
+        var selected = Elements(stack).Where(item => item.Current.ControlType == ControlType.ListItem &&
             !item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty &&
             ((SelectionItemPattern)item.GetCurrentPattern(SelectionItemPattern.Pattern)).Current.IsSelected)
             .Select(item => item.Current.Name).ToArray();
-        Console.WriteLine("Selected visible rows=[{0}]; combo ValuePattern match={1}",
-            string.Join(", ", selectedRows), ValueMatches(stack, "Python"));
-        popup.Collapse();
-        return selectedRows.Length == 1 && selectedRows[0] == "Python";
+        return selected.Length == 1 && selected[0] == expected;
+    }
+
+    static void WaitForPicker(Func<bool> condition, string failure)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(12);
+        while (!condition())
+        {
+            if (DateTime.UtcNow >= deadline) throw new Exception(failure);
+            Thread.Sleep(40);
+        }
+    }
+
+    static void ChoosePython(IntPtr dialog, AutomationElement stack, bool cancel)
+    {
+        uint pid = (uint)stack.Current.ProcessId;
+        OpenPicker(stack, pid);
+        var list = (ExpandCollapsePattern)stack.GetCurrentPattern(ExpandCollapsePattern.Pattern);
+        WaitForPicker(() => list.Current.ExpandCollapseState == ExpandCollapseState.Expanded, "List did not open");
+        var point = VisibleCenter(Named(stack, ControlType.ListItem, "Python"));
+        var popup = WindowFromPoint(point);
+        uint owner;
+        if (GetWindowThreadProcessId(popup, out owner) == 0 || owner != pid) throw new Exception("Unexpected popup owner");
+
+        PopupKey(0x24, pid, dialog, popup); // Home
+        WaitForPicker(() => VisibleSelection(stack, "选择工程类型…"), "Home did not highlight the placeholder");
+        PopupKey(0x28, pid, dialog, popup); // Down highlights without committing
+        WaitForPicker(() => VisibleSelection(stack, "Python"), "Down did not highlight Python");
+        PopupKey(cancel ? (ushort)0x1b : (ushort)0x0d, pid, dialog, popup);
+        WaitForPicker(() => list.Current.ExpandCollapseState == ExpandCollapseState.Collapsed, "List did not close");
+        Console.Error.WriteLine("Picker closed after {0}; Python value match={1}",
+            cancel ? "Esc" : "Enter", ValueMatches(stack, "Python"));
     }
 
     static string CreateStatus(AutomationElement dialog, string name, string directory)
@@ -281,15 +377,18 @@ internal static class TrialDesktop
                     ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
                     if (create.Current.IsEnabled || CreateStatus(dialog, args[3], args[2]) != "missing-type")
                         throw new Exception("The untyped project form did not reject creation");
-                    SelectPython(handle, stack);
+                    ChoosePython(handle, stack, true);
                     ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
-                    bool selected = PythonRowSelected(stack);
-                    var deadline = DateTime.UtcNow.AddSeconds(12);
-                    while ((!create.Current.IsEnabled || CreateStatus(dialog, args[3], args[2]) != "python-target-confirmed") &&
-                           DateTime.UtcNow < deadline) Thread.Sleep(150);
+                    if (create.Current.IsEnabled || ValueMatches(stack, "选择工程类型…") != "yes" ||
+                        CreateStatus(dialog, args[3], args[2]) != "missing-type")
+                        throw new Exception("Esc did not preserve the untyped form");
+
+                    ChoosePython(handle, stack, false);
+                    WaitForPicker(() => create.Current.IsEnabled && CreateStatus(dialog, args[3], args[2]) == "python-target-confirmed",
+                        "Python starter preview and create button did not become ready");
                     ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
-                    if (!selected || !create.Current.IsEnabled || ValueMatches(name, args[3]) != "yes" ||
-                        ValueMatches(directory, args[2]) != "yes" || CreateStatus(dialog, args[3], args[2]) != "python-target-confirmed")
+                    if (ValueMatches(stack, "Python") != "yes" || ValueMatches(name, args[3]) != "yes" ||
+                        ValueMatches(directory, args[2]) != "yes")
                         throw new Exception("The Python create form was not ready to submit");
                 }
                 Click(handle, create);
