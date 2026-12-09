@@ -1,9 +1,7 @@
 """Freeze, run and reconcile the installed wheel's Windows project protection tests."""
-from datetime import datetime
 import hashlib
 import json
 import os
-from pathlib import Path
 import platform
 import runpy
 import shutil
@@ -11,6 +9,8 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2]
 GROUPS = ("workspace", "workflow")
