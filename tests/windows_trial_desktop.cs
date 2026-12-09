@@ -18,6 +18,8 @@ internal static class TrialDesktop
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
 
     static AutomationElement[] Elements(AutomationElement root)
@@ -119,29 +121,46 @@ internal static class TrialDesktop
         return ((ValuePattern)pattern).Current.Value == expected ? "yes" : "no";
     }
 
+    static void SelectPython(IntPtr handle, AutomationElement stack)
+    {
+        // The Qt combo's accessible focus action does not give it keyboard focus.
+        // Click the actual popup row, posting to the popup's native window.
+        Click(handle, stack);
+        var choice = Named(stack, ControlType.ListItem, "Python");
+        var bounds = choice.Current.BoundingRectangle;
+        if (bounds.IsEmpty) throw new Exception("The Python option is not visible");
+        var point = new Point((int)(bounds.X + bounds.Width / 2), (int)(bounds.Y + bounds.Height / 2));
+        IntPtr popup = WindowFromPoint(point);
+        uint processId;
+        if (popup == IntPtr.Zero || GetWindowThreadProcessId(popup, out processId) == 0 ||
+            processId != (uint)stack.Current.ProcessId)
+            throw new Exception("The Python option is outside the cockpit window");
+        Click(popup, choice);
+        if (ValueMatches(stack, "Python") != "yes") throw new Exception("The form did not select Python");
+    }
+
+    static string CreateStatus(AutomationElement dialog)
+    {
+        var labels = Elements(dialog).Where(item => item.Current.ControlType == ControlType.Text)
+            .Select(item => item.Current.Name).ToArray();
+        if (labels.Any(label => label.Contains("请选择工程类型"))) return "missing-type";
+        if (labels.Any(label => label.Contains("请输入工程名称并选择已存在的存放目录"))) return "invalid-name-or-directory";
+        if (labels.Any(label => label.Contains("可用模板（需要"))) return "missing-template";
+        if (labels.Any(label => label.Contains("PLC 新建要求"))) return "plc-spec-required";
+        if (labels.Any(label => label.Contains("创建位置"))) return "preview-visible";
+        return "unavailable";
+    }
+
     static void ReportCreateState(AutomationElement dialog, AutomationElement stack, AutomationElement name,
         AutomationElement directory, AutomationElement create, string expectedName, string expectedDirectory)
     {
         try
         {
-            string python = "unavailable";
-            object pattern;
-            if (stack != null && stack.TryGetCurrentPattern(SelectionPattern.Pattern, out pattern))
-            {
-                var selected = ((SelectionPattern)pattern).Current.GetSelection();
-                if (selected.Length != 0) python = selected.Any(item => item.Current.Name == "Python") ? "yes" : "no";
-            }
-            var labels = Elements(dialog).Where(item => item.Current.ControlType == ControlType.Text)
-                .Select(item => item.Current.Name).ToArray();
-            string status = "unavailable";
-            if (labels.Any(label => label.Contains("请选择工程类型"))) status = "missing-type";
-            else if (labels.Any(label => label.Contains("请输入工程名称并选择已存在的存放目录"))) status = "invalid-name-or-directory";
-            else if (labels.Any(label => label.Contains("可用模板（需要"))) status = "missing-template";
-            else if (labels.Any(label => label.Contains("PLC 新建要求"))) status = "plc-spec-required";
-            else if (labels.Any(label => label.Contains("创建位置"))) status = "preview-visible";
-            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonSelected={2}; nameMatches={3}; directoryMatches={4}; status={5}",
-                create.Current.IsEnabled, create.Current.BoundingRectangle.IsEmpty, python,
-                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), status);
+            Console.Error.WriteLine("Create form: enabled={0}; boundsEmpty={1}; pythonSelected={2}; nameMatches={3}; directoryMatches={4}; status={5}; processAlive={6}",
+                create.Current.IsEnabled, create.Current.BoundingRectangle.IsEmpty,
+                stack == null ? "unavailable" : ValueMatches(stack, "Python"),
+                ValueMatches(name, expectedName), ValueMatches(directory, expectedDirectory), CreateStatus(dialog),
+                !Process.GetProcessById(dialog.Current.ProcessId).HasExited);
         }
         catch (Exception error) { Console.Error.WriteLine("Could not inspect the create form: " + error.GetType().Name); }
     }
@@ -230,17 +249,24 @@ internal static class TrialDesktop
                 if (dialog.Current.Name == "新建工程")
                 {
                     stack = Named(dialog, ControlType.ComboBox, "工程类型");
-                    stack.SetFocus();
-                    Key(handle, 0x28);
+                    SelectPython(handle, stack);
                 }
                 var edits = Elements(dialog).Where(e => e.Current.ControlType == ControlType.Edit).ToArray();
                 var name = edits.Single(e => e.Current.Name == "工程名称");
                 var directory = edits.Single(e => e.Current.Name == "存放目录");
                 Type(handle, name, args[3]);
                 Type(handle, directory, args[2]);
-                var create = Named(dialog, "创建并打开");
-                if (!create.Current.IsEnabled || create.Current.BoundingRectangle.IsEmpty)
+                var create = Named(dialog, ControlType.Button, "创建并打开");
+                if (stack != null)
+                {
+                    var deadline = DateTime.UtcNow.AddSeconds(12);
+                    while ((!create.Current.IsEnabled || CreateStatus(dialog) != "preview-visible") &&
+                           DateTime.UtcNow < deadline) Thread.Sleep(150);
                     ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (ValueMatches(stack, "Python") != "yes" || ValueMatches(name, args[3]) != "yes" ||
+                        ValueMatches(directory, args[2]) != "yes" || CreateStatus(dialog) != "preview-visible")
+                        throw new Exception("The Python create form was not ready to submit");
+                }
                 Click(handle, create);
             }
             else if (args[1] == "invalid-project")
