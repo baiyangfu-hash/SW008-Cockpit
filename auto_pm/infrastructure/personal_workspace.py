@@ -15,6 +15,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
@@ -87,6 +88,26 @@ def _file_identity(path: Path) -> str:
     if birth is None or not metadata.st_ino:
         raise PersonalWorkspaceError("无法可靠识别本地工程，请使用具有稳定目录身份的本地文件系统。")
     return f"{metadata.st_dev}/{metadata.st_ino}/{birth}"
+
+
+def require_original_workstation(path: Path, run_created_at: str) -> None:
+    """A newly created directory or copied Git pointer cannot belong to the already recorded Run."""
+    started = datetime.fromisoformat(run_created_at)
+    if started.tzinfo is None:
+        raise PersonalWorkspaceError("原 Run 登记时间缺少时区")
+    for item in (path, path / ".git"):
+        metadata = item.stat()
+        birth = getattr(metadata, "st_birthtime", None)
+        if birth is None and os.name == "nt":
+            birth = metadata.st_ctime  # Python 3.11 on NTFS
+        if birth is not None:
+            created = datetime.fromtimestamp(birth, UTC)
+        elif sys.platform.startswith("linux"):
+            created = datetime.fromisoformat(_linux_birth(item, metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns))
+        else:
+            raise PersonalWorkspaceError("此文件系统无法核对工位创建时间")
+        if created > started:
+            raise PersonalWorkspaceError("此路径的工位在原 Run 登记后已被替换")
 
 
 def checkout_identities(root: Path) -> tuple[str, str]:

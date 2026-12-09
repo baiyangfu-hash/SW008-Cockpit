@@ -54,7 +54,6 @@ from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.intake import OPEN_INTAKE_STATUSES, NoteStatus
 from auto_pm.contracts.mission import Mission, MissionState
 from auto_pm.contracts.workspace_context import WorkspaceContext
-from auto_pm.domain.change.decision_service import DecisionError, DecisionService
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
@@ -399,10 +398,10 @@ class AgentOnboardService:
             "parked_missions": [],
             "confirmed_intent_role": "",
         }
-        if not store.db_path.is_file():
-            return False, empty_orders, ""
         try:
             store.require_current_desktop_format()
+            if not os.path.lexists(store.db_path):
+                return False, empty_orders, ""
             boards = store.list_missions_by_board(project_id, closed_limit=3)
             pending_cards = store.list_pending_planning_scope_cards(project_id)
             open_notes = store.list_notes(project_id, (NoteStatus.RAW,))
@@ -502,32 +501,30 @@ class AgentOnboardService:
                 else:
                     ws_status = "工位阻塞，待决策"
                     resume_action = "REVIEW_BLOCKED"
-                request_id = ""
+                binding = store.planning_request_for_mission(mission)
+                request_id = binding[0] if binding else ""
                 approved_specifications: list[dict[str, str]] = []
                 spec_verification = "unverified"
-                try:
-                    decision = DecisionService(self._control_root, planning=True).get_decision(
-                        mission.authority.decision_id,
+                facade = PmFacadeService(self._control_root, store=store)
+                check_station = mission.state in {MissionState.ACTIVE, MissionState.PARKED}
+                card, issue = facade.handoff_evidence(mission, latest_run if check_station else None)
+                if binding and card is None and not issue:
+                    # Direct historical approvals can predate submitted scope card revisions.
+                    try:
+                        card = store.get_submitted_planning_scope_card(*binding).card
+                    except ContinuityStoreError:
+                        card = None
+                if card is not None:
+                    spec_verification, approved_specifications = order_specification_status(
+                        self._control_root, card.spec_sources, card.spec_content_sha256,
                     )
-                    metadata = decision.metadata.get("planning_approval")
-                    if (
-                        isinstance(metadata, dict) and decision.project_id == mission.subject_project_id
-                        and decision.change_id == mission.authority.change_id
-                    ):
-                        requested, plan_hash = metadata.get("request_id"), metadata.get("plan_hash")
-                        if isinstance(requested, str) and isinstance(plan_hash, str):
-                            card = store.get_submitted_planning_scope_card(requested, plan_hash).card
-                            if card.subject_project_id == project_id and card.change_id == decision.change_id:
-                                request_id = requested
-                                spec_verification, approved_specifications = order_specification_status(
-                                    self._control_root, card.spec_sources, card.spec_content_sha256,
-                                )
-                except (ContinuityStoreError, DecisionError, OSError, ValueError):
-                    pass
-                if (
-                    approved_specifications and spec_verification == "unverified"
-                    and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
-                ):
+                if check_station and issue:
+                    ws_status = issue
+                    resume_action = "REVIEW_HANDOFF_EVIDENCE"
+                    workstation_path = workstation_branch = ""
+                elif (approved_specifications and spec_verification == "unverified"
+                      and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT",
+                                            "RESUME_PARKED"}):
                     resume_action = "REVIEW_ORDER_SPECIFICATIONS"
                 return {
                     "mission_id": mission.mission_id,
@@ -569,6 +566,12 @@ class AgentOnboardService:
                 row["checkpoint_id"] = parked_entry.park.checkpoint_id
                 row["checkpoint_summary"] = parked_entry.checkpoint_summary
                 parked_missions.append(row)
+            candidates = [*active_missions, *parked_missions]
+            if len(candidates) > 1:
+                for candidate in candidates:
+                    if candidate["resume_action"] != "REVIEW_HANDOFF_EVIDENCE":
+                        candidate["resume_action"] = "CONFIRM_ORIGINAL_MISSION"
+                    candidate["workstation_path"] = ""
             pending_list = [
                 {
                     "request_id": item.card.request_id,
@@ -625,7 +628,7 @@ class AgentOnboardService:
                 "",
             )
         except (ContinuityStoreError, sqlite3.Error, OSError, ValueError) as error:
-            return True, empty_orders, f"当前项目连续性账本无法安全读取（未尝试修复或重建）：{error}"
+            return os.path.lexists(store.db_path), {**empty_orders, "zero_orders": None}, f"当前项目连续性账本无法安全读取（未尝试修复或重建）：{error}"
         finally:
             store.close_read_snapshot()
 
@@ -650,6 +653,13 @@ class AgentOnboardService:
             next_action = "RESOLVE_CONFLICTS"
             chosen_role = "product-pm"
             basis = "conflict_governance"
+        elif len(orders["active_missions"]) + len(orders["parked_missions"]) > 1:
+            stage, next_action = "handoff_review", "CONFIRM_ORIGINAL_MISSION"
+            chosen_role, basis = "product-pm", "confirm_original_mission"
+        elif any(row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE"
+                 for row in (*orders["active_missions"], *orders["parked_missions"])):
+            stage, next_action = "handoff_review", "REVIEW_HANDOFF_EVIDENCE"
+            chosen_role, basis = "product-pm", "missing_handoff_evidence"
         elif orders["acceptance_pending_missions"]:
             stage = "acceptance_pending"
             needs_reverify = any(
@@ -830,11 +840,19 @@ class AgentOnboardService:
                 summary_parts.append(f"待处理/阻断 Mission {len(orders['waiting_missions'])} 项")
             if orders["parked_missions"]:
                 summary_parts.append(f"已搁置 Mission {len(orders['parked_missions'])} 项")
+            candidates = [*orders["active_missions"], *orders["parked_missions"]]
+            handoff_status: CheckStatus = "pass"
+            if len(candidates) > 1:
+                handoff_status = "warn"
+                summary_parts.append("请本人确认具体原单")
+            if any(item["resume_action"] == "REVIEW_HANDOFF_EVIDENCE" for item in candidates):
+                handoff_status = "blocked"
+                summary_parts.append("请先核对原单列出的交接缺项")
             add_check(
                 "ledger_and_orders",
                 "项目连续性账本与工单",
                 context.subject_project_id,
-                "pass",
+                handoff_status,
                 "；".join(summary_parts) + "。",
             )
 
@@ -897,6 +915,9 @@ class AgentOnboardService:
                 "summary": "当前项目尚未创建连续性账本，未写入任何文件，也未创建临时快照。",
             }
         )
+
+        if ledger_err:
+            read_boundary.update(mode="unreadable", summary=ledger_err)
 
         resume_pointers = {
             "pending_scope_cards": [
@@ -962,7 +983,7 @@ class AgentOnboardService:
             },
             "stage": stage,
             "next_action": next_action,
-            "zero_orders": bool(orders["zero_orders"]),
+            "zero_orders": orders["zero_orders"],
             "orders": orders,
             "resume_pointers": resume_pointers,
             "specifications": specifications,

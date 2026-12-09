@@ -133,13 +133,17 @@ def _handoff_text(report: dict[str, Any]) -> str:
             "parked": "下一步 核对原断点并申请续办",
         }.get(report["stage"], f"下一步 {report['next_action']}"),
     ]
-    if report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS":
+    if report["next_action"] == "CONFIRM_ORIGINAL_MISSION":
+        lines[0] = "有多个原工单，请本人确认要办理哪一项。"
+    elif report["next_action"] == "REVIEW_HANDOFF_EVIDENCE":
+        lines[0] = "请先核对原工单的交接缺项。"
+    elif report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS":
         lines[0] = "下一步 重新核验原工单规范，再续办"
     pointers = report["resume_pointers"]
     for mission in pointers["missions"]:
         lines.append(f"{mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']}")
         if mission["run_id"]:
-            lines.append(f"工位 {mission['run_id']}")
+            lines.append(f"原 Run {mission['run_id']}")
         if mission["checkpoint_id"]:
             lines.append(f"断点 {mission['checkpoint_id']} · {mission['checkpoint_summary']}")
         if mission["approved_specifications"]:

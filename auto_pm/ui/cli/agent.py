@@ -215,7 +215,9 @@ def onboard(
             click.echo(f"拒绝：{error}", err=True)
         ctx.exit(1)
     if as_json:
-        click.echo(json.dumps({"ok": True, **result}, ensure_ascii=False, indent=2))
+        click.echo(json.dumps({"ok": result["zero_orders"] is not None, **result}, ensure_ascii=False, indent=2))
+        if result["zero_orders"] is None:
+            ctx.exit(1)
         return
     project = result["project"]
     role = result["role"]
@@ -229,15 +231,17 @@ def onboard(
     if result["specifications"]["missing"]:
         click.echo("  缺项 " + "、".join(result["specifications"]["missing"]))
     for mission in result["resume_pointers"]["missions"]:
-        click.echo(f"  原工单 {mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['resume_action']}")
+        click.echo(f"  原工单 {mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']} · {mission['resume_action']}")
         if mission["checkpoint_id"]:
-            click.echo(f"  工位 {mission['run_id']} · 断点 {mission['checkpoint_id']}")
+            click.echo(f"  原 Run {mission['run_id']} · 断点 {mission['checkpoint_id']}")
         for spec in mission["approved_specifications"]:
             click.echo(f"  原卡规范 {spec['spec_id']} {spec['version']} · {mission['specification_verification']}")
     for spec in result["handoff_specifications"]["applicable"]:
         click.echo(f"  交接规范 {spec['spec_id']} {spec['version']} · {spec['status']}")
     if result["suggested_docs"]:
         click.echo("建议优先阅读：" + "、".join(result["suggested_docs"]))
+    if result["zero_orders"] is None:
+        ctx.exit(1)
 
 
 @agent_group.command("clarify")

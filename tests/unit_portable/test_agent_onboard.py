@@ -37,6 +37,7 @@ from auto_pm.application.core.local_project_registration import (
 )
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.pm_cockpit_service import PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.project_center import center_projects, detach_project
 from auto_pm.application.core.project_git_conversion import (
@@ -128,6 +129,10 @@ def test_recover_git_binding_keeps_original_draft_order_checkpoint_and_history(
     assert before.exit_code == 0, before.output
     original = json.loads(before.output)["resume_pointers"]
     assert original["missions"][0]["checkpoint_id"] == "CHECK-REBIND"
+    assert json.loads(before.output)["next_action"] == "REVIEW_HANDOFF_EVIDENCE"
+    row, = original["missions"]
+    assert row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE" and row["workstation_path"] == ""
+    assert "原审批" in row["workstation_status"] and "原工位" in row["workstation_status"]
     _git(folder, "init", "-b", "main")
     _git(folder, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
          "commit", "--allow-empty", "-m", "existing local history")
@@ -246,19 +251,23 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
 
     runner = CliRunner()
     req = "REQ-ROOT-GIT-CONVERSION"
-    planned = runner.invoke(cli, [
-        "-w", str(folder), "pm", "plan", "--project-id", pid, "--request-id", req,
-        "--objective", "把 VALUE 改为 2 并通过合成校验", "--acceptance", "VALUE is 2",
-        "--kind", "iteration", "--scope", "app.py", "--declared-dirty", "app.py",
-        "--risk", "常量更新", "--non-goal", "不改其他文件", "--allowed-provider", "gemini",
-        "--original-request", "把 VALUE 改为 2", "--safety-circuit", "否",
-        "--check", "git -C {worktree} diff --check => 0", "--rollback", "恢复常量",
-    ])
-    assert planned.exit_code == 0, planned.output
-    approval = PmFacadeService(folder).approve_pending_planning_scope_card(
-        req, expected_plan_hash=json.loads(planned.output)["plan_hash"], approver="",
-        approval_evidence_ref="", approval_pin=pin,
-    )
+
+    def approve(req: str, scope: str):
+        planned = runner.invoke(cli, [
+            "-w", str(folder), "pm", "plan", "--project-id", pid, "--request-id", req,
+            "--objective", "把 VALUE 改为 2 并通过合成校验", "--acceptance", "VALUE is 2",
+            "--kind", "iteration", "--scope", scope, "--declared-dirty", scope,
+            "--risk", "常量更新", "--non-goal", "不改其他文件", "--allowed-provider", "gemini",
+            "--original-request", "把 VALUE 改为 2", "--safety-circuit", "否",
+            "--check", "git -C {worktree} diff --check => 0", "--rollback", "恢复常量",
+        ])
+        assert planned.exit_code == 0, planned.output
+        return PmFacadeService(folder).approve_pending_planning_scope_card(
+            req, expected_plan_hash=json.loads(planned.output)["plan_hash"], approver="",
+            approval_evidence_ref="", approval_pin=pin,
+        )
+
+    approval = approve(req, "app.py")
     MissionSwitchService(folder).switch(
         project_id=pid, to_mission_id=approval.mission_id, reason="合成测试", summary="领取原单",
         as_owner="", approval_evidence_ref="", approval_pin=pin,
@@ -307,6 +316,7 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
         assert report["handoff_source"] == "ledger" and report["legacy_handoff_usage"] == "reference_only"
         assert "REQ-FAKE" not in observed.stdout
     assert _snapshot_tree(slot) == before
+    _check_refused_handoffs(folder, slot, pid, req, receipt, approval.decision_id)
     moved_vault = vault.with_name("temporarily unplugged")
     vault.rename(moved_vault)
     try:
@@ -318,6 +328,109 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
         assert report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS"
     finally:
         moved_vault.rename(vault)
+
+    # Park two independently approved orders through the owner and desk entry points.
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    switch = MissionSwitchService(folder)
+    with monkeypatch.context() as owner:
+        owner.delenv("AUTO_PM_AGENT")
+        switch.park(mission_id=approval.mission_id, reason="合成暂停", summary="第一个断点", approval_pin=pin)
+        second = approve("REQ-SECOND-STATION", "extra.py")
+        switch.switch(project_id=pid, to_mission_id=second.mission_id, reason="合成测试", summary="第二张单",
+                      as_owner="", approval_evidence_ref="", approval_pin=pin)
+    second_claim = runner.invoke(cli, [
+        "-w", str(folder), "agent", "desk", "claim", "--project-id", pid, "--request-id", "REQ-SECOND-STATION",
+    ])
+    assert second_claim.exit_code == 0, second_claim.output
+    with monkeypatch.context() as owner:
+        owner.delenv("AUTO_PM_AGENT")
+        switch.park(mission_id=second.mission_id, reason="合成暂停", summary="第二个断点", approval_pin=pin)
+    unchanged = _snapshot_tree(slot)
+    result = runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--project-id", pid, "--json"])
+    assert result.exit_code == 0, result.output
+    parked = json.loads(result.output)
+    assert parked["next_action"] == "CONFIRM_ORIGINAL_MISSION" and parked["zero_orders"] is False
+    rows = parked["resume_pointers"]["missions"]
+    assert {row["request_id"] for row in rows} == {req, "REQ-SECOND-STATION"}
+    assert all(row["resume_action"] == parked["next_action"] and row["checkpoint_id"] for row in rows)
+    assert "请本人确认" in _handoff_text(parked)
+    assert all(row["request_id"] in _handoff_text(parked) for row in rows)
+    assert _snapshot_tree(slot) == unchanged
+
+    decisions = slot / ".auto-pm" / "decisions"
+    first_file = decisions / (approval.decision_id + ".json")
+    second_file = decisions / (second.decision_id + ".json")
+    original_bytes = first_file.read_bytes()
+    first_file.write_bytes(second_file.read_bytes())
+    try:
+        swapped = runner.invoke(cli, ["-w", str(folder), "agent", "desk", "orient", "--project-id", pid, "--request-id", req])
+        assert swapped.exit_code == 1 and "原审批" in json.loads(swapped.output)["reason"]
+        rows = service.onboard(project_id=pid)["resume_pointers"]["missions"]
+        assert {row["request_id"]: row["resume_action"] for row in rows} == {
+            req: "REVIEW_HANDOFF_EVIDENCE", "REQ-SECOND-STATION": "CONFIRM_ORIGINAL_MISSION",
+        }
+    finally:
+        first_file.write_bytes(original_bytes)
+    assert _snapshot_tree(slot) == unchanged
+
+
+def _check_refused_handoffs(folder: Path, slot: Path, pid: str, req: str, receipt: dict, decision_id: str) -> None:
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    runner = CliRunner()
+    station = Path(receipt["workstation"])
+    decision = slot / ".auto-pm" / "decisions" / (decision_id + ".json")
+    saved_decision = decision.read_bytes()
+    db = ContinuityStore(folder).db_path
+    # Reproduce the READY interval before a claim would write its first RUNNING receipt.
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE run_items SET state='READY' WHERE run_id=?", (receipt["run_id"],))
+
+    def refused(*reasons: str) -> None:
+        ledger = {f.name: f.read_bytes() for f in db.parent.glob(db.name + "*")}
+        cmd = ["-w", str(folder), "agent"]
+        result = runner.invoke(cli, [*cmd, "onboard", "--project-id", pid, "--json"])
+        assert result.exit_code == 0, result.output
+        report = json.loads(result.output)
+        assert report["zero_orders"] is False and report["next_action"] == "REVIEW_HANDOFF_EVIDENCE"
+        row, = report["resume_pointers"]["missions"]
+        assert row["request_id"] == req and row["run_id"] == receipt["run_id"]
+        assert row["checkpoint_id"] == "CHECK-ROOT-GIT" and row["workstation_path"] == ""
+        assert row["resume_action"] == report["next_action"]
+        board = PmCockpitService(folder).snapshot().boards[0].active[0]
+        assert board.workstation_path == "" and board.workstation_status == row["workstation_status"]
+        for reason in reasons:
+            assert reason in row["workstation_status"] and reason in _handoff_text(report)
+        for action in ("orient", "claim"):
+            result = runner.invoke(cli, [*cmd, "desk", action, "--project-id", pid, "--request-id", req])
+            assert result.exit_code == 1 and all(r in json.loads(result.output)["reason"] for r in reasons), result.output
+        # Includes all events, draft, Run, lease, and checkpoint rows.
+        assert {f.name: f.read_bytes() for f in db.parent.glob(db.name + "*")} == ledger
+
+    decision.unlink()
+    refused("原审批")
+    # The file is well-formed and still names this Decision, but its approved order is different.
+    foreign = json.loads(saved_decision)
+    foreign["metadata"]["planning_approval"]["request_id"] = "REQ-ANOTHER-ORDER"
+    decision.write_text(json.dumps(foreign), encoding="utf-8")
+    refused("原审批")
+    decision.write_bytes(saved_decision)
+    saved = station.with_name("saved-original")
+    station.rename(saved)
+    refused("原工位")
+    decision.unlink()
+    refused("原审批", "原工位")
+    decision.write_bytes(saved_decision)
+    # Even a replacement at the same pathname carrying the original Git pointer must be refused.
+    station.mkdir()
+    shutil.copyfile(saved / ".git", station / ".git")
+    refused("原工位")
+    (station / ".git").unlink()
+    station.rmdir()
+    saved.rename(station)
+    result = runner.invoke(cli, ["-w", str(folder), "agent", "desk", "claim", "--project-id", pid, "--request-id", req])
+    assert result.exit_code == 0 and json.loads(result.output)["run_id"] == receipt["run_id"], result.output
 
 
 def test_recover_or_detach_an_invalid_child_binding_in_the_original_roster(
@@ -548,6 +661,15 @@ def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
     assert _snapshot_tree(isolated_profile) == before_profile
     slot_a = personal_state_root(dir_a)
     assert slot_a is not None and not (slot_a / ".auto-pm" / "continuity.db").exists()
+
+    from auto_pm.ui.personal_cockpit import _handoff_text
+
+    unreadable = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard", "--json"])
+    assert unreadable.exit_code == 1, unreadable.output
+    damaged = json.loads(unreadable.output)
+    assert damaged["ok"] is False and damaged["zero_orders"] is damaged["orders"]["zero_orders"] is None
+    assert damaged["next_action"] == "RESOLVE_CONFLICTS" and not damaged["resume_pointers"]["missions"]
+    assert "无法核验" in _handoff_text(damaged) and _snapshot_tree(isolated_profile) == before_profile
 
     identity_a = payload["project"]["binding_identity"]
     pid_a = payload["project"]["project_id"]

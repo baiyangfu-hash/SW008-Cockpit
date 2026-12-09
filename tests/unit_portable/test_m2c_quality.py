@@ -207,6 +207,11 @@ def test_legacy_readable_decision_with_no_checklist_and_missing_proof_are_distin
     decision.write_text(json.dumps(old.to_dict()), encoding="utf-8")
     note, refused = service._run_approved_acceptance_checks(mission, None)
     assert "旧批准" in note and not refused
+    mission.authority.scope_paths = ("index.md",)
+    mission.authority.routing = SimpleNamespace(allowed_providers=())
+    assert service.handoff_evidence(mission, None) == (None, "")
+    mission.authority.scope_paths = ("other.py",)
+    assert "原审批" in service.handoff_evidence(mission, None)[1]
     decision.write_text(json.dumps(old.to_dict() | {"decision_conclusion": "rejected"}), encoding="utf-8")
     note, refused = service._run_approved_acceptance_checks(mission, None)
     assert "批准结论" in note and refused
