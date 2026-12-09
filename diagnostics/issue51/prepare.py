@@ -38,15 +38,22 @@ cs = (product / "tests/windows_trial_desktop.cs").read_text(encoding="utf-8")
 click = '        Click(handle, stack);'
 native_center = '''        var box = stack.Current.BoundingRectangle;
         var comboPoint = new Point((int)(box.X + box.Width / 2), (int)(box.Y + box.Height / 2));'''
-cs = replace_once(cs, click, native_center + '\n' + (
-    '        DesktopInput.Trace(comboPoint, stack.Current.ProcessId, "combo");\n' + click
-    if arm == "A" else '        DesktopInput.Click(comboPoint, stack.Current.ProcessId, "combo");'))
-click = '        Click(popup, choice);'
-cs = replace_once(cs, click, '        Console.Error.WriteLine("UIA row rect=" + bounds);\n' + (
-    '        DesktopInput.Trace(point, stack.Current.ProcessId, "Python");\n' + click
-    if arm == "A" else '        DesktopInput.Click(point, stack.Current.ProcessId, "Python");'))
 call = "                    SelectPython(handle, stack);"
-cs = replace_once(cs, call, '                    Snapshot(handle, Path.Combine(Environment.GetEnvironmentVariable("DIAG_EVIDENCE"), "before-selection"));\n' + call +
+if arm == "A":
+    cs = replace_once(cs, click, native_center + '\n        DesktopInput.Trace(comboPoint, stack.Current.ProcessId, "combo");\n' + click)
+    click = '        Click(popup, choice);'
+    cs = replace_once(cs, click, '        Console.Error.WriteLine("UIA row rect=" + bounds);\n        DesktopInput.Trace(point, stack.Current.ProcessId, "Python");\n' + click)
+    choose = call
+else:
+    methods = Path(__file__).with_name("keyboard-methods.inc").read_text(encoding="utf-8")
+    cs = replace_once(cs, "    static bool PythonRowSelected", methods + "    static bool PythonRowSelected")
+    choose = """                    ChooseByKeyboard(handle, stack, true);
+                    ReportCreateState(dialog, stack, name, directory, create, args[3], args[2]);
+                    if (create.Current.IsEnabled || ValueMatches(stack, "Python") == "yes" ||
+                        CreateStatus(dialog, args[3], args[2]) != "missing-type")
+                        throw new Exception("Escape did not preserve the untyped form");
+                    ChooseByKeyboard(handle, stack, false);"""
+cs = replace_once(cs, call, '                    Snapshot(handle, Path.Combine(Environment.GetEnvironmentVariable("DIAG_EVIDENCE"), "before-selection"));\n' + choose +
                   '\n                    Snapshot(handle, Path.Combine(Environment.GetEnvironmentVariable("DIAG_EVIDENCE"), "after-selection"));')
 (dest / "windows_trial_desktop.cs").write_text(cs, encoding="utf-8")
 
@@ -75,6 +82,7 @@ end = ps.index('    $report.passed = $true', begin)
 ps = ps[:begin] + '''    $first = Open-Trial New 'Copper garden' $false 'Greenhouse'
     $second = Open-Trial New 'Copper garden' $true 'Greenhouse'
     if (-not $first -or $first -ne $second) { throw 'New project draft identity changed after reopening' }
+    Write-Host "verified firstDraft=$first reopenedDraft=$second starter=$($report.created_project.starter_output)"
     if ($isolation.Controller.HasExited) { throw 'Outbound isolation ended early' }
 ''' + ps[end:]
 (dest / "focused.ps1").write_text(ps, encoding="utf-8")

@@ -73,6 +73,21 @@ internal static class DesktopInput
         if (!Trace(point,pid,label+" before-down")) throw new Exception("Target changed before click");
         MouseEvent(2,0,0); MouseEvent(4,0,0); Thread.Sleep(180);
     }
+    internal static void PopupKey(ushort key, int pid, IntPtr modal, IntPtr popup)
+    {
+        var foreground = GetForegroundWindow();
+        uint owner;
+        uint thread = GetWindowThreadProcessId(foreground, out owner);
+        var gui = new GuiInfo(); gui.size = (uint)Marshal.SizeOf(gui);
+        if (owner != pid || !GetGUIThreadInfo(thread, ref gui) || gui.focus == IntPtr.Zero)
+            throw new Exception("No native keyboard focus in the product");
+        var focusRoot = GetAncestor(gui.focus, 2);
+        if (focusRoot != modal && focusRoot != popup) throw new Exception("Focus left the picker");
+        Console.Error.WriteLine("Native key={0} foreground={1} focus={2} modal={3} popup={4}", key, foreground, gui.focus, modal, popup);
+        var input = new Input(); input.type = 1; input.value.keyboard.key = key;
+        if (key == 0x24 || key == 0x28) input.value.keyboard.flags = 1;
+        Emit(input); input.value.keyboard.flags |= 2; Emit(input);
+    }
     internal static void Text(string value,int pid)
     {
         foreach (char c in value) {

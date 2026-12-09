@@ -7,7 +7,7 @@ permissions:
   actions: read
 jobs:
   compare:
-    if: github.event.before == '8f25678451be798a321781400a96bc2490a46069' && github.run_attempt == 1
+    if: github.event.before == 'c1e23bc3f4c50679a364d2437398061ad91f88f7' && github.run_attempt == 1
     runs-on: windows-2025
     timeout-minutes: 20
     env:
@@ -30,26 +30,18 @@ jobs:
         with:
           python-version: '3.12.10'
           architecture: x64
-      - name: Verify previous accepted wheel and freeze a single rebuild
-        id: build
+      - name: Restore the exact prior ZIP and verify its provenance
+        id: restore
         timeout-minutes: 6
         env:
           GH_TOKEN: ${{ github.token }}
-        run: ./diagnostics/issue51/build.ps1
-      - name: Archive the single diagnostic rebuild
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: diagnostic-only-frozen-83f2b6c
-          path: ${{ runner.temp }}/kit/SW008-Cockpit-Windows-x64.zip
-          retention-days: 3
-          compression-level: 0
-          if-no-files-found: error
+        run: ./diagnostics/issue51/restore-frozen.ps1
       - name: A - fixed driver selection
         id: a
         timeout-minutes: 4
         continue-on-error: true
         run: ./diagnostics/issue51/arm.ps1 A
-      - name: B - foreground mouse selection
+      - name: B - foreground keyboard cancel and commit
         id: b
         if: steps.a.outcome == 'success' || steps.a.outcome == 'failure'
         timeout-minutes: 4
@@ -58,7 +50,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: diagnostic-only-desktop-evidence
+          name: diagnostic-only-keyboard-evidence
           path: ${{ runner.temp }}/evidence/
           retention-days: 3
           if-no-files-found: error
