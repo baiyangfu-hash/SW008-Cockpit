@@ -7,7 +7,7 @@ permissions:
   actions: read
 jobs:
   compare:
-    if: github.event.created && github.run_attempt == 1
+    if: github.event.before == '8f25678451be798a321781400a96bc2490a46069' && github.run_attempt == 1
     runs-on: windows-2025
     timeout-minutes: 20
     env:
