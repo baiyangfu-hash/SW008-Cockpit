@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
-from auto_pm.application.core.constants import get_template_name
+from auto_pm.application.core.constants import DEFAULT_PLC_MODE, get_template_name
 from auto_pm.application.core.local_project_registration import (
     local_member_for_path,
     preview_child_git_recovery,
@@ -55,11 +55,11 @@ from auto_pm.application.core.project_git_conversion import (
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.project_specification import (
     SpecificationReport,
+    inspect_project_specifications,
     specification_summary,
 )
 from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
-from auto_pm.domain.plc.spec_snapshot import load_spec_registry
 from auto_pm.domain.spec.core.vault import SpecVaultError, bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
@@ -309,11 +309,18 @@ class PersonalCockpit(QObject):
                 raise ValueError("请输入工程名称并选择已存在的存放目录。")
             template_service = make_template_service(str(directory))
             available = template_service.list_templates() if template_service else []
-            template = get_template_name(stack, available=available)
+            mode = DEFAULT_PLC_MODE if stack == "plc" else ""
+            template = get_template_name(stack, mode, available=available)
             if template not in available:
                 raise ValueError(f"当前没有 {stack_picker.currentText()} 可用模板（需要 {template}）。")
-            if stack == "plc" and not load_spec_registry(str(directory)):
-                raise ValueError(f"模板 {template}。PLC 新建要求可读且含版本的规范登记表。")
+            prerequisite = ""
+            if stack == "plc":
+                report = inspect_project_specifications(directory, frozenset({"plc"}))
+                if report["verification"] != "verified":
+                    raise ValueError(f"模板 {template}。PLC 新建要求已核验的适用规范。{specification_summary(report)}。")
+                prerequisite = "\nPLC 规范 " + "、".join(
+                    f"{spec['spec_id']} {spec['version']}" for spec in report["applicable"]
+                )
             projects = ProjectService(str(directory))
             business_line = "DJ" if stack == "plc" else "SW"
             code = projects.generate_project_code(business_line)
@@ -322,7 +329,7 @@ class PersonalCockpit(QObject):
             projects.check_project_destination(code, str(target))
             return directory, project_name, stack, business_line, code, WorkbenchUseCases(
                 projects, template_service=template_service,
-            ), f"模板 {template}\n创建位置 {target}"
+            ), f"模板 {template}\n创建位置 {target}{prerequisite}"
 
         def show_preview() -> None:
             try:
@@ -342,7 +349,8 @@ class PersonalCockpit(QObject):
                 if message.text() != preview:
                     show_preview()
                     return
-                outcome = use_cases.create_project(code, project_name, stack, "", business_line, str(directory))
+                mode = DEFAULT_PLC_MODE if stack == "plc" else ""
+                outcome = use_cases.create_project(code, project_name, stack, mode, business_line, str(directory))
             except (OSError, ValueError, RuntimeError) as error:
                 message.setText(str(error))
                 return

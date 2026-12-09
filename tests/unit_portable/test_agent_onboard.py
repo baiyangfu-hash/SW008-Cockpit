@@ -1504,7 +1504,7 @@ if len(sys.argv) > 3:
     sys.path.insert(0, sys.argv[3])
 from click.testing import CliRunner
 from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QPlainTextEdit, QPushButton
+from PySide6.QtWidgets import QApplication, QComboBox, QFileDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.ui.cli.__main__ import cli
@@ -1515,6 +1515,8 @@ app.setQuitOnLastWindowClosed(False)
 session = PersonalCockpit(project.with_name("sample-demo"), lambda: None)
 session.open_folder(project)
 original = {p.relative_to(project): p.read_bytes() for p in project.iterdir()}
+destination = project.with_name("created-projects")
+destination.mkdir()
 errors = []
 
 def report(command="onboard", *extra):
@@ -1524,6 +1526,33 @@ def report(command="onboard", *extra):
     assert str(vault) not in result.output and "synthetic private body" not in result.output
     return data
 
+def open_plc_wizard(center, create_project):
+    def fill():
+        wizard = app.activeModalWidget()
+        try:
+            chooser = wizard.findChild(QComboBox, "newProjectType")
+            assert chooser.currentIndex() == 0
+            chooser.setCurrentIndex(2)
+            for field in wizard.findChildren(QLineEdit):
+                field.setText("Synthetic PLC" if field.accessibleName() == "工程名称" else str(destination))
+            create = next(button for button in wizard.findChildren(QPushButton) if button.text() == "创建并打开")
+            descriptions = [label.text() for label in wizard.findChildren(QLabel)]
+            assert any("plc-starter" in text for text in descriptions)
+            assert create.isEnabled() == create_project
+            if create_project:
+                assert any("PLC-901 3.1" in text and str(destination) in text for text in descriptions)
+                create.click()
+            else:
+                assert any("PLC 新建要求已核验" in text for text in descriptions)
+                assert not list(destination.iterdir())
+                wizard.reject()
+        except BaseException as error:
+            errors.append(error)
+            wizard.reject()
+            center.reject()
+    QTimer.singleShot(40, fill)
+    center.findChild(QPushButton, "createTypedProject").click()
+
 def exercise():
     dialog = app.activeModalWidget()
     try:
@@ -1532,6 +1561,7 @@ def exercise():
         assert "未绑定规范库" in spec.toPlainText()
         assert "只读体检，等需求" in handoff.toPlainText()
         assert report()["specifications"]["source_status"] == "unbound"
+        open_plc_wizard(dialog, False)
         before_vault = {p.name: p.read_bytes() for p in vault.iterdir()}
 
         def accept_vault():
@@ -1580,6 +1610,14 @@ QTimer.singleShot(60, exercise)
 assert not session.choose_folder()
 if errors:
     raise errors[0]
+QTimer.singleShot(60, lambda: open_plc_wizard(app.activeModalWidget(), True))
+assert session.choose_folder()
+if errors:
+    raise errors[0]
+created, = list(destination.iterdir())
+assert created == session.workspace
+assert (created / ".plc.json").is_file() and not (created / "main.py").exists()
+assert "standard-project" in (created / ".copier-answers.yml").read_text(encoding="utf-8")
 assert shutdown_cockpit(session.engine, session.bridge)
 """
 
@@ -1596,7 +1634,7 @@ def test_project_center_and_cli_share_readonly_specification_facts_and_downgrade
     vault = tmp_path / "synthetic read-only source"
     vault.mkdir()
     registry: dict[str, dict[str, str]] = {}
-    for spec_id, domain, version in (("PY-901", "python", "2.3"), ("HAND-901", "handoff", "1.2")):
+    for spec_id, domain, version in (("PY-901", "python", "2.3"), ("HAND-901", "handoff", "1.2"), ("PLC-901", "plc", "3.1")):
         name = f"{spec_id}.md"
         (vault / name).write_text(
             f"---\nspec_id: {spec_id}\nversion: '{version}'\n---\nsynthetic private body\n", encoding="utf-8",

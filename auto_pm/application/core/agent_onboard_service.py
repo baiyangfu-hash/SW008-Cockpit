@@ -778,7 +778,7 @@ class AgentOnboardService:
                 "控制根身份一致，无运行漂移。",
             )
 
-        has_git = (project_root / ".git").exists()
+        has_git = (self._control_root / ".git").exists() or (project_root / ".git").exists()
         if has_git:
             add_check(
                 "git_isolation_readiness",
