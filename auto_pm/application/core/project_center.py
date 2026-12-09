@@ -8,6 +8,7 @@ from pathlib import Path
 
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.local_project_registration import (
+    ChildGitRecovery,
     detach_local_child,
     local_child_git_identity,
     preview_child_git_recovery,
@@ -21,6 +22,7 @@ from auto_pm.application.core.workspace_context_service import WorkspaceContextS
 from auto_pm.domain.spec.core.vault import SpecVaultError, resolve_spec_vault
 from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 from auto_pm.infrastructure.personal_workspace import (
+    GitRebindPlan,
     PersonalWorkspaceError,
     checkout_identity,
     detach_personal_root,
@@ -41,22 +43,42 @@ class CenterProject:
     status: str
     team_project: bool = False
 
+    def detached_recovery(self) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
+        """Verify the original registration and current Git, even if a binding was stored."""
+        if self.folder == self.root:
+            recorded = rebound_git_identity(self.slot)
+            if not recorded:
+                try:
+                    original_slot = personal_state_root(self.folder, include_detached=True)
+                except PersonalWorkspaceError:
+                    pass  # An in-place Git change needs the stronger original-directory proof below.
+                else:
+                    if original_slot == self.slot:
+                        return None  # Originally registered with Git; ordinary reattachment is sufficient.
+            plan = preview_git_recovery(self.folder)
+            if plan.slot == self.slot and plan.project_id == self.project_id and plan.detached:
+                return plan, recorded == plan.git_identity
+        elif personal_state_root(self.root) == self.slot:
+            child = preview_child_git_recovery(self.root, self.project_id)
+            if child.folder == self.folder and child.detached:
+                return child, local_child_git_identity(self.slot, self.project_id) == child.git_identity
+        raise PersonalWorkspaceError("原登记已改变，请重新打开工程中心。")
+
     @property
     def recovery_state(self) -> str:
-        if self.status != "已解除接管" or self.team_project or not os.path.lexists(self.folder / ".git"):
+        if self.status != "已解除接管" or self.team_project:
             return ""
         try:
-            if self.folder == self.root:
-                if rebound_git_identity(self.slot):
-                    return "绑定已恢复，仍未接管"
-                preview_git_recovery(self.folder)
-            else:
-                if local_child_git_identity(self.slot, self.project_id):
-                    return "绑定已恢复，仍未接管"
-                preview_child_git_recovery(self.root, self.project_id)
-            return "原登记待恢复"
+            if not os.path.lexists(self.folder / ".git"):
+                recorded = (rebound_git_identity(self.slot) if self.folder == self.root
+                            else local_child_git_identity(self.slot, self.project_id))
+                return "原绑定不可用" if recorded else ""
+            recovery = self.detached_recovery()
         except (OSError, RuntimeError, ValueError):
+            return "原绑定不可用"
+        if recovery is None:
             return ""
+        return "绑定已恢复，仍未接管" if recovery[1] else "原登记待恢复"
 
     @property
     def display_status(self) -> str:
@@ -91,6 +113,17 @@ def center_projects() -> tuple[CenterProject, ...]:
             rows.extend(CenterProject(root, folder, slot, child_id, state)
                         for child_id, folder, state in registered_local_children(root, slot))
     return tuple(sorted(rows, key=lambda item: (str(item.root), item.folder != item.root, str(item.folder), item.project_id)))
+
+
+def center_project_for_path(folder: Path) -> CenterProject | None:
+    if not folder.is_absolute():
+        return None
+    canonical = require_safe_workspace_path(Path(folder.anchor), folder, label="工程目录")
+    matches = [row for row in center_projects() if row.folder == canonical]
+    recoverable = [row for row in matches if not row.team_project and row.status in {"已解除接管", "子登记不可用"}]
+    if recoverable and len(matches) > 1:
+        raise PersonalWorkspaceError("此路径存在多份原登记，请核对原记录。")
+    return recoverable[0] if recoverable else None
 
 
 @dataclass(frozen=True)
