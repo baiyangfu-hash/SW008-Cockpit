@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from PySide6.QtCore import QCoreApplication, QEvent, QObject, Qt, QTimer, QUrl, Slot
+from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSignalBlocker, Qt, QTimer, QUrl, Slot
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import (
@@ -30,6 +30,7 @@ from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.constants import DEFAULT_PLC_MODE, get_template_name
 from auto_pm.application.core.local_project_registration import (
+    ChildGitRecovery,
     local_member_for_path,
     preview_child_git_recovery,
     reattach_local_child,
@@ -515,30 +516,46 @@ class PersonalCockpit(QObject):
 
             def project_selected() -> None:
                 project = selected()
+                if project is not None:
+                    with QSignalBlocker(entry):
+                        entry.setText(str(project.folder))
+                show_project(project)
+
+            def path_changed(path: str) -> None:
+                folder = Path(path)
+                matches = [index for index in range(1, picker.count()) if picker.itemData(index).folder == folder]
+                if picker.currentIndex() not in matches:
+                    with QSignalBlocker(picker):
+                        picker.setCurrentIndex(matches[0] if matches else 0)
+                status.clear()
+                show_project(selected())
+
+            def show_project(project: CenterProject | None) -> None:
                 active = project is not None and project.status == "已接管"
                 recovery = project.recovery_state if project else ""
                 switch.setEnabled(active)
                 refresh_checks.setEnabled(active)
                 copy_entry.setEnabled(active)
                 detach.setEnabled(bool(project and not project.team_project and project.status != "已解除接管"))
+                child = project is not None and project.folder != project.root
+                unavailable = recovery == "原绑定不可用"
+                pending = recovery == "原登记待恢复"
+                restored = recovery == "绑定已恢复，仍未接管"
+                submit.setEnabled(not (unavailable or pending or restored and child))
+                recover.setEnabled(not (unavailable or restored and not child))
                 if project and project.status == "子登记不可用":
                     recover.setText("恢复子工程登记…")
-                    recover.setEnabled(True)
-                elif recovery == "原登记待恢复":
+                elif pending or unavailable:
                     recover.setText("恢复原绑定…")
-                    recover.setEnabled(True)
-                elif recovery == "绑定已恢复，仍未接管":
-                    recover.setText("重新接管子工程…" if project and project.folder != project.root else "重新接管…")
-                    recover.setEnabled(True)
+                elif restored:
+                    recover.setText("重新接管子工程…" if child else "恢复原绑定…（已完成）")
                 else:
                     recover.setText("转为受管 Git 工程…")
-                    recover.setEnabled(True)
                 if project is None:
                     detail.setText("选择已接管工程，或打开一个已有目录。")
                     spec_detail.setPlainText("选择工程后核验适用规范。")
                     handoff_detail.setPlainText("选择工程后读取原账本。")
                     return
-                entry.setText(str(project.folder))
                 if recovery == "原登记待恢复":
                     detail.setText("可恢复原绑定，不修改工程文件、Git 或原账本。")
                     spec_detail.setPlainText("规范未核验。请先恢复原绑定。")
@@ -628,46 +645,71 @@ class PersonalCockpit(QObject):
 
             def select_directory() -> None:
                 folder = QFileDialog.getExistingDirectory(dialog, "选择工程目录", entry.text())
-                if folder:
+                if not folder:
+                    return
+                if folder == entry.text():
+                    path_changed(folder)
+                else:
                     entry.setText(folder)
 
             def require_idle() -> None:
                 if self.bridge and self.bridge.pending_tasks():
                     raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
 
-            def handle_detached_git(project: CenterProject | None) -> bool:
-                if (project is None or project.team_project or project.status != "已解除接管"
+            def detached_git_preview(project: CenterProject) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
+                if (project.team_project or project.status != "已解除接管"
                         or not os.path.lexists(project.folder / ".git")):
-                    return False
+                    return None
                 require_owner_session()
                 require_idle()
-                recovery = project.detached_recovery()
-                if recovery is None:
-                    return False
-                plan, bound = recovery
-                is_root = isinstance(plan, GitRebindPlan)
-                if bound:
-                    title = "重新接管此工程？" if is_root else "重新接管此子工程？"
-                    action = "确认后从原登记打开工程并读取原记录。"
-                else:
-                    title = "确认恢复原绑定"
-                    action = (
-                        "只补原登记的 Git 绑定，保留工程文件、Git 与原账本。"
-                        "恢复后仍为未接管状态，需本人再次确认重新接管。"
-                    )
+                return project.detached_recovery()
+
+            def confirm_original(
+                project: CenterProject, plan: GitRebindPlan | ChildGitRecovery, bound: bool, title: str, action: str,
+            ) -> bool:
                 if not _confirmed(dialog, title, f"{project.project_id}\n{project.folder}\n\n{action}"):
-                    return True
+                    return False
                 require_idle()
                 if (center_project_for_path(Path(entry.text())) != project
                         or project.detached_recovery() != (plan, bound)):
                     raise PersonalWorkspaceError("原登记或 Git 身份在确认后改变，请重新预览。")
+                return True
+
+            def resume_detached_root(project: CenterProject) -> bool:
+                recovery = detached_git_preview(project)
+                if recovery is None:
+                    return False
+                plan, bound = recovery
+                if bound and isinstance(plan, GitRebindPlan):
+                    if confirm_original(project, plan, True, "重新接管此工程？", "确认后打开原工程并读取原记录。"):
+                        self.open_folder(project.folder, reattach=True, reload=True)
+                        dialog.accept()
+                else:
+                    show_project(project)
+                    status.setText("请使用工程中心可用的恢复按钮继续原登记。")
+                return True
+
+            def recover_detached_git(project: CenterProject) -> bool:
+                recovery = detached_git_preview(project)
+                if recovery is None:
+                    return False
+                plan, bound = recovery
                 if bound:
                     if isinstance(plan, GitRebindPlan):
-                        self.open_folder(project.folder, reattach=True, reload=True)
-                    else:
+                        show_project(project)
+                        status.setText("Git 绑定已恢复，请使用「打开已有工程／接管…」。")
+                    elif confirm_original(
+                        project, plan, True, "重新接管此子工程？", "确认后从原父工作空间激活原子登记并读取原记录。",
+                    ):
                         reattach_local_child(project.root, project.slot, project.project_id)
                         self.open_folder(project.folder, restore=True, reload=True, selected_project_id=project.project_id)
-                    dialog.accept()
+                        dialog.accept()
+                    return True
+                if not confirm_original(
+                    project, plan, False, "确认恢复原绑定",
+                    "只补原登记的 Git 绑定，保留工程文件、Git 与原账本。"
+                    "恢复后仍为未接管状态，需本人再次确认重新接管。",
+                ):
                     return True
                 if isinstance(plan, GitRebindPlan):
                     recover_git_binding(plan)
@@ -693,7 +735,8 @@ class PersonalCockpit(QObject):
                             self.open_folder(selected_folder)
                         else:
                             require_owner_session()
-                            if handle_detached_git(center_project_for_path(selected_folder)):
+                            project = center_project_for_path(selected_folder)
+                            if project and resume_detached_root(project):
                                 return
                             preview = preview_takeover(selected_folder)
                             vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
@@ -713,6 +756,7 @@ class PersonalCockpit(QObject):
                                 raise ValueError("工程或规范来源在预览后改变，请重新预览。")
                             self.open_folder(preview.folder, reattach=preview.resumes, reload=preview.resumes)
                 except Exception as error:
+                    show_project(selected())
                     status.setText(f"打开失败：{error}")
                     return
                 dialog.accept()
@@ -736,7 +780,7 @@ class PersonalCockpit(QObject):
                     require_idle()
                     folder = Path(entry.text())
                     project = center_project_for_path(folder)
-                    if handle_detached_git(project):
+                    if project and recover_detached_git(project):
                         return
                     if project and project.status == "子登记不可用":
                         child = preview_child_git_recovery(project.root, project.project_id)
@@ -753,6 +797,7 @@ class PersonalCockpit(QObject):
                         return
                     plan = preview_git_conversion(folder)
                 except (OSError, RuntimeError, ValueError) as error:
+                    show_project(selected())
                     status.setText(f"无法预览恢复：{error}")
                     return
                 binding = plan.binding
@@ -810,6 +855,7 @@ class PersonalCockpit(QObject):
                 status.setText("已解除接管，工程和历史已保留。")
 
             picker.currentIndexChanged.connect(project_selected)
+            entry.textChanged.connect(path_changed)
             bind_vault.clicked.connect(select_spec_vault)
             refresh_checks.clicked.connect(project_selected)
             copy_entry.clicked.connect(copy_onboard)

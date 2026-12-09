@@ -1883,9 +1883,15 @@ def target(dialog):
 
 def pending(dialog):
     target(dialog)
-    button = "takeOverExistingProject" if route == "typed" else "recoverGitBinding"
-    recover = dialog.findChild(QPushButton, button)
-    assert recover.isEnabled()
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert picker.currentData().folder == project
+    assert "原登记待恢复" in picker.currentText()
+    recover = dialog.findChild(QPushButton, "recoverGitBinding")
+    submit = dialog.findChild(QPushButton, "takeOverExistingProject")
+    assert recover.isEnabled() and recover.text() == "恢复原绑定…"
+    assert not submit.isEnabled()
+    submit.click()
+    assert session.workspace is None and not (registration / "managed-git").exists()
     if route == "selected" and kind == "root":
         session.bridge = Mock()
         session.bridge.pending_tasks.return_value = True
@@ -1897,15 +1903,26 @@ def pending(dialog):
     answer_question("确认恢复原绑定", QMessageBox.StandardButton.Cancel, recover.click)
     assert not (registration / "managed-git").exists()
     assert (registration / "detached").exists()
+    assert recover.isEnabled() and not submit.isEnabled()
+    if route == "typed":
+        other = base / "another-project"
+        other.mkdir()
+        entry = dialog.findChild(QLineEdit)
+        entry.setText(str(other))
+        assert picker.currentData() is None
+        assert submit.isEnabled() and recover.text() == "转为受管 Git 工程…"
+        answer_question("确认打开已有工程", QMessageBox.StandardButton.Cancel, submit.click)
+        assert personal_state_root(other) is None
+        entry.setText(str(project))
+        assert picker.currentData().folder == project and not submit.isEnabled()
     dialog.reject()
 
 assert not center(pending)
 
 def recover(dialog):
     target(dialog)
-    button = "takeOverExistingProject" if route == "typed" else "recoverGitBinding"
     answer_question("确认恢复原绑定", QMessageBox.StandardButton.Yes,
-                    dialog.findChild(QPushButton, button).click)
+                    dialog.findChild(QPushButton, "recoverGitBinding").click)
     assert "绑定已恢复，仍未接管" in dialog.findChild(QLabel, "projectCenterStatus").text()
     assert session.workspace is None
     assert (registration / "managed-git").exists() and (registration / "detached").exists()
@@ -1918,25 +1935,50 @@ assert store.db_path.read_bytes() == before
 session = PersonalCockpit(base / "demo", lambda: None)
 title = "重新接管此工程？" if kind == "root" else "重新接管此子工程？"
 
-def bound(dialog):
-    picker = pick(dialog, project)
-    assert "绑定已恢复，仍未接管" in picker.itemText(picker.currentIndex())
+def second_confirmation(dialog):
+    target(dialog)
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert picker.currentData().folder == project and "绑定已恢复，仍未接管" in picker.currentText()
     recover = dialog.findChild(QPushButton, "recoverGitBinding")
-    assert recover.isEnabled() and "重新接管" in recover.text()
     submit = dialog.findChild(QPushButton, "takeOverExistingProject")
-    assert submit.isEnabled()
-    answer_question(title, QMessageBox.StandardButton.Cancel, submit.click)
+    if kind == "root":
+        assert not recover.isEnabled() and recover.text() == "恢复原绑定…（已完成）"
+        assert submit.isEnabled()
+        return submit
+    assert recover.isEnabled() and recover.text() == "重新接管子工程…"
+    assert not submit.isEnabled()
+    return recover
+
+def bound(dialog):
+    answer_question(title, QMessageBox.StandardButton.Cancel, second_confirmation(dialog).click)
     assert (registration / "detached").exists() and (registration / "managed-git").exists()
+    assert session.workspace is None
     dialog.reject()
 
 assert not center(bound)
+
+def unavailable(dialog):
+    target(dialog)
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert "原绑定不可用" in picker.currentText()
+    assert "无法核验" in dialog.findChild(QLabel, "projectCenterDetail").text()
+    assert not dialog.findChild(QPushButton, "recoverGitBinding").isEnabled()
+    assert not dialog.findChild(QPushButton, "takeOverExistingProject").isEnabled()
+    assert (registration / "detached").exists()
+    dialog.reject()
+
+git_dir = project / ".git"
+moved_git = base / "saved-git"
+git_dir.rename(moved_git)
+try:
+    assert not center(unavailable)
+finally:
+    moved_git.rename(git_dir)
 assert session.workspace is None and (registration / "detached").exists()
 assert runner.invoke(cli, ["-w", str(workspace), *old]).exit_code != 0
 
 def retake(dialog):
-    target(dialog)
-    answer_question(title, QMessageBox.StandardButton.Yes,
-                    dialog.findChild(QPushButton, "takeOverExistingProject").click)
+    answer_question(title, QMessageBox.StandardButton.Yes, second_confirmation(dialog).click)
 
 assert center(retake)
 assert session.workspace == workspace
