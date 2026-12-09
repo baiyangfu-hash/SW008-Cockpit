@@ -20,12 +20,17 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
 
 from auto_pm.application.core.local_project_registration import local_member_for_path
 from auto_pm.application.core.paths import read_workspace_preference, write_workspace_preference
+from auto_pm.application.core.project_git_conversion import (
+    preview_git_recovery,
+    recover_git_binding,
+)
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.infrastructure.continuity_store import ContinuityStore
@@ -75,7 +80,7 @@ class PersonalCockpit(QObject):
         self.bridge: PmCockpitBridge | None = None
         self._choosing = False
 
-    def open_folder(self, folder: Path, *, restore: bool = False) -> None:
+    def open_folder(self, folder: Path, *, restore: bool = False, reload: bool = False) -> None:
         if not folder.is_absolute() or not folder.is_dir():
             raise ValueError(f"请选择存在的工程目录：{folder}")
         example = folder == self.demo or (self.examples is not None and is_archived_example(folder, self.examples))
@@ -91,7 +96,9 @@ class PersonalCockpit(QObject):
                 if member is None:
                     raise ValueError(f"请先从原工作空间打开并登记此工程：{owner}")
                 folder, project_id = owner, member.project_id
-        if self.workspace == folder:
+        if self.workspace == folder and not reload:
+            if not example and personal_state_root(folder) is None:
+                raise ValueError("当前工程登记无法核验，请到工程中心重新核对。")
             if project_id and self.engine is not None:
                 cast(Any, self.engine.rootObjects()[0]).selectRegisteredProject(project_id)
             return
@@ -221,7 +228,7 @@ class PersonalCockpit(QObject):
         self._choosing = True
         try:
             dialog = QDialog()
-            dialog.setWindowTitle("选择工程")
+            dialog.setWindowTitle("工程中心")
             dialog.setMinimumWidth(520)
             layout = QVBoxLayout(dialog)
             path_label = QLabel("工程目录")
@@ -262,6 +269,9 @@ class PersonalCockpit(QObject):
             create = QPushButton("新建 Python 工程…")
             create.setObjectName("createPythonProject")
             actions.addWidget(create)
+            recover = QPushButton("恢复 Git 绑定…")
+            recover.setObjectName("recoverGitBinding")
+            actions.addWidget(recover)
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
@@ -296,8 +306,42 @@ class PersonalCockpit(QObject):
                     entry.setText(str(created))
                     submit_folder()
 
+            def recover_project() -> None:
+                try:
+                    if self.bridge and self.bridge.pending_tasks():
+                        raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
+                    plan = preview_git_recovery(Path(entry.text()))
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"无法预览恢复：{error}")
+                    return
+                answer = QMessageBox.question(
+                    dialog,
+                    "确认恢复 Git 绑定",
+                    f"工程 {plan.project_id}\n{plan.root}\n\n"
+                    "已核验原工程目录，检测到此目录内已有本地 Git。确认后仅在个人数据目录补记 Git 身份。"
+                    "保留原草稿、工单、断点、历史以及 Git 历史、配置、远端和钩子。\n\n"
+                    "取消会保留当前状态。若确认后中断，可在这里重新核验；恢复后请重新复制 Agent 入门入口。"
+                    "批准口令仍需本人另行配置。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                try:
+                    recover_git_binding(plan)
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"恢复未能确认：{error}")
+                    return
+                try:
+                    self.open_folder(plan.root, restore=True, reload=True)
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"原绑定已恢复，窗口尚未打开。请重新打开本工程：{error}")
+                    return
+                dialog.accept()
+
             browse.clicked.connect(select_directory)
             create.clicked.connect(new_project)
+            recover.clicked.connect(recover_project)
             submit.clicked.connect(lambda: submit_folder())
             demo.clicked.connect(lambda: submit_folder(True))
             cancel.clicked.connect(dialog.reject)

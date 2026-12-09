@@ -97,8 +97,9 @@ ApplicationWindow {
                 }
             }
             Button {
+                objectName: "projectCenterButton"
                 visible: typeof personalWorkspacePicker !== "undefined"
-                text: "切换工程"
+                text: "工程中心"
                 Accessible.name: text
                 onClicked: personalWorkspacePicker.chooseWorkspace()
             }

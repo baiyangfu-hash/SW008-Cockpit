@@ -51,6 +51,7 @@ from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     checkout_identity,
     personal_state_root,
+    rebound_git_identity,
 )
 
 SCHEMA_VERSION = "agent-onboard.v1"
@@ -127,6 +128,9 @@ def _binding_identity(
     ]
     if slot is not None:
         parts.append(f"slot_root={os.path.normcase(str(slot.resolve()))}")
+        git_identity = rebound_git_identity(slot)
+        if git_identity:
+            parts.append(f"managed_git={git_identity}")
     else:
         parts.append(f"checkout={checkout_identity(project_root)}")
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:24]
@@ -314,7 +318,7 @@ class AgentOnboardService:
         context, project_root, _slot, identity = self._resolve_single_project(project_id)
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(
-                "项目绑定身份与交接时不一致（目录可能已移动、替换或切换了用户账户），已停止澄清检查，请回到驾驶舱重新确认项目。"
+                "项目绑定身份与交接时不一致，已停止澄清检查。请到工程中心核对原工程，并重新复制 Agent 入门入口。"
             )
         assessment = assess_requirement_clarity(
             objective,
@@ -432,6 +436,7 @@ class AgentOnboardService:
                 )
                 # Never publish reserved intent Run ID/path as a live workstation before a Run exists.
                 run_id = latest_run.run_id if latest_run is not None else ""
+                checkpoint = store.latest_checkpoint(run_id) if run_id else None
                 workstation_path = latest_run.worktree_path if latest_run is not None else ""
                 workstation_branch = (
                     intent.receipt.branch_name
@@ -488,6 +493,8 @@ class AgentOnboardService:
                     "objective": mission.objective,
                     "state": mission.state.value,
                     "run_id": run_id,
+                    "checkpoint_id": checkpoint.checkpoint_id if checkpoint else "",
+                    "checkpoint_summary": checkpoint.summary if checkpoint else "",
                     "workstation_path": workstation_path,
                     "workstation_branch": workstation_branch,
                     "workstation_owner": workstation_owner,
@@ -656,7 +663,7 @@ class AgentOnboardService:
         context, project_root, slot, identity = self._resolve_single_project(project_id)
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(
-                "项目绑定身份与交接时不一致（目录可能已移动、替换或切换了用户账户），已停止读取，请回到驾驶舱重新确认项目。"
+                "项目绑定身份与交接时不一致，已停止读取。请到工程中心核对原工程，并重新复制 Agent 入门入口。"
             )
 
         read_paths = [entry.path for entry in context.read_set]
@@ -727,7 +734,7 @@ class AgentOnboardService:
                 "本地 Git 与隔离工位条件",
                 str(self._control_root),
                 "pass",
-                "已检测到本地 .git 仓库，审批后可创建隔离工位。",
+                "已检测到本地 Git。创建隔离工位仍需有效基线、审批设置和对应工单批准。",
             )
         else:
             add_check(
@@ -879,6 +886,8 @@ class AgentOnboardService:
                     "change_id": m["change_id"],
                     "state": m["state"],
                     "run_id": m["run_id"],
+                    "checkpoint_id": m["checkpoint_id"],
+                    "checkpoint_summary": m["checkpoint_summary"],
                     "workstation_path": m["workstation_path"],
                     "workstation_owner": m["workstation_owner"],
                     "workstation_status": m["workstation_status"],

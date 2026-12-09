@@ -9,9 +9,11 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -31,9 +33,17 @@ from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
+from auto_pm.application.core.project_git_conversion import (
+    preview_git_recovery,
+    recover_git_binding,
+)
+from auto_pm.contracts.mission import AuthorityEnvelope
+from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    has_git_boundary,
     personal_state_root,
     register_personal_workspace,
 )
@@ -47,6 +57,127 @@ from auto_pm.infrastructure.runtime_locator import (
     record_runtime_locator,
 )
 from auto_pm.ui.cli.__main__ import cli
+
+
+def test_recover_git_binding_keeps_original_draft_order_checkpoint_and_history(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "合成恢复工程"
+    folder.mkdir()
+    if has_git_boundary(folder):
+        # The cloud sandbox mounts an empty marker above disposable test
+        # folders. On the Windows runner these paths have no enclosing marker.
+        assert all(marker.is_dir() and not any(marker.iterdir()) for parent in folder.parents
+                   if (marker := parent / ".git").exists())
+        monkeypatch.setattr("auto_pm.infrastructure.personal_workspace.has_git_boundary",
+                            lambda path: (Path(path) / ".git").exists())
+    slot = register_personal_workspace(folder)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    service = AgentOnboardService(folder)
+    old = service.build_handoff(pid, cli_argv=[])["command"]
+    store = ContinuityStore(folder)
+    draft = PlanningDraft.from_intent(PmIntent(
+        request_id="REQ-REBIND", subject_project_id=pid,
+        objective="保留原个人草稿", acceptance_criteria=("原编号可读",),
+    ))
+    store.create_planning_draft(draft)
+    # Import a synthetic historical Run into the fixture. Plain folders cannot
+    # create real Runs through product gates, which remain in force.
+    now = "2026-12-09T00:00:00Z"
+    head = "a" * 40
+    authority = AuthorityEnvelope.model_validate({
+        "envelope_id": "AUTH-REBIND", "subject_project_id": pid,
+        "change_id": "CHG-REBIND", "decision_id": "DEC-REBIND",
+        "scope_paths": ["app.py"], "valid_from": now, "expires_at": "2099-01-01T00:00:00Z",
+        "audit": {"created_by": "fixture", "approved_by": "fixture", "created_at": now,
+                  "approved_at": now, "source_fingerprint": "sha256:" + "a" * 64},
+    })
+    with closing(sqlite3.connect(store.db_path)) as db, db:
+        db.execute("""INSERT INTO work_items (
+            work_id, subject_project_id, kind, title, state, owner, read_only, authorization_ref,
+            scope_json, scope_hash, source_fingerprint, version, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            "WORK-REBIND", pid, "FEATURE", "原工单", "ACTIVE", "fixture", 0, "DEC-REBIND",
+            '["app.py"]', "", "", 1, now, now,
+        ))
+        db.execute("INSERT INTO mission_items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", (
+            "MIS-REBIND", pid, "原工单", "恢复原工单", "ACTIVE", "WORK-REBIND",
+            '["readback"]', authority.model_dump_json(), 1, "fixture", now, now,
+        ))
+        db.execute("""INSERT INTO run_items (
+            run_id, work_id, state, executor_id, adapter, owned_paths_json, declared_dirty_paths_json,
+            git_head, worktree_path, version, created_at, updated_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""", (
+            "RUN-REBIND", "WORK-REBIND", "RUNNING", "fixture", "codex", '["app.py"]', "[]",
+            head, str(slot / ".auto-pm" / "worktrees" / "station"), 1, now, now,
+        ))
+        db.execute("INSERT INTO checkpoints VALUES (?,?,?,?,?,?,?,?)", (
+            "CHECK-REBIND", "RUN-REBIND", 1, "原断点", head, "[]", "[]", now,
+        ))
+
+    runner = CliRunner()
+    before = runner.invoke(cli, ["-w", str(folder), *old])
+    assert before.exit_code == 0, before.output
+    original = json.loads(before.output)["resume_pointers"]
+    assert original["missions"][0]["checkpoint_id"] == "CHECK-REBIND"
+    _git(folder, "init", "-b", "main")
+    _git(folder, "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+         "commit", "--allow-empty", "-m", "existing local history")
+    _git(folder, "remote", "add", "origin", "https://example.invalid/example/project")
+    _git(folder, "config", "core.hooksPath", ".existing-hooks")
+    hooks = folder / ".existing-hooks"
+    hooks.mkdir()
+    (hooks / "pre-commit").write_bytes(b"existing hook\n")
+    original_git = _snapshot_tree(folder)
+    ledger_bytes = store.db_path.read_bytes()
+
+    assert runner.invoke(cli, ["-w", str(folder), *old]).exit_code != 0
+    with pytest.raises(PersonalWorkspaceError, match="工程中心"):
+        register_personal_workspace(folder)
+    plan = preview_git_recovery(folder)
+    assert plan.slot == slot and plan.project_id == pid
+    # Closing the preview leaves the old binding intact. Interrupt before the
+    # atomic publication and confirm that retry does not require data repair.
+    assert _snapshot_tree(folder) == original_git
+    assert not (slot / "managed-git").exists()
+    rename = Path.rename
+
+    def interrupt_publish(path: Path, destination: Path) -> Path:
+        if destination == slot / "managed-git":
+            raise OSError("synthetic publication interruption")
+        return rename(path, destination)
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(Path, "rename", interrupt_publish)
+        with pytest.raises(PersonalWorkspaceError, match="安全重试"):
+            recover_git_binding(plan)
+    assert not (slot / "managed-git").exists()
+    assert store.db_path.read_bytes() == ledger_bytes
+
+    assert recover_git_binding(plan) == recover_git_binding(plan) == slot
+    assert personal_state_root(folder) == slot
+    assert set(slot.parent.iterdir()) == {slot}
+    assert _snapshot_tree(folder) == original_git
+    assert store.db_path.read_bytes() == ledger_bytes
+    refused = runner.invoke(cli, ["-w", str(folder), *old])
+    assert refused.exit_code != 0 and "重新复制 Agent" in refused.output
+    new = service.build_handoff(pid, cli_argv=[])["command"]
+    readback = runner.invoke(cli, ["-w", str(folder), *new])
+    assert readback.exit_code == 0, readback.output
+    assert json.loads(readback.output)["resume_pointers"] == original
+    reopened = ContinuityStore(folder)
+    assert reopened.get_planning_draft(draft.request_id) == draft
+    assert reopened.get_checkpoint("CHECK-REBIND").summary == "原断点"
+    reopened.close_read_snapshot()
+
+    moved = tmp_path / "原目录留存"
+    folder.rename(moved)
+    folder.mkdir()
+    _git(folder, "init")
+    with pytest.raises(PersonalWorkspaceError, match="无法证明"):
+        preview_git_recovery(folder)
+    assert runner.invoke(cli, ["-w", str(folder), *new]).exit_code != 0
+    assert store.db_path.read_bytes() == ledger_bytes
 
 
 @pytest.fixture
@@ -940,6 +1071,114 @@ def _child_env(profile: Path) -> tuple[dict[str, str], bool]:
     else:
         env.pop("PYTHONPATH", None)
     return env, installed
+
+
+_GUI_REBIND_SCRIPT = r"""
+import sys
+from pathlib import Path
+import subprocess
+
+project = Path(sys.argv[1])
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
+
+from PySide6.QtCore import QMetaObject, QTimer
+from PySide6.QtWidgets import QApplication, QDialog, QMessageBox, QPushButton
+from auto_pm.infrastructure import personal_workspace
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+if personal_workspace.has_git_boundary(project):
+    assert all(marker.is_dir() and not any(marker.iterdir()) for parent in project.parents
+               if (marker := parent / ".git").exists())
+    personal_workspace.has_git_boundary = lambda path: (Path(path) / ".git").exists()
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(project.with_name("demo"), lambda: None)
+errors = []
+
+def exercise():
+    try:
+        session.open_folder(project)
+        original_bridge = session.bridge
+        slot = personal_workspace.personal_state_root(project)
+        subprocess.run(["git", "-C", str(project), "init", "-q"], check=True)
+        try:
+            session.open_folder(project)
+        except personal_workspace.PersonalWorkspaceError:
+            pass
+        else:
+            raise AssertionError("Same-folder open skipped the identity check")
+
+        def click_confirmation(choice):
+            try:
+                confirmation = QApplication.activeModalWidget()
+                assert isinstance(confirmation, QMessageBox)
+                confirmation.button(choice).click()
+            except BaseException as error:
+                errors.append(error)
+                if confirmation is not None:
+                    confirmation.reject()
+
+        def recover(choice):
+            dialog = QApplication.activeModalWidget()
+            try:
+                assert isinstance(dialog, QDialog)
+                button = dialog.findChild(QPushButton, "recoverGitBinding")
+                assert button is not None
+                QTimer.singleShot(20, lambda: click_confirmation(choice))
+                button.click()
+                if choice == QMessageBox.StandardButton.Cancel:
+                    assert session.bridge is original_bridge
+                    assert not (slot / "managed-git").exists()
+                    dialog.reject()
+                else:
+                    assert session.bridge is not original_bridge
+                    assert personal_workspace.personal_state_root(project) == slot
+            except BaseException as error:
+                errors.append(error)
+                if dialog is not None:
+                    dialog.reject()
+
+        for choice in (QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Yes):
+            window = session.engine.rootObjects()[0]
+            from PySide6.QtCore import QObject
+            button = window.findChild(QObject, "projectCenterButton")
+            assert button is not None
+            QTimer.singleShot(50, lambda choice=choice: recover(choice))
+            assert QMetaObject.invokeMethod(button, "clicked")
+            while session._choosing and not errors:
+                app.processEvents()
+            if errors:
+                raise errors[0]
+        assert shutdown_cockpit(session.engine, session.bridge)
+    except BaseException as error:
+        errors.append(error)
+    finally:
+        app.quit()
+
+QTimer.singleShot(0, exercise)
+app.exec()
+if errors:
+    raise errors[0]
+"""
+
+
+def test_portable_project_center_confirms_or_cancels_git_recovery(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    folder = tmp_path / "合成便携恢复工程"
+    folder.mkdir()
+    script = tmp_path / "gui_git_rebind_probe.py"
+    script.write_text(_GUI_REBIND_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(folder), *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
 
 def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(
