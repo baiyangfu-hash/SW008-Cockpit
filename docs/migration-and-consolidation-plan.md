@@ -79,15 +79,23 @@
 - **验收证据**：新仓 `AGENTS.md` / `HANDOFF.md` / `roles/` / `docs/` 已自成一套，可独立构建、独立发布，不依赖母体文档。
 - **回退**：无需（未执行任何复制）。
 
-### B3 发布链合一
+### B3 发布链合一 —— 重界定（2026-12-10）
+
+实测结论：**新仓发布链已强于旧链**，本批不是"合并两条链"，而是"归档旧链 + 登记唯一差异"。
+
+| 能力 | 旧链 `00_Infrastructure` | 新仓 |
+| --- | --- | --- |
+| 版本切换 | `active_release.json` 指针 + `releases/<ver>/` | `release deploy`：preflight → books → build → switch → 自检 → 自动回滚 |
+| 发布门禁 | 无 | `release ship <commit>` 拉该 commit 的云端 gate 裁决 + 审计签字 |
+| 构建期完整性 | — | `packaging/windows/build.ps1` 校验 MinGit SHA-256，不匹配即拒绝 |
+| 启动期完整性 | `launcher/launch.py` → `resolve_release`：每次启动校验载荷 SHA-256，失败改上一版或拒绝启动（fail-closed） | `packaging/windows/Launch.cs` **不校验载荷**，只做环境隔离 + 退出码处理 |
 
 - **动作**
-  - 以独立仓的 `.github/workflows` + `packaging/` + `release_ship.py` 为主线。
-  - 把旧 launcher 的 SHA-256 **fail-closed** 自校验并入 exe 启动自校验。
-  - `00_Infrastructure`（**旧发布区唯一归属**，B2 已排除）整体转只读归档：`releases/` 7 个 `1.3.3-*` 载荷、`launcher/`、`active_release.json` / `previous_release.json` 指针、`deployment_manifest.json`、`bin/pm-as-agent.ps1`。
-- **验收证据**：新链路能出新版本；exe 在哈希不匹配时**拒绝启动**（fail-closed 实测）；`active_release.json` + `releases/<版本>/` + `deployment_manifest.json` + `prior_release.json` 一致。
-- **回退**：保留旧链归档，可临时回退发布入口（不覆盖已发布版本）。
-- **停止条件**：fail-closed 实测不通过则停止发布。
+  - (a) `00_Infrastructure`（**旧发布区唯一归属**，B2 已排除）整体转只读归档：`releases/` 7 个 `1.3.3-*` 载荷、`launcher/`、`active_release.json` / `previous_release.json` 指针、`deployment_manifest.json`、`bin/pm-as-agent.ps1`。
+  - (b) **已登记的已知差异：决定不补、只记录**（2026-12-10 用户拍板）。新 exe 启动器不做启动期载荷校验。理由：新模型是"整包 zip 整体替换"，完整性由下载 + Release 公布 SHA-256 保证（`release check-update` 会比对）；旧模型是"就地切版本"，才必须在启动时校验。**需要补校验的触发条件**：便携包局部解压失败、磁盘损坏、被就地篡改 —— 这些场景下新模型不会在启动时拒绝。
+- **验收证据**：旧链归档完整、可还原；新链路能出新版本（`release deploy` 自检 + 自动回滚可复现）；差异已登记且触发条件写明。
+- **回退**：保留旧链归档；新链发布失败由 `release deploy` 自动回滚。
+- **停止条件**：`release deploy` 自检或回滚实测不通过则停止发布。
 - **注**：正式打 tag / 出 Release / 产物晋级前，须另读 `release-build-reproducibility` 与 `production-readiness-review` 两个 specialist 并产出对应评审件（本节不豁免该流程）。
 
 ### B4 dogfood 接线
@@ -102,7 +110,7 @@
 - **动作**
   - `00_Obsidian_Base全局规范文件仓库` → **spec-vault 独立仓**（私有，只读挂载）。
   - 实际工程 → **proj-\* 独立仓**：`01_Project自动化项目管理`（含 `Python自动化项目总库` 与母体 `SW-2026-008_auto-pm`）、`0100_PLC自动化`（`DJ-2026-000/005/009/011`、`01_SharedLibraries`）、`SYS-2026-001_WorkspaceGovernance`。
-- **前置**：清理 `spec_registry.json` 内指向旧工作空间路径的引用，改为新仓地址。
+- **前置（缺一不动）**：① 私有规范库与各工程仓**各自先有离机副本**；② `spec_registry.json` 内指向旧工作空间路径的引用清点完毕并改为新仓地址；③ 本批只在 B3 / B4 稳定后进行（真实工程数据搬运不可逆，排在最后）。
 - **验收证据**：各新仓可独立 clone；规范库只读挂载仍可用（`auto-pm spec vault set "<路径>"`）；工程绑定不污染工程目录。
 - **回退**：新仓是复制，原件留归档。
 - **停止条件**：存在未解决的路径引用则停止该支。
