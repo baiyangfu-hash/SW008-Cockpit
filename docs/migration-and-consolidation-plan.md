@@ -4,11 +4,11 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 被退役对象 | 混装"大仓"（旧工作空间 + 部署源码 + 实际工程 + Obsidian 规范 + `00_Infrastructure` 产物 + 旧母体 `SW-2026-008` 同处一仓） |
+| 被退役对象 | 混装"大仓"（旧工作空间 + 部署源码 + 实际工程 + Obsidian 规范 + `00_Infrastructure` 产物 + 旧母体仓 同处一仓） |
 | 替代物 | **`SW008-Cockpit` 作为驾驶舱独立仓**（原地保留、不改名、继续公开），发布链沿用其 GitHub + exe 路线 |
 | 保留物 | 全治理（工位 / 账本 / 护栏 / roles / gates）在独立仓内继续存在并 dogfood；母体文档不搬入（B2 取消），母体技术事实以本文件清单形式记录 |
 | 理由 | 大仓无单一职责、无法独立发版、无法安全拆分；独立仓已有可运行的发布链与超集代码 |
-| 结束态 | 一个驾驶舱产品仓（公开）+ 一个规范库仓（spec-vault）+ 若干工程仓（proj-*）+ 一个私有账本仓（复用 `WorkSpacePM-state`）；大仓只读归档后退役 |
+| 结束态 | 一个驾驶舱产品仓（公开）+ 一个规范库仓（spec-vault）+ 若干工程仓（proj-*）+ 一个私有账本仓；大仓只读归档后退役 |
 | 支持窗口 | 无外部用户依赖旧发布（用户确认"旧发布没人用，另一台电脑自用"），故不设对外公告期，仅设本机观察期 |
 
 **先写入本文件，不改任何代码，不移动任何目录。** 本清单是执行前的唯一施工依据。
@@ -51,11 +51,11 @@
 
 | 项 | 静态 / 实测证据 | 结论 |
 | --- | --- | --- |
-| 新仓 vs 母体代码 | `SW008-Cockpit\auto_pm`（v1.3.5，git 检出，最新提交 2026-12-09）对旧母体 `...SW-2026-008...\auto_pm`（v1.3.3，非 git 检出，447 文件）做 Compare-Object + SHA-256 | **新仓是超集**：`OLD_only=0`、`NEW_only=58`、`common=447`、内容分叉 191。**母体没有新仓缺失的功能** |
-| 母体副本的 git 状态 | `WorkSpacePM-main\WorkSpacePM-main` 及其上级目录均**无 `.git`** | 母体只是**快照**，不能"切分支/挑提交"，只能整体冻结归档 |
+| 新仓 vs 母体代码 | `SW008-Cockpit\auto_pm`（v1.3.5，git 检出，最新提交 2026-12-09）对旧母体 `<母体路径>\auto_pm`（v1.3.3，非 git 检出，447 文件）做 Compare-Object + SHA-256 | **新仓是超集**：`OLD_only=0`、`NEW_only=58`、`common=447`、内容分叉 191。**母体没有新仓缺失的功能** |
+| 母体副本的 git 状态 | 母体快照目录及其上级目录均**无 `.git`** | 母体只是**快照**，不能"切分支/挑提交"，只能整体冻结归档 |
 | 旧发布指针 | `00_Infrastructure\auto_pm\active_release.json` = `1.3.3-51ea07b`（2026-11-30） | 旧发布现役指针在 `00_Infrastructure`，转归档 |
 | 旧副本 | `00_Infrastructure\auto_pm\auto_pm\旧副本不维护说明.md`（1.2.4） | 早已声明不维护、不发布 |
-| 账本异地备份配置 | `...SW-2026-008...\scripts\state_backup.json` → `https://github.com/baiyangfu-hash/WorkSpacePM-state`（私有，main，stale 24h） | 账本仓 = `baiyangfu-hash/WorkSpacePM-state` |
+| 账本异地备份配置 | 母体 `scripts\state_backup.json` 指向私有账本仓（main，stale 24h） | 账本仓 = `<私有账本仓>` |
 | 账本本机痕迹 | `.auto-pm` 目录 mtime = 2026-12-01 09:47；**本机无 `continuity.db`** | 活账本已不在本机；备份仓大概率陈旧（远超 24h 阈值） |
 | 母体已知缺陷 | `docs/architecture-assessment.md` 点名三处：`paths.py` 从包位置推算偏好、控制根默认落进工程 `.auto-pm`、发布运维依赖工程根脚本 | 新仓已按此重构并发布 `release-notes\v1.3.5.md`（解除接管 + 恢复重绑定） |
 | 唯一快照位置 | 用户自述：git 快照在**另一台已损坏的电脑**上 | 当前**没有任何独立 / 不可变副本**，备份冗余 = 0（最高风险项） |
@@ -80,9 +80,9 @@
 
 - **动作 / 结果**
   1. 只读冻结标记：`_FROZEN_迁移冻结.md`（新增，不改动原内容）。
-  2. 本机归档：`_migration\B0\` 下 3 个 git bundle（`_v135_test_copy` / `DJ-2026-005` / `SW008-Cockpit`，均 `git bundle verify` = `is okay`）+ `源程序` / `图纸` / `规范` 三个 zip；母体 `WorkSpacePM-main.zip`（201 MB）留原位。
+  2. 本机归档：`_migration\B0\` 下 3 个 git bundle（`_v135_test_copy` / `<PLC 工程>` / `SW008-Cockpit`，均 `git bundle verify` = `is okay`）+ `源程序` / `图纸` / `规范` 三个 zip；母体 `<大仓归档>.zip`（201 MB）留原位。
   3. 校验：`_migration\B0\SHA256SUMS-B0.txt`（UTF-8 无 BOM）。
-  4. **离机副本**：用户裁定 `_v135_test_copy` / `DJ-2026-005` 仅为测试文件，不要求离机；离机闭环转由 B2（文档）与 B5（规范库）承担。
+  4. **离机副本**：用户裁定 `_v135_test_copy` / `<PLC 工程>` 仅为测试文件，不要求离机；离机闭环转由 B2（文档）与 B5（规范库）承担。
 - **验收证据**：`SHA256SUMS-B0.txt` 校验通过；bundle `verify` 全绿；无"独有且无离机副本"的资产遗留。
 - **回退**：纯新增副本，无需回退。
 - **Red flag 覆盖**：防止"旧系统退役后仍留数据/成本" —— 归档是本机可恢复副本，离机由 B2/B5 补。
@@ -102,12 +102,12 @@
 
 | 目录 | 实测内容 | 性质 | 结论 |
 | --- | --- | --- | --- |
-| `01_Project自动化项目管理` | `Python自动化项目总库\{02_在研项目,03_归档,智能体团队}`（含母体 SW-2026-008 本体）、`.trae\rules`、`00_通用规范` | 实际工程库 | 无关，归 B5 工程仓 |
-| `0100_PLC自动化` | `DJ-2026-000/005/009/011`（`OB1`/`FB100`/`DB1`/`PRD`/`Test`）、`01_SharedLibraries`、`_archive` | 实际 PLC 工程 | 无关，归 B5 工程仓 |
-| `docs` | `handover\`（28 份操作手册）、`design\`、`功能清单.md` | 母体操作手册 | 引用 `SW8/`、`roles/shared/refs/agents_附录/`、`reviews/tools/audit_pr.py`、`.trae/`——新仓无这些路径；搬入即制造第二本冲突规则书 |
+| <工程库> | 在研 / 归档 / 智能体团队子库（含母体仓本体）、`.trae\rules`、`00_通用规范` | 实际工程库 | 无关，归 B5 工程仓 |
+| <PLC 工程库> | 4 个 PLC 工程（`OB1`/`FB100`/`DB1`/`PRD`/`Test`）、`01_SharedLibraries`、`_archive` | 实际 PLC 工程 | 无关，归 B5 工程仓 |
+| `docs` | `handover\`（28 份操作手册）、`design\`、`功能清单.md` | 母体操作手册 | 引用 `<母体路径>/`、`roles/shared/refs/agents_附录/`、`reviews/tools/audit_pr.py`、`.trae/`——新仓无这些路径；搬入即制造第二本冲突规则书 |
 | `reviews` | 审计报告、签字检查、`patches\`、`rel7-switch-evidence\`（`d07m_db_backup.txt`、`d07m_deploy*.out`） | 审计/部署证据 | 无关，属历史证据，留归档 |
 | `roles` | 6 个角色包（`role.json`+`SKILL.md`） | 角色包 | 新仓已有一模一样的 6 个，无需搬 |
-| `SYS-2026-001_WorkspaceGovernance` | 治理项目文档 | 独立治理项目 | 归 B5 工程仓 / 归档 |
+| <治理工程> | 治理项目文档 | 独立治理项目 | 归 B5 工程仓 / 归档 |
 | `管理工具测试` | `.gitkeep`+`README.md` | 占位 | 无 |
 
 - **验收证据**：新仓 `AGENTS.md` / `HANDOFF.md` / `roles/` / `docs/` 已自成一套，可独立构建、独立发布，不依赖母体文档。
@@ -142,8 +142,8 @@
 ### B5 拆旁支
 
 - **动作**
-  - `00_Obsidian_Base全局规范文件仓库` → **spec-vault 独立仓**（私有，只读挂载）。
-  - 实际工程 → **proj-\* 独立仓**：`01_Project自动化项目管理`（含 `Python自动化项目总库` 与母体 `SW-2026-008_auto-pm`）、`0100_PLC自动化`（`DJ-2026-000/005/009/011`、`01_SharedLibraries`）、`SYS-2026-001_WorkspaceGovernance`。
+  - 私有规范库（Obsidian 全局规范）→ **spec-vault 独立仓**（私有，只读挂载）。
+  - 实际工程 → **proj-\* 独立仓**：<工程库>（含母体仓 `auto_pm`）、<PLC 工程库>（4 个 PLC 工程、`01_SharedLibraries`）、<治理工程>。
 - **前置（缺一不动）**：① 私有规范库与各工程仓**各自先有离机副本**；② `spec_registry.json` 内指向旧工作空间路径的引用清点完毕并改为新仓地址；③ 本批只在 B3 / B4 稳定后进行（真实工程数据搬运不可逆，排在最后）。
 - **验收证据**：各新仓可独立 clone；规范库只读挂载仍可用（`auto-pm spec vault set "<路径>"`）；工程绑定不污染工程目录。
 - **回退**：新仓是复制，原件留归档。
@@ -164,9 +164,9 @@
 
 ## 账本处置结论（Ledger Disposition）
 
-- **不复用活账本**：本机无 `continuity.db`，备份仓 `baiyangfu-hash/WorkSpacePM-state` 大概率陈旧（>24h）。
+- **不复用活账本**：本机无 `continuity.db`，备份仓 <私有账本仓> 大概率陈旧（>24h）。
 - **只作历史证据留存**：旧备份保留在归档中，不作为新仓活账本。
-- **新仓重建账本**：独立仓在 B4 用自身 exe 重建 `.auto-pm/continuity.db`（不入 Git），异地备份继续指向**私有** `WorkSpacePM-state` 仓。
+- **新仓重建账本**：独立仓在 B4 用自身 exe 重建 `.auto-pm/continuity.db`（不入 Git），异地备份继续指向**私有**账本仓。
 - **公开 / 私有边界**：代码仓公开、账本仓私有；push 前仍走脱敏 + 事件链校验（`lease_token → REDACTED:<fingerprint>`）。
 
 ## 最终退役清单（Final Retirement Checklist）
