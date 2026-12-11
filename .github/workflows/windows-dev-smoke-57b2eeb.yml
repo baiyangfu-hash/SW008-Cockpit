@@ -1,0 +1,118 @@
+name: Isolated Windows development smoke
+on:
+  push:
+    branches: [codex/windows-env-smoke-57b2eeb]
+permissions:
+  contents: read
+jobs:
+  windows-smoke:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '4faff0327bfb0b544bc575bd759f8dc1f3f2571a'
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - name: Prepare twice and verify offline with outbound traffic blocked
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = (Get-Command python.exe).Source
+          $venv = Join-Path $PWD '.venv-windows\Scripts\python.exe'
+          $entry = Join-Path $PWD 'scripts\windows_dev_env.py'
+          for ($run = 1; $run -le 2; $run++) {
+            $report = & $base -B $entry setup
+            if ($LASTEXITCODE -ne 0) { throw "setup $run failed" }
+            $info = ($report -join "`n") | ConvertFrom-Json
+            $current = @(Get-Item -LiteralPath $info.git.path, $venv | ForEach-Object LastWriteTimeUtc)
+            if ($run -eq 1) { $first = $current }
+            elseif (Compare-Object $first $current) { throw 'setup did not reuse existing tools' }
+            Write-Host "setup $run passed ($($info.git.version))"
+          }
+
+          $ip = ([Net.Dns]::GetHostAddresses('pypi.org') |
+            Where-Object AddressFamily -eq InterNetwork | Select-Object -First 1).IPAddressToString
+          if (-not $ip) { throw 'Cannot establish IPv4 control address' }
+          $probe = "import socket,sys`ntry:`n socket.create_connection((sys.argv[1],443),4).close()`nexcept OSError:`n sys.exit(41)"
+          $pythonPrograms = @($base, $venv) | Sort-Object -Unique
+          foreach ($program in $pythonPrograms) {
+            & $program -I -B -c $probe $ip
+            if ($LASTEXITCODE -ne 0) { throw "Online control failed for $program" }
+          }
+          $programs = @($pythonPrograms) + @($info.git.path, $info.git.core_path)
+          $group = "SW008 smoke $([guid]::NewGuid())"
+          try {
+            foreach ($program in ($programs | Sort-Object -Unique)) {
+              New-NetFirewallRule -DisplayName $group -Group $group -Profile Any -Direction Outbound `
+                -Action Block -Program $program | Out-Null
+            }
+            foreach ($program in $pythonPrograms) {
+              & $program -I -B -c $probe $ip
+              if ($LASTEXITCODE -ne 41) { throw "Outbound TCP was not blocked for $program" }
+            }
+            $receipt = & $base -B $entry check
+            if ($LASTEXITCODE -ne 0) { throw 'Offline check failed' }
+            $receipt | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\sw008-env.json"
+            Write-Host 'Offline check passed with both Python executables blocked'
+          } finally {
+            Get-NetFirewallRule -Group $group -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          }
+          & $base -I -B -c $probe $ip
+          if ($LASTEXITCODE -ne 0) { throw 'Online control did not recover' }
+      - name: Run three existing tests from the installed wheel
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $venv = Join-Path $root '.venv-windows\Scripts\python.exe'
+          $scratch = New-Item -ItemType Directory "$env:RUNNER_TEMP\sw008-smoke"
+          $suite = New-Item -ItemType Directory (Join-Path $scratch.FullName 'tests')
+          $wheels = New-Item -ItemType Directory (Join-Path $scratch.FullName 'wheel')
+          python -I -B -m pip --disable-pip-version-check wheel --no-deps --wheel-dir $wheels.FullName $root
+          if ($LASTEXITCODE -ne 0) { throw 'Wheel build failed' }
+          $wheel = @(Get-ChildItem $wheels.FullName -Filter 'auto_pm-*.whl')
+          if ($wheel.Count -ne 1) { throw 'Expected one cockpit wheel' }
+          & $venv -I -B -m pip --disable-pip-version-check install --no-deps --no-index $wheel[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Wheel install failed' }
+          Copy-Item tests/unit_portable/test_m1_hooks.py,tests/unit_portable/test_r1_worktree.py $suite.FullName
+
+          $git = (Get-Content -Raw "$env:RUNNER_TEMP\sw008-env.json" | ConvertFrom-Json).git
+          $cmd = Split-Path -Parent $git.path
+          $helpers = Join-Path (Split-Path -Parent $cmd) 'usr\bin'
+          $env:PATH = "$cmd;$helpers;$env:PATH"
+          $env:NoDefaultCurrentDirectoryInExePath = '1'
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          $env:GIT_CONFIG_GLOBAL = 'NUL'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $runner = @'
+          import runpy, sys
+          from pathlib import Path
+          import auto_pm
+          assert Path(auto_pm.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), auto_pm.__file__
+          source, *probe_args = sys.argv[1:]
+          scripts = str(Path(source) / "scripts")
+          sys.path.insert(0, scripts)
+          probe = runpy.run_path(str(Path(scripts) / "windows_dev_env.py"))["VERIFY_PROBE"]
+          sys.path.remove(scripts)
+          sys.argv = [sys.argv[0], *probe_args]
+          exec(probe, {"__name__": "__main__"})
+          '@
+          $runnerPath = Join-Path $scratch.FullName 'verify_installed.py'
+          $runner | Set-Content -Encoding utf8 $runnerPath
+          $cases = @(
+            'test_m1_hooks.py::test_conflict_preserves_both_hooks_and_original_still_runs',
+            'test_m1_hooks.py::test_both_installed_hooks_run_without_a_project_launcher',
+            'test_r1_worktree.py::test_linked_personal_commit_uses_primary_change_and_ledger'
+          )
+          Push-Location $suite.FullName
+          try {
+            & $venv -I -B -X utf8 $runnerPath $root $git.path $git.exec_path $git.core_path `
+              $git.launcher_sha256 $git.core_sha256 $suite.FullName @cases
+            if ($LASTEXITCODE -ne 0) { throw 'Installed-wheel smoke failed' }
+          } finally {
+            Pop-Location
+          }
