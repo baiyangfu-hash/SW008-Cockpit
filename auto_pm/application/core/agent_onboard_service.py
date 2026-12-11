@@ -58,6 +58,7 @@ from auto_pm.contracts.workspace_context import WorkspaceContext
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalRegistrationAccessError,
     PersonalWorkspaceError,
     checkout_identity,
     personal_state_root,
@@ -96,6 +97,13 @@ def _personal_registration_unavailable() -> AgentOnboardError:
         "当前会话看不到交接所需的原个人登记。请由原桌面用户在工程中心核对接管状态；"
         "若登记正常，请按客户端权限流程，授权在原用户桌面会话执行同一条只读命令。",
         reason_code="PERSONAL_REGISTRATION_UNAVAILABLE",
+    )
+
+
+def _handoff_source_unavailable() -> AgentOnboardError:
+    return AgentOnboardError(
+        "当前会话无法确认旧交接入口的登记来源。请在工程中心核对原工程并重新复制入口。",
+        reason_code="HANDOFF_SOURCE_UNAVAILABLE",
     )
 
 
@@ -254,36 +262,49 @@ class AgentOnboardService:
         return f"LOCAL-{slot.name[:16].upper()}"
 
     def _resolve_single_project(
-        self, project_id: str, *, expect_identity: str = "", personal_handoff: bool = False,
+        self, project_id: str, *, expect_identity: str = "",
+        personal_handoff: bool = False, team_handoff: bool = False,
     ) -> tuple[WorkspaceContext, Path, Path | None, str]:
         """Resolve ONLY the requested project without touching or validating sibling projects."""
-        if personal_handoff and not (project_id.strip() and expect_identity.strip()):
-            raise AgentOnboardError("个人交接入口须同时提供项目编号与绑定身份。请从原工程中心重新复制入口。")
+        if personal_handoff and team_handoff:
+            raise AgentOnboardError("交接入口只能指定一种登记来源。请从原工程中心重新复制入口。")
+        if (personal_handoff or team_handoff) and not (project_id.strip() and expect_identity.strip()):
+            raise AgentOnboardError("交接入口须同时提供项目编号与绑定身份。请从原工程中心重新复制入口。")
         selected = project_id.strip() or self._single_unambiguous_project_id()
-        # v1.3.5 personal root commands did not mark their source. A present team
-        # registry retains precedence even if a team ID happens to have this shape.
-        legacy_local = bool(_LOCAL_PROJECT_ID.fullmatch(selected)) and not os.path.lexists(
-            self._control_root / REGISTRY
+        has_team_registry = os.path.lexists(self._control_root / REGISTRY)
+        # Legacy argv contains no provenance. Even a LOCAL-shaped project ID can be a team's ID.
+        ambiguous_legacy = not (personal_handoff or team_handoff or has_team_registry) and bool(
+            _LOCAL_PROJECT_ID.fullmatch(selected) or expect_identity.strip()
         )
         try:
-            slot = personal_state_root(self._control_root)
-        except PersonalWorkspaceError as error:
-            if (personal_handoff or legacy_local) and isinstance(error.__cause__, PermissionError):
+            slot = None if team_handoff and not has_team_registry else personal_state_root(self._control_root)
+        except PersonalRegistrationAccessError as error:
+            if personal_handoff:
                 raise _personal_registration_unavailable() from error
+            if ambiguous_legacy:
+                raise _handoff_source_unavailable() from error
             raise AgentOnboardError(str(error)) from error
-        if slot is None:
-            if personal_handoff or (legacy_local and expect_identity.strip()):
-                raise _personal_registration_unavailable()
-            if legacy_local:
-                raise _personal_project_not_registered()
+        except PersonalWorkspaceError as error:
+            raise AgentOnboardError(str(error)) from error
+        if slot is None and personal_handoff:
+            raise _personal_registration_unavailable()
+        if slot is None and ambiguous_legacy:
+            raise _handoff_source_unavailable()
+        require_personal = personal_handoff or (not has_team_registry and slot is not None)
         try:
             context = WorkspaceContextService(
                 str(self._control_root),
                 execution_root=str(self._workspace_root),
             ).resolve(
-                project_id=selected, start_path=self._control_root, require_personal=personal_handoff or legacy_local,
+                project_id=selected, start_path=self._control_root,
+                require_personal=require_personal, require_team=team_handoff,
             )
         except (WorkspaceContextError, PersonalWorkspaceError, OSError, ValueError) as error:
+            if require_personal and (
+                isinstance(error, PersonalRegistrationAccessError)
+                or isinstance(error.__cause__, PersonalRegistrationAccessError)
+            ):
+                raise _personal_registration_unavailable() from error
             raise AgentOnboardError(str(error)) from error
 
         project_root = (self._control_root / context.subject.path).resolve()
@@ -291,8 +312,12 @@ class AgentOnboardService:
             raise AgentOnboardError(f"已登记项目目录不存在：{context.subject.path}")
         try:
             identity = _binding_identity(self._control_root, context.subject_project_id, project_root, slot=slot)
+        except PersonalRegistrationAccessError as error:
+            if context.subject.source == "personal-workspace":
+                raise _personal_registration_unavailable() from error
+            raise AgentOnboardError(str(error)) from error
         except (PersonalWorkspaceError, OSError) as error:
-            raise AgentOnboardError(f"无法核验项目目录身份：{error}") from error
+            raise AgentOnboardError("无法核验项目目录身份，请在工程中心核对原工程。") from error
         return context, project_root, slot, identity
 
     def build_handoff(self, project_id: str, *, cli_argv: Sequence[str]) -> dict[str, Any]:
@@ -301,7 +326,7 @@ class AgentOnboardService:
         if not requested:
             raise AgentOnboardError("请先在驾驶舱中选择一个已登记项目，再复制入门入口。")
         context, project_root, _slot, identity = self._resolve_single_project(requested)
-        personal_flag = ["--personal-handoff"] if context.subject.source == "personal-workspace" else []
+        source_flag = "--personal-handoff" if context.subject.source == "personal-workspace" else "--team-handoff"
         argv = [
             *cli_argv,
             "agent",
@@ -310,7 +335,7 @@ class AgentOnboardService:
             context.subject_project_id,
             "--expect-identity",
             identity,
-            *personal_flag,
+            source_flag,
             "--json",
         ]
         clarify_argv = [
@@ -321,7 +346,7 @@ class AgentOnboardService:
             context.subject_project_id,
             "--expect-identity",
             identity,
-            *personal_flag,
+            source_flag,
             "--objective",
             "<用户需求原文>",
             "--json",
@@ -356,6 +381,7 @@ class AgentOnboardService:
         project_id: str = "",
         expect_identity: str = "",
         personal_handoff: bool = False,
+        team_handoff: bool = False,
         objective: str = "",
         acceptance_criteria: Sequence[str] = (),
         scope_paths: Sequence[str] = (),
@@ -363,7 +389,7 @@ class AgentOnboardService:
         """Project-bound read-only requirement clarity gate before submitting any pending scope card."""
         observed_at = datetime.now(UTC).isoformat()
         context, project_root, _slot, identity = self._resolve_single_project(
-            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff,
+            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(
@@ -763,12 +789,13 @@ class AgentOnboardService:
         return stage, next_action, role_info, stack_role_id
 
     def onboard(
-        self, *, project_id: str = "", expect_identity: str = "", personal_handoff: bool = False,
+        self, *, project_id: str = "", expect_identity: str = "",
+        personal_handoff: bool = False, team_handoff: bool = False,
     ) -> dict[str, Any]:
         """Run a pure read-only single-project onboarding check and return structured guidance."""
         observed_at = datetime.now(UTC).isoformat()
         context, project_root, slot, identity = self._resolve_single_project(
-            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff,
+            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(

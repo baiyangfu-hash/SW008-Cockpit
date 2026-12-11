@@ -32,7 +32,16 @@ def run(argv: list[str], environment: dict[str, str], code: int) -> dict[str, An
 
 
 def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
-    copied = json.loads(clipboard.read_text(encoding="utf-8-sig").splitlines()[-1])
+    # Keep both installed argv from the native clipboard and fill only the requirement fields.
+    clarify, copied = [
+        json.loads(line)
+        for line in clipboard.read_text(encoding="utf-8-sig").splitlines()
+        if line.startswith("[")
+    ]
+    objective_position = clarify.index("--objective") + 1
+    assert clarify[objective_position] == "<用户需求原文>"
+    clarify[objective_position] = "明确合成说明文档的只读核验步骤"
+    clarify += ["--acceptance", "README.md 可读取", "--scope", "README.md"]
     executable = bundle / "runtime/python.exe"
     assert Path(copied[0]).resolve() == executable.resolve()
     assert Path(copied[5]).resolve() == (bundle / "trial_cli.py").resolve()
@@ -40,6 +49,9 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
     assert Path(copied[copied.index("--control-root") + 1]).resolve() == root.resolve()
     assert copied[-1] == "--json" and ("agent", "onboard") == tuple(copied[10:12])
     assert (_PERSONAL_FLAG in copied) is (not baseline)
+    assert clarify[:11] == copied[:11] and clarify[11] == "clarify"
+    assert clarify[12 : clarify.index("--objective")] == copied[12:-1]
+    assert "--json" in clarify
     identity_position = copied.index("--expect-identity") + 1
     original_env = os.environ.copy()
     original = run(copied, original_env, 0)
@@ -47,17 +59,25 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
     project = original["project"]
     assert project["source"] == "personal-workspace" and project["managed_git"] is True
     assert project["binding_identity"] == copied[identity_position]
+    clarification = run(clarify, original_env, 0)
+    assert clarification["ok"] and clarification["read_only"]
+    assert clarification["project"]["project_id"] == project["project_id"]
+    assert clarification["project"]["binding_identity"] == project["binding_identity"]
+    assert clarification["validated_scope_paths"] == ["README.md"]
 
     redirected = root.parent / "agent-redirected-appdata"
     redirected.mkdir()
     isolated = {**original_env, "LOCALAPPDATA": str(redirected)}
     blocked = run(copied, isolated, 1)
     assert blocked["ok"] is False and "project" not in blocked
-    if baseline:
-        assert "Workspace Registry 不存在" in blocked["reason"]
-    else:
-        assert blocked["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
-    assert not any(redirected.iterdir()), "Onboard changed the empty profile"
+    blocked_clarify = run(clarify, isolated, 1)
+    assert blocked_clarify["ok"] is False and "project" not in blocked_clarify
+    for refusal in (blocked, blocked_clarify):
+        if baseline:
+            assert "Workspace Registry 不存在" in refusal["reason"]
+        else:
+            assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+    assert not any(redirected.iterdir()), "Copied commands changed the empty profile"
 
     if not baseline:
         legacy = [part for part in copied if part != _PERSONAL_FLAG]
@@ -65,7 +85,11 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
             run(legacy, original_env, 0)["project"]["binding_identity"]
             == project["binding_identity"]
         )
-        assert run(legacy, isolated, 1)["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+        neutral = run(legacy, isolated, 1)
+        assert (
+            neutral["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
+            and "授权" not in neutral["reason"]
+        )
 
     wrong_env = {
         **isolated,
@@ -94,7 +118,11 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
     wrong_argv = copied.copy()
     wrong_argv[identity_position] = "0" * 24
     wrong_identity = run(wrong_argv, original_env, 1)
-    for refusal in (wrong_account, wrong_identity):
+    clarify_wrong_profile = run(clarify, wrong_env, 1)
+    wrong_clarify = clarify.copy()
+    wrong_clarify[identity_position] = "0" * 24
+    clarify_wrong_identity = run(wrong_clarify, original_env, 1)
+    for refusal in (wrong_account, wrong_identity, clarify_wrong_profile, clarify_wrong_identity):
         assert refusal["ok"] is False and "project" not in refusal
         assert "项目绑定身份与交接时不一致" in refusal["reason"]
         if not baseline:
@@ -120,6 +148,18 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
                 "wrong_profile": 1,
                 "wrong_identity": 1,
                 "authorized_retry": 0,
+                "clarify": {
+                    "authorized_original": 0,
+                    "read_only": clarification["read_only"],
+                    "original_binding": True,
+                    "validated_scope_paths": clarification["validated_scope_paths"],
+                    "redirected": {
+                        "exit": 1,
+                        "reason": blocked_clarify.get("reason_code", "missing_team_registry"),
+                    },
+                    "wrong_profile": 1,
+                    "wrong_identity": 1,
+                },
             }
         )
     )

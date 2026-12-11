@@ -13,7 +13,8 @@ import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
+    PathAccessDeniedError,
     is_link_like,
     require_control_root,
     require_governed_worktree,
@@ -31,6 +33,27 @@ from auto_pm.infrastructure.ledger_binding import BINDING_FILE
 
 class PersonalWorkspaceError(RuntimeError):
     """The personal workspace could not be identified safely."""
+
+
+class PersonalRegistrationAccessError(PersonalWorkspaceError):
+    """The current session cannot read its account-local registration."""
+
+
+@contextmanager
+def personal_registration_access() -> Iterator[None]:
+    try:
+        yield
+    except (PermissionError, PathAccessDeniedError) as error:
+        raise PersonalRegistrationAccessError("当前会话无法读取个人登记。") from error
+
+
+def _registration_exists(path: Path) -> bool:
+    with personal_registration_access():
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+    return True
 
 
 _GIT_BINDING = Path("managed-git", "identity.json")
@@ -135,13 +158,15 @@ def personal_data_directory() -> Path:
 
 
 def _path_bucket(root: Path) -> Path:
-    return personal_data_directory() / "personal-workspaces" / _digest(os.path.normcase(str(root)))[:24]
+    with personal_registration_access():
+        return personal_data_directory() / "personal-workspaces" / _digest(os.path.normcase(str(root)))[:24]
 
 
 def _require_separate(root: Path, bucket: Path) -> None:
     if bucket.is_relative_to(root) or root.is_relative_to(bucket.parent):
         raise PersonalWorkspaceError("个人数据目录与工程相互重叠，请选择工程文件夹或独立的用户数据目录。")
-    require_safe_workspace_path(Path(bucket.anchor), bucket, label="个人数据目录")
+    with personal_registration_access():
+        require_safe_workspace_path(Path(bucket.anchor), bucket, label="个人数据目录")
     # This only chooses a storage destination. ApprovalProofService continues
     # to check the original engineering root and every ancestral .git marker.
     for parent in (bucket, *bucket.parents):
@@ -160,12 +185,13 @@ def require_no_legacy_ledger(root: Path) -> None:
 
 
 def _identity_record(slot: Path, name: Path = Path("identity.json")) -> dict[str, object]:
-    path = require_safe_workspace_path(Path(slot.anchor), slot / name, label="个人账本身份")
-    metadata = path.stat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-        raise PersonalWorkspaceError("个人账本身份记录不是普通文件。")
-    with path.open(encoding="utf-8") as stream:
-        content = stream.read(16_385)
+    with personal_registration_access():
+        path = require_safe_workspace_path(Path(slot.anchor), slot / name, label="个人账本身份")
+        metadata = path.stat()
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+            raise PersonalWorkspaceError("个人账本身份记录不是普通文件。")
+        with path.open(encoding="utf-8") as stream:
+            content = stream.read(16_385)
     if len(content) > 16_384:
         raise PersonalWorkspaceError("个人账本身份记录过大。")
     recorded = json.loads(content)
@@ -184,17 +210,17 @@ def _read_slot(slot: Path, root: Path, identity: str) -> Path:
 def _read_binding(root: Path, bucket: Path, plain: str, current: str) -> Path | None:
     original = bucket / plain[:24]
     direct = bucket / current[:24]
-    if not os.path.lexists(original):
-        if not os.path.lexists(direct):
+    if not _registration_exists(original):
+        if not _registration_exists(direct):
             return None
         _read_slot(direct, root, current)
         if rebound_git_identity(direct) not in ("", current):
             raise PersonalWorkspaceError("受管 Git 身份已改变，原账本已保留。")
         return direct
     _read_slot(original, root, plain)
-    if os.path.lexists(original / _GIT_BINDING.parent):
+    if _registration_exists(original / _GIT_BINDING.parent):
         if (
-            plain == current or direct == original or os.path.lexists(direct)
+            plain == current or direct == original or _registration_exists(direct)
             or _identity_record(original, _GIT_BINDING) != {"schema": 1, "git_identity": current}
         ):
             raise PersonalWorkspaceError("受管 Git 身份已改变或存在重复登记，原账本已保留。")
@@ -227,17 +253,17 @@ def personal_state_root(workspace_root: str | Path, *, include_detached: bool = 
         bucket = _path_bucket(root)
         if root.is_relative_to(bucket.parent):
             return _managed_worktree_slot(root, bucket.parent)
-        if not os.path.lexists(bucket):
+        if not _registration_exists(bucket):
             return None
         _require_separate(root, bucket)
         slot = _read_binding(root, bucket, *checkout_identities(root))
         if slot is None:
             raise PersonalWorkspaceError("此位置的本地工程已更换。请重新选择工程；前一份工程的个人记录已保留。")
-        if not include_detached and os.path.lexists(slot / _DETACHED):
+        if not include_detached and _registration_exists(slot / _DETACHED):
             raise PersonalWorkspaceError("此工程已解除接管。请从工程中心确认重新接管；个人记录已保留。")
         return slot
     except (OSError, ValueError, ControlRootGuardError) as error:
-        raise PersonalWorkspaceError(f"无法核实个人工作区：{error}") from error
+        raise PersonalWorkspaceError("无法核实个人工作区的登记或工程路径，请在工程中心核对原记录。") from error
 
 
 def enclosing_personal_workspace(folder: Path) -> Path | None:
@@ -368,7 +394,7 @@ def publish_git_binding(slot: Path, identity: str, verify_plan: Callable[[], Non
 
 def rebound_git_identity(slot: Path) -> str:
     """Return the confirmed Git identity for rotating entries after rebinding."""
-    if not os.path.lexists(slot / _GIT_BINDING.parent):
+    if not _registration_exists(slot / _GIT_BINDING.parent):
         return ""
     identity = _identity_record(slot, _GIT_BINDING).get("git_identity")
     if not isinstance(identity, str) or len(identity) != 64:

@@ -172,6 +172,7 @@ def desk(ctx: click.Context, action: str, project_id: str, request_id: str) -> N
 @click.option("--project-id", default="", help="已登记项目编号（多项目工作区必须显式指定）")
 @click.option("--expect-identity", default="", help="驾驶舱窗口交接的项目绑定身份摘要")
 @click.option("--personal-handoff", is_flag=True, help="要求使用原个人登记")
+@click.option("--team-handoff", is_flag=True, help="要求使用原团队名册")
 @click.option("--json", "as_json", is_flag=True, help="机器可读 JSON 输出")
 @click.pass_context
 def onboard(
@@ -179,6 +180,7 @@ def onboard(
     project_id: str,
     expect_identity: str,
     personal_handoff: bool,
+    team_handoff: bool,
     as_json: bool,
 ) -> None:
     """单项目只读入门体检：零落盘、不扫描兄弟项目、不联网、输出阶段与岗位角色引导。"""
@@ -205,6 +207,7 @@ def onboard(
             project_id=project_id,
             expect_identity=expect_identity,
             personal_handoff=personal_handoff,
+            team_handoff=team_handoff,
         )
     except (AgentOnboardError, OSError, ValueError) as error:
         if as_json:
@@ -249,6 +252,7 @@ def onboard(
 @click.option("--project-id", default="", help="已登记项目编号（多项目工作区必须显式指定）")
 @click.option("--expect-identity", default="", help="驾驶舱窗口交接的项目与个人账本绑定身份摘要")
 @click.option("--personal-handoff", is_flag=True, help="要求使用原个人登记")
+@click.option("--team-handoff", is_flag=True, help="要求使用原团队名册")
 @click.option("--objective", default="", help="负责人提出的需求目标原文")
 @click.option("--acceptance", "acceptance_criteria", multiple=True, help="可机判验收标准（可重复）")
 @click.option("--scope", "scope_paths", multiple=True, help="拟修改项目内相对路径（可重复）")
@@ -259,6 +263,7 @@ def clarify(
     project_id: str,
     expect_identity: str,
     personal_handoff: bool,
+    team_handoff: bool,
     objective: str,
     acceptance_criteria: tuple[str, ...],
     scope_paths: tuple[str, ...],
@@ -289,6 +294,7 @@ def clarify(
             project_id=project_id,
             expect_identity=expect_identity,
             personal_handoff=personal_handoff,
+            team_handoff=team_handoff,
             objective=objective,
             acceptance_criteria=acceptance_criteria,
             scope_paths=scope_paths,

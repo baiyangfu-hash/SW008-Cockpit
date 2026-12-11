@@ -751,11 +751,13 @@ def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
         other.setenv(data_home, str(redirected))
         if sys.platform == "darwin":
             other.setenv("HOME", str(redirected))
-        for argv in (copied, legacy):
-            refusal = run(argv, 1)
-            assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
-            assert refusal["ok"] is False and "project" not in refusal
-            assert "授权" in refusal["reason"] and str(slot) not in refusal["reason"]
+        refusal = run(copied, 1)
+        assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+        assert refusal["ok"] is False and "project" not in refusal
+        assert "授权" in refusal["reason"] and str(slot) not in refusal["reason"]
+        neutral = run(legacy, 1)
+        assert neutral["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
+        assert "授权" not in neutral["reason"]
         assert run([*prefix, "agent", "onboard", "--json"], 1)["reason_code"] == "PERSONAL_PROJECT_NOT_REGISTERED"
         assert _snapshot_tree(redirected) == {}
 
@@ -771,6 +773,126 @@ def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
     assert run(wrong, 1)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
     assert run(copied)["project"]["binding_identity"] == handoff["binding_identity"]
     assert _snapshot_tree(slot) == before
+
+
+@pytest.mark.parametrize("probe", ["is_symlink", "lstat"])
+def test_copied_personal_handoff_preserves_registration_access_denial(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, probe: str,
+) -> None:
+    project = tmp_path / "synthetic personal"
+    project.mkdir()
+    slot = register_personal_workspace(project)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    handoff = AgentOnboardService(project).build_handoff(pid, cli_argv=["-w", str(project)])
+    before = _snapshot_tree(isolated_profile)
+    runner = CliRunner()
+    original = getattr(Path, probe)
+
+    def deny_bucket(path: Path) -> Any:
+        if path == slot.parent:
+            raise PermissionError(13, "synthetic denied registration probe", str(path))
+        return original(path)
+
+    with monkeypatch.context() as denial:
+        denial.setattr(Path, probe, deny_bucket)
+        for key in ("command", "clarify_command_template"):
+            argv = handoff[key]
+            result = runner.invoke(cli, argv)
+            assert result.exit_code == 1, result.output
+            refusal = json.loads(result.output)
+            assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+            assert str(slot.parent) not in refusal["reason"]
+            assert "project" not in refusal
+
+            legacy = runner.invoke(cli, [arg for arg in argv if arg != "--personal-handoff"])
+            assert legacy.exit_code == 1, legacy.output
+            reason = json.loads(legacy.output)
+            assert reason["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
+            assert "授权" not in reason["reason"] and str(slot.parent) not in reason["reason"]
+
+    assert _snapshot_tree(isolated_profile) == before
+
+    def broken_bucket(path: Path) -> Any:
+        if path == slot.parent:
+            raise OSError(5, "synthetic registration I/O failure", str(path))
+        return original(path)
+
+    with monkeypatch.context() as broken:
+        broken.setattr(Path, probe, broken_bucket)
+        result = runner.invoke(cli, handoff["command"])
+        assert result.exit_code == 1
+        assert "reason_code" not in json.loads(result.output)
+        assert str(slot.parent) not in result.output
+
+    identity = slot / "identity.json"
+    identity.write_text("invalid registration JSON", encoding="utf-8")
+    damaged = runner.invoke(cli, handoff["command"])
+    assert damaged.exit_code == 1
+    assert "reason_code" not in json.loads(damaged.output)
+    assert str(slot.parent) not in damaged.output
+    identity.write_text('{"schema":1,"checkout":"wrong checkout","identity":"wrong"}', encoding="utf-8")
+    mismatch = runner.invoke(cli, handoff["command"])
+    assert mismatch.exit_code == 1
+    assert "不匹配" in json.loads(mismatch.output)["reason"]
+    assert "reason_code" not in json.loads(mismatch.output)
+    assert str(slot.parent) not in mismatch.output
+
+
+def test_team_handoff_distinguishes_missing_roster_for_local_shaped_id(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "team fixture"
+    project = root / "fixture"
+    project.mkdir(parents=True)
+    pid = "LOCAL-0123456789ABCDEF"
+    (project / ".copier-answers.yml").write_text(json.dumps({
+        "project_id": pid, "project_name": "Team fixture", "stack": "python",
+    }), encoding="utf-8")
+    registry = root / REGISTRY
+    registry.parent.mkdir()
+    registry.write_text(json.dumps({
+        "schema_version": "workspace-registry.v1",
+        "projects": [{"project_id": pid, "project_root": "fixture", "development_root": "fixture"}],
+    }), encoding="utf-8")
+    built = AgentOnboardService(root).build_handoff(pid, cli_argv=["-w", str(root)])
+    commands = [json.loads(line) for line in built["clipboard_text"].splitlines() if line.startswith("[")]
+    assert commands == [built["clarify_command_template"], built["command"]]
+    runner = CliRunner()
+    for argv in commands:
+        assert "--team-handoff" in argv and "--personal-handoff" not in argv
+        original = runner.invoke(cli, argv)
+        assert original.exit_code == 0, original.output
+        assert json.loads(original.output)["project"]["binding_identity"] == built["binding_identity"]
+        invalid = argv.copy()
+        invalid[invalid.index("--expect-identity") + 1] = "0" * 24
+        mismatch = runner.invoke(cli, invalid)
+        assert mismatch.exit_code == 1
+        assert json.loads(mismatch.output)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+
+    registry.unlink()
+    before = _snapshot_tree(isolated_profile)
+    for argv in commands:
+        with monkeypatch.context() as deny_fallback:
+            def no_personal_probe(*_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("A team handoff cannot look up a personal registration")
+
+            deny_fallback.setattr(
+                "auto_pm.application.core.agent_onboard_service.personal_state_root", no_personal_probe,
+            )
+            deny_fallback.setattr(
+                "auto_pm.application.core.workspace_context_service.WorkspaceContextService._personal_mapping",
+                no_personal_probe,
+            )
+            result = runner.invoke(cli, argv)
+        assert result.exit_code == 1, result.output
+        assert "Workspace Registry 不存在" in json.loads(result.output)["reason"]
+        assert "请在原工作空间核对团队名册" in result.output
+        assert "授权" not in result.output and "studio open" not in result.output
+        legacy = runner.invoke(cli, [arg for arg in argv if arg != "--team-handoff"])
+        assert legacy.exit_code == 1, legacy.output
+        assert json.loads(legacy.output)["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
+        assert "授权" not in legacy.output
+    assert _snapshot_tree(isolated_profile) == before
 
 
 def test_runtime_locator_records_only_installation_and_fails_closed(

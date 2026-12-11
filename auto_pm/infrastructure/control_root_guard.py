@@ -14,6 +14,10 @@ class ControlRootGuardError(RuntimeError):
     """Raised when a mutable control-plane operation is not at the primary Git root."""
 
 
+class PathAccessDeniedError(ControlRootGuardError):
+    """Path validation was refused by the operating system."""
+
+
 def clean_git_environment() -> dict[str, str]:
     """Copy the process environment without caller-controlled Git repository overrides.
 
@@ -417,6 +421,8 @@ def is_link_like(path: str | Path) -> bool:
             return bool(attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
     except FileNotFoundError:
         return False
+    except PermissionError as error:
+        raise PathAccessDeniedError("读取路径类型时访问被拒绝。") from error
     except OSError as error:
         raise ControlRootGuardError(f"无法读取路径 reparse-point 事实: {candidate}") from error
     return False
@@ -444,6 +450,8 @@ def require_safe_workspace_path(
 
     try:
         root = Path(workspace_root).resolve(strict=True)
+    except PermissionError as error:
+        raise PathAccessDeniedError("核验路径根时访问被拒绝。") from error
     except OSError as error:
         raise ControlRootGuardError(f"{label} 的 workspace_root 无法规范化") from error
     raw_segments = str(candidate).replace("\\", "/").split("/")
