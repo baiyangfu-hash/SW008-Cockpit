@@ -16,6 +16,7 @@ from auto_pm.contracts.project_id import is_project_id
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping
 from auto_pm.domain.models import ProjectInfo
 from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
     require_control_root,
     require_safe_workspace_path,
 )
@@ -24,6 +25,7 @@ from auto_pm.infrastructure.personal_workspace import (
     checkout_identities,
     checkout_identity,
     has_git_boundary,
+    personal_registration_access,
     personal_state_root,
     publish_git_binding,
     rebound_git_identity,
@@ -41,7 +43,13 @@ def local_registration_available(root: Path) -> bool:
 def local_registration_evidence(slot: Path, project_id: str) -> Path:
     if not is_project_id(project_id):
         raise PersonalWorkspaceError("本地工程编号无效。")
-    return require_safe_workspace_path(slot, slot / "local-projects" / project_id / "registration.json", label="本地登记")
+    try:
+        with personal_registration_access():
+            return require_safe_workspace_path(
+                slot, slot / "local-projects" / project_id / "registration.json", label="本地登记",
+            )
+    except (OSError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError("无法安全核验本地工程的登记路径。") from error
 
 
 def _folder(root: Path, selected: Path, *, allow_child_git: bool = False) -> Path:
@@ -65,12 +73,18 @@ def _folder(root: Path, selected: Path, *, allow_child_git: bool = False) -> Pat
 
 def _registration(slot: Path, project_id: str) -> dict[str, Any]:
     record = local_registration_evidence(slot, project_id)
-    if not record.exists():
-        raise PersonalWorkspaceError(f"工作空间未登记工程 {project_id}。")
-    st = record.stat()
-    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 16_384:
-        raise PersonalWorkspaceError("本地工程登记文件异常。")
-    data = json.loads(record.read_text(encoding="utf-8"))
+    try:
+        with personal_registration_access():
+            st = record.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > 16_384:
+                raise PersonalWorkspaceError("本地工程登记文件异常。")
+            data = json.loads(record.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise PersonalWorkspaceError(f"工作空间未登记工程 {project_id}。") from error
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise PersonalWorkspaceError("本地工程登记内容格式无效。") from error
+    except OSError as error:
+        raise PersonalWorkspaceError("本地工程登记读取失败，请核对原记录。") from error
     if (
         not isinstance(data, dict) or data.get("schema") != 1
         or data.get("studio") != slot.name or data.get("project_id") != project_id

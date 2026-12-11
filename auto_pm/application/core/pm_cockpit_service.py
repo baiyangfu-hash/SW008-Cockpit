@@ -6,10 +6,12 @@ import hashlib
 import logging
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from threading import Lock
+from typing import Any, Literal
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
@@ -71,6 +73,7 @@ from auto_pm.contracts.pm_cockpit import (
 from auto_pm.contracts.pm_facade import PlanningApprovalResult, PmConfirmationCard, PmRunOutcome
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping, WorkspaceRegistry
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError
 from auto_pm.infrastructure.personal_workspace import personal_state_root
 
 log = logging.getLogger(__name__)
@@ -158,10 +161,31 @@ class PmCockpitService:
             else (self._control_root / selected).resolve()
         )
         self._store = store or ContinuityStore(self._control_root)
+        self._displayed_ledger_lock = Lock()
+        self._displayed_workspace_ledger: tuple[str, ...] | None = None
         self._closure_service = closure_service
         self._facade_override = facade
         self._approver = approver.strip()
         self._now = now or (lambda: datetime.now(UTC))
+
+    def build_agent_handoff(self, project_id: str, *, cli_argv: Sequence[str]) -> dict[str, Any]:
+        """Copy the binding of the existing cockpit store without reopening it under another profile."""
+        from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+
+        with self._displayed_ledger_lock:
+            displayed_ledger = self._displayed_workspace_ledger
+        return AgentOnboardService(
+            self._workspace_root, control_root=self._control_root,
+        ).build_handoff(
+            project_id, cli_argv=cli_argv, opened_store=self._store,
+            displayed_workspace_ledger=displayed_ledger,
+        )
+
+    def _snapshot_ledger_evidence(self) -> tuple[Literal["workspace", "personal"], tuple[str, ...]] | None:
+        try:
+            return self._store.handoff_ledger_evidence()
+        except (ContinuityStoreError, ControlRootGuardError, OSError):
+            return None
 
     def _real_facade(self) -> PmFacadeService:
         """The facade of the governed control root; execution runs against the GUI's own root."""
@@ -176,6 +200,10 @@ class PmCockpitService:
             return PmCockpitSnapshot(projects=(), notices=(str(error),))
 
         store_note = self._store_note()
+        capture_ledger = (
+            self._displayed_workspace_ledger is None and not store_note and self._registry_path.is_file()
+        )
+        ledger_before = self._snapshot_ledger_evidence() if capture_ledger else None
         cards: list[PmCockpitProjectCard] = []
         activities: list[PmCockpitActivity] = []
         pending: list[PmCockpitPendingScopeCard] = []
@@ -216,6 +244,16 @@ class PmCockpitService:
                 note = "连续性记录无法安全读取；驾驶舱没有尝试修复或重建它。"
                 notices.append(f"{mapping.project_id}: {note}")
                 cards.append(self._unavailable_card(mapping, note, error))
+        if capture_ledger and boards and (ledger_before is None or ledger_before[0] == "workspace"):
+            ledger_after = self._snapshot_ledger_evidence()
+            with self._displayed_ledger_lock:
+                if self._displayed_workspace_ledger is None:
+                    # A refresh must not replace the identity of the ledger first shown in this window.
+                    # An empty tuple also blocks copies when the displayed identity could not be verified.
+                    self._displayed_workspace_ledger = (
+                        ledger_before[1] if ledger_before and ledger_before == ledger_after
+                        and ledger_before[1][-1] != "absent" else ()
+                    )
         notices.append(self._capability_notice())
         return PmCockpitSnapshot(
             projects=tuple(cards),

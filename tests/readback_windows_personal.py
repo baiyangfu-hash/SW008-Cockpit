@@ -84,6 +84,17 @@ def readback(directory: Path, expected_commit: str) -> None:
     readback_mission_quality(directory / "mission-quality", wheel["mission_quality_manifest_sha256"])
     assert desktop["passed"] and desktop["readonly_install"] and len(desktop["visible"]) == 2
     assert desktop["invalid_switch_rejected"]
+    handoff = desktop["agent_onboard"]
+    assert handoff["argv_source"] == "packaged EXE clipboard"
+    assert handoff["authorized_original"] == handoff["authorized_retry"] == 0
+    assert handoff["zero_orders"] and handoff["managed_git"]
+    assert handoff["wrong_profile"] == handoff["wrong_identity"] == 1
+    assert handoff["redirected"] == {"exit": 1, "reason": "PERSONAL_REGISTRATION_UNAVAILABLE"}
+    clarify = handoff["clarify"]
+    assert clarify["authorized_original"] == 0 and clarify["read_only"] and clarify["original_binding"]
+    assert clarify["validated_scope_paths"] == ["README.md"]
+    assert clarify["wrong_profile"] == clarify["wrong_identity"] == 1
+    assert clarify["redirected"] == handoff["redirected"]
     checks = {row["stage"]: row for row in desktop["checks"]}
     assert set(checks) == {"first-A", "first-B", "reopen-A", "reopen-B"}
     assert checks["first-A"]["request_id"] != checks["first-B"]["request_id"]
