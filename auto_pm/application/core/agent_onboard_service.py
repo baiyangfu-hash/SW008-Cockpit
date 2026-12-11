@@ -347,8 +347,14 @@ class AgentOnboardService:
     @staticmethod
     def _team_handoff_evidence(
         project_identity: str, store: ContinuityStore,
+        displayed_workspace_ledger: tuple[str, ...] | None = None,
     ) -> tuple[str, bool]:
         source, evidence = store.handoff_ledger_evidence()
+        if displayed_workspace_ledger is not None and (source != "workspace" or evidence != displayed_workspace_ledger):
+            raise AgentOnboardError(
+                "无法确认此窗口展示的原账本仍可用。请核对原账本后重新打开驾驶舱，再复制入口。",
+                reason_code="TEAM_LEDGER_CHANGED",
+            )
         material = json.dumps([project_identity, source, *evidence], ensure_ascii=False)
         digest = hashlib.sha256(material.encode()).hexdigest()[:24]
         return f"team-{source}:{digest}", evidence[-1] != "absent"
@@ -356,6 +362,7 @@ class AgentOnboardService:
     def _handoff_identity(
         self, base_identity: str, *, team_project: bool, expected: str = "",
         opened_store: ContinuityStore | None = None, selected_slot: Path | None = None,
+        displayed_workspace_ledger: tuple[str, ...] | None = None,
     ) -> tuple[str, IntakeStore | None, bool]:
         """Compare the copied identity before reading from exactly the selected ledger."""
         if not team_project:
@@ -380,7 +387,7 @@ class AgentOnboardService:
                 raise AgentOnboardError("原驾驶舱的账本与当前工程不符，请核对原工程。")
             if selected_slot is not None and not store.db_path.is_relative_to(selected_slot):
                 raise _team_ledger_unavailable()
-            identity, has_ledger = self._team_handoff_evidence(base_identity, store)
+            identity, has_ledger = self._team_handoff_evidence(base_identity, store, displayed_workspace_ledger)
             if expected and expected != identity:
                 raise _binding_identity_mismatch()
             if expected and has_ledger:
@@ -398,6 +405,7 @@ class AgentOnboardService:
         self, project_id: str, *, cli_argv: Sequence[str],
         opened_store: ContinuityStore | None = None,
         selected_team: bool | None = None, selected_slot: Path | None = None,
+        displayed_workspace_ledger: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Build an explicit current-window handoff payload bound to one registered project."""
         requested = project_id.strip()
@@ -406,11 +414,13 @@ class AgentOnboardService:
         context, project_root, slot, base_identity = self._resolve_single_project(requested)
         team_project = context.subject.source != "personal-workspace"
         if (selected_team is not None and selected_team != team_project
+                or displayed_workspace_ledger is not None and not team_project
                 or not team_project and selected_slot is not None and selected_slot != slot):
             raise AgentOnboardError("当前登记来源或身份与工程中心选择不符，请核对原工程。")
         identity, _, _ = self._handoff_identity(
             base_identity, team_project=team_project, opened_store=opened_store,
             selected_slot=selected_slot if team_project else None,
+            displayed_workspace_ledger=displayed_workspace_ledger,
         )
         source_flag = "--team-handoff" if team_project else "--personal-handoff"
         argv = [

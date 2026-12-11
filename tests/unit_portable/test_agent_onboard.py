@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,7 @@ from auto_pm.contracts.mission import AuthorityEnvelope
 from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     detach_personal_root,
@@ -998,21 +1000,9 @@ def test_team_handoff_distinguishes_missing_roster_for_local_shaped_id(
     assert _snapshot_tree(isolated_profile) == before
 
 
-@pytest.mark.parametrize("ledger_source", ["workspace", "personal"])
-def test_team_clipboard_uses_only_original_ledger(
-    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, ledger_source: str,
-) -> None:
-    from datetime import UTC, datetime, timedelta
-
-    from auto_pm.application.core.mission_service import MissionService
-    from auto_pm.infrastructure.continuity_store import ContinuityStoreBindingError
-    from auto_pm.infrastructure.intake_store import IntakeStore
-
-    root = tmp_path / "team"
+def _team_fixture_project(root: Path, pid: str) -> None:
     project = root / "fixture"
     project.mkdir(parents=True)
-    pid = "SW-2099-881"
-    mission_id = f"TEAM-{ledger_source.upper()}-ORDER"
     (project / ".copier-answers.yml").write_text(json.dumps({
         "project_id": pid, "project_name": "Synthetic team", "stack": "python",
     }), encoding="utf-8")
@@ -1026,10 +1016,11 @@ def test_team_clipboard_uses_only_original_ledger(
     _git(root, "init", "-b", "main")
     _git(root, "add", ".")
     _git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
-    slot = register_personal_workspace(root) if ledger_source == "personal" else None
-    store = IntakeStore(root)
-    now = datetime.now(UTC)
-    store.initialize(now.isoformat(), "synthetic")
+
+
+def _create_team_fixture_order(store: IntakeStore, pid: str, mission_id: str, now: datetime) -> None:
+    from auto_pm.application.core.mission_service import MissionService
+
     authority = AuthorityEnvelope.model_validate({
         "envelope_id": "Synthetic authority", "subject_project_id": pid, "change_id": "CHG-FIXTURE",
         "decision_id": "DEC-FIXTURE", "scope_paths": ["fixture/README.md"],
@@ -1037,11 +1028,28 @@ def test_team_clipboard_uses_only_original_ledger(
         "audit": {"created_by": "Fixture", "created_at": now, "approved_by": "Fixture", "approved_at": now,
                   "source_fingerprint": "sha256:" + "a" * 64},
     })
-    MissionService(root, store=store).create(
+    MissionService(store.workspace_root, store=store).create(
         mission_id=mission_id, subject_project_id=pid, title="Synthetic original order",
         objective="Verify the selected ledger", acceptance_criteria=["Copy and replay the same binding"],
         authority=authority, created_by="Fixture", idempotency_key=mission_id,
     )
+
+
+@pytest.mark.parametrize("ledger_source", ["workspace", "personal"])
+def test_team_clipboard_uses_only_original_ledger(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, ledger_source: str,
+) -> None:
+    from auto_pm.infrastructure.continuity_store import ContinuityStoreBindingError
+
+    root = tmp_path / "team"
+    pid = "SW-2099-881"
+    mission_id = f"TEAM-{ledger_source.upper()}-ORDER"
+    _team_fixture_project(root, pid)
+    slot = register_personal_workspace(root) if ledger_source == "personal" else None
+    store = IntakeStore(root)
+    now = datetime.now(UTC)
+    store.initialize(now.isoformat(), "synthetic")
+    _create_team_fixture_order(store, pid, mission_id, now)
     cockpit = PmCockpitService(root, store=store)
     prefix = ["-w", str(root)]
     runner = CliRunner()
@@ -1130,6 +1138,73 @@ def test_team_clipboard_uses_only_original_ledger(
     with pytest.raises(ContinuityStoreBindingError, match="只允许读取"):
         readonly.initialize(now.isoformat(), "synthetic")
     assert _snapshot_tree(store.db_path.parent) == original
+
+
+@pytest.mark.parametrize(
+    ("when", "change"),
+    [("before", "move"), ("before", "replace"), ("after", "move"), ("after", "replace"),
+     ("stable", "none"), ("fresh", "none")],
+)
+def test_team_handoff_keeps_ledger_shown_in_open_cockpit(
+    tmp_path: Path, isolated_profile: Path, when: str, change: str,
+) -> None:
+    root = tmp_path / "team"
+    pid, mission_id = "SW-2099-881", "ORIGINAL-FIXTURE-ORDER"
+    _team_fixture_project(root, pid)
+    store = IntakeStore(root)
+    replacement = tmp_path / "empty.db"
+    if when != "fresh":
+        now = datetime.now(UTC)
+        store.initialize(now.isoformat(), "synthetic")
+        shutil.copyfile(store.db_path, replacement)
+        _create_team_fixture_order(store, pid, mission_id, now)
+
+    cockpit = PmCockpitService(root, store=store)
+    snapshot = cockpit.snapshot()
+    if when == "fresh":
+        assert not snapshot.boards
+    else:
+        assert [card.mission_id for card in snapshot.boards[0].waiting] == [mission_id]
+    store.close_read_snapshot()
+    prefix = ["-w", str(root)]
+
+    def change_ledger() -> None:
+        store.db_path.rename(store.db_path.with_suffix(".moved"))
+        if change == "replace":
+            replacement.replace(store.db_path)
+
+    if when == "before":
+        change_ledger()
+        cockpit.snapshot()  # A background refresh cannot redefine the original identity.
+        store.close_read_snapshot()
+        with pytest.raises(AgentOnboardError, match="原账本") as error:
+            cockpit.build_agent_handoff(pid, cli_argv=prefix)
+        assert error.value.reason_code == "TEAM_LEDGER_CHANGED"
+        assert str(root) not in str(error.value) and mission_id not in str(error.value)
+        return
+
+    copied = cockpit.build_agent_handoff(pid, cli_argv=prefix)
+    clarify, onboard = [json.loads(line) for line in copied["clipboard_text"].splitlines()
+                        if line.startswith("[")]
+    clarify[clarify.index("--objective") + 1] = "Verify the original synthetic order and read-only scope"
+    clarify.extend(["--acceptance", "Existing order ID is preserved", "--scope", "fixture/README.md"])
+    if when == "after":
+        change_ledger()
+    runner = CliRunner()
+    for argv in (onboard, clarify):
+        result = runner.invoke(cli, argv)
+        assert result.exit_code == (1 if when == "after" else 0), result.output
+        payload = json.loads(result.output)
+        if when == "after":
+            assert payload["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+            assert "zero_orders" not in payload and mission_id not in result.output
+        elif argv is onboard:
+            assert payload["zero_orders"] is (when == "fresh")
+            assert (mission_id in result.output) is (when == "stable")
+        else:
+            assert payload["read_only"] is True and payload["validated_scope_paths"] == ["fixture/README.md"]
+    if when == "fresh":
+        assert not store.db_path.exists()
 
 
 def test_runtime_locator_records_only_installation_and_fails_closed(
