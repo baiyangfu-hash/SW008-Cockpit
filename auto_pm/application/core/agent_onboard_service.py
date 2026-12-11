@@ -32,10 +32,12 @@ from pathlib import Path
 from typing import Any, Literal
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.continuity_execution_service import ContinuityExecutionService
+from auto_pm.application.core.execution_supervisor_service import ExecutionSupervisorService
+from auto_pm.application.core.local_execution_orchestrator import LocalExecutionOrchestrator
 from auto_pm.application.core.local_project_registration import (
     active_local_ids,
     local_child_git_identity,
-    local_registration_evidence,
 )
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
@@ -55,12 +57,16 @@ from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.intake import OPEN_INTAKE_STATUSES, NoteStatus
 from auto_pm.contracts.mission import Mission, MissionState
 from auto_pm.contracts.workspace_context import WorkspaceContext
-from auto_pm.infrastructure.continuity_store import ContinuityStoreError
+from auto_pm.domain.change.change_service import ChangeService
+from auto_pm.domain.change.decision_service import DecisionService
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError, PathAccessDeniedError
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_workspace import (
     PersonalRegistrationAccessError,
     PersonalWorkspaceError,
     checkout_identity,
+    personal_registration_access,
     personal_state_root,
     rebound_git_identity,
 )
@@ -68,7 +74,8 @@ from auto_pm.infrastructure.personal_workspace import (
 SCHEMA_VERSION = "agent-onboard.v1"
 CLARIFY_SCHEMA_VERSION = "agent-clarify.v1"
 HANDOFF_SCHEMA_VERSION = "agent-onboard-handoff.v1"
-_LOCAL_PROJECT_ID = re.compile(r"LOCAL-[0-9A-F]{16}")
+_PERSONAL_HANDOFF_ID = re.compile(r"personal:[0-9a-f]{24}")
+_TEAM_HANDOFF_ID = re.compile(r"team-(workspace|personal):[0-9a-f]{24}")
 
 CheckStatus = Literal["pass", "warn", "blocked", "unchecked", "not_applicable"]
 
@@ -104,6 +111,20 @@ def _handoff_source_unavailable() -> AgentOnboardError:
     return AgentOnboardError(
         "当前会话无法确认旧交接入口的登记来源。请在工程中心核对原工程并重新复制入口。",
         reason_code="HANDOFF_SOURCE_UNAVAILABLE",
+    )
+
+
+def _binding_identity_mismatch() -> AgentOnboardError:
+    return AgentOnboardError(
+        "项目绑定身份与交接时不一致，已停止读取。请到工程中心核对原工程，并重新复制 Agent 入门入口。",
+        reason_code="BINDING_IDENTITY_MISMATCH",
+    )
+
+
+def _team_ledger_unavailable() -> AgentOnboardError:
+    return AgentOnboardError(
+        "当前会话无法读取交接所需的原账本。请在原驾驶舱窗口核对账本后重试。",
+        reason_code="TEAM_LEDGER_UNAVAILABLE",
     )
 
 
@@ -266,38 +287,41 @@ class AgentOnboardService:
         personal_handoff: bool = False, team_handoff: bool = False,
     ) -> tuple[WorkspaceContext, Path, Path | None, str]:
         """Resolve ONLY the requested project without touching or validating sibling projects."""
-        if personal_handoff and team_handoff:
+        expected = expect_identity.strip()
+        team_source = team_handoff or bool(_TEAM_HANDOFF_ID.fullmatch(expected))
+        personal_source = personal_handoff or bool(_PERSONAL_HANDOFF_ID.fullmatch(expected))
+        if personal_source and team_source:
             raise AgentOnboardError("交接入口只能指定一种登记来源。请从原工程中心重新复制入口。")
-        if (personal_handoff or team_handoff) and not (project_id.strip() and expect_identity.strip()):
+        if (personal_handoff or team_source) and not (project_id.strip() and expected):
             raise AgentOnboardError("交接入口须同时提供项目编号与绑定身份。请从原工程中心重新复制入口。")
+        if expected and not (team_source or personal_source):
+            raise _handoff_source_unavailable()
         selected = project_id.strip() or self._single_unambiguous_project_id()
         has_team_registry = os.path.lexists(self._control_root / REGISTRY)
-        # Legacy argv contains no provenance. Even a LOCAL-shaped project ID can be a team's ID.
-        ambiguous_legacy = not (personal_handoff or team_handoff or has_team_registry) and bool(
-            _LOCAL_PROJECT_ID.fullmatch(selected) or expect_identity.strip()
-        )
+        use_team_registry = team_source or (has_team_registry and not personal_source)
+        ambiguous_legacy = not (personal_source or use_team_registry) and bool(project_id.strip())
         try:
-            slot = None if team_handoff and not has_team_registry else personal_state_root(self._control_root)
+            slot = None if use_team_registry else personal_state_root(self._control_root)
         except PersonalRegistrationAccessError as error:
-            if personal_handoff:
+            if personal_source:
                 raise _personal_registration_unavailable() from error
             if ambiguous_legacy:
                 raise _handoff_source_unavailable() from error
             raise AgentOnboardError(str(error)) from error
         except PersonalWorkspaceError as error:
             raise AgentOnboardError(str(error)) from error
-        if slot is None and personal_handoff:
+        if slot is None and personal_source:
             raise _personal_registration_unavailable()
         if slot is None and ambiguous_legacy:
             raise _handoff_source_unavailable()
-        require_personal = personal_handoff or (not has_team_registry and slot is not None)
+        require_personal = personal_source or (not has_team_registry and slot is not None)
         try:
             context = WorkspaceContextService(
                 str(self._control_root),
                 execution_root=str(self._workspace_root),
             ).resolve(
                 project_id=selected, start_path=self._control_root,
-                require_personal=require_personal, require_team=team_handoff,
+                require_personal=require_personal, require_team=use_team_registry,
             )
         except (WorkspaceContextError, PersonalWorkspaceError, OSError, ValueError) as error:
             if require_personal and (
@@ -320,13 +344,75 @@ class AgentOnboardService:
             raise AgentOnboardError("无法核验项目目录身份，请在工程中心核对原工程。") from error
         return context, project_root, slot, identity
 
-    def build_handoff(self, project_id: str, *, cli_argv: Sequence[str]) -> dict[str, Any]:
+    @staticmethod
+    def _team_handoff_evidence(
+        project_identity: str, store: ContinuityStore,
+    ) -> tuple[str, bool]:
+        source, evidence = store.handoff_ledger_evidence()
+        material = json.dumps([project_identity, source, *evidence], ensure_ascii=False)
+        digest = hashlib.sha256(material.encode()).hexdigest()[:24]
+        return f"team-{source}:{digest}", evidence[-1] != "absent"
+
+    def _handoff_identity(
+        self, base_identity: str, *, team_project: bool, expected: str = "",
+        opened_store: ContinuityStore | None = None, selected_slot: Path | None = None,
+    ) -> tuple[str, IntakeStore | None, bool]:
+        """Compare the copied identity before reading from exactly the selected ledger."""
+        if not team_project:
+            identity = f"personal:{base_identity}"
+            # An explicitly personal command already supplied its source before this digest format.
+            if expected and expected not in (identity, base_identity):
+                raise _binding_identity_mismatch()
+            return expected or identity, None, False
+        source: Literal["workspace", "personal"] | None = "personal" if selected_slot is not None else None
+        if expected:
+            match = _TEAM_HANDOFF_ID.fullmatch(expected)
+            if match is None:
+                raise _handoff_source_unavailable()
+            source = "personal" if match.group(1) == "personal" else "workspace"
+        try:
+            read_store = None if opened_store is not None else IntakeStore(
+                self._control_root, _handoff_ledger_source=source,
+            )
+            store = opened_store or read_store
+            assert store is not None
+            if store.workspace_root != self._control_root:
+                raise AgentOnboardError("原驾驶舱的账本与当前工程不符，请核对原工程。")
+            if selected_slot is not None and not store.db_path.is_relative_to(selected_slot):
+                raise _team_ledger_unavailable()
+            identity, has_ledger = self._team_handoff_evidence(base_identity, store)
+            if expected and expected != identity:
+                raise _binding_identity_mismatch()
+            if expected and has_ledger:
+                with personal_registration_access(), store.db_path.open("rb"):
+                    pass  # Verify read access only after proving the original ledger binding.
+            return identity, read_store, has_ledger
+        except (PersonalRegistrationAccessError, PermissionError, PathAccessDeniedError) as error:
+            raise _team_ledger_unavailable() from error
+        except (ContinuityStoreError, PersonalWorkspaceError, OSError, ControlRootGuardError) as error:
+            if isinstance(error.__cause__, (PersonalRegistrationAccessError, PermissionError, PathAccessDeniedError)):
+                raise _team_ledger_unavailable() from error
+            raise AgentOnboardError("无法核验原账本，请在原驾驶舱窗口核对账本。", reason_code="TEAM_LEDGER_UNVERIFIED") from error
+
+    def build_handoff(
+        self, project_id: str, *, cli_argv: Sequence[str],
+        opened_store: ContinuityStore | None = None,
+        selected_team: bool | None = None, selected_slot: Path | None = None,
+    ) -> dict[str, Any]:
         """Build an explicit current-window handoff payload bound to one registered project."""
         requested = project_id.strip()
         if not requested:
             raise AgentOnboardError("请先在驾驶舱中选择一个已登记项目，再复制入门入口。")
-        context, project_root, _slot, identity = self._resolve_single_project(requested)
-        source_flag = "--personal-handoff" if context.subject.source == "personal-workspace" else "--team-handoff"
+        context, project_root, slot, base_identity = self._resolve_single_project(requested)
+        team_project = context.subject.source != "personal-workspace"
+        if (selected_team is not None and selected_team != team_project
+                or not team_project and selected_slot is not None and selected_slot != slot):
+            raise AgentOnboardError("当前登记来源或身份与工程中心选择不符，请核对原工程。")
+        identity, _, _ = self._handoff_identity(
+            base_identity, team_project=team_project, opened_store=opened_store,
+            selected_slot=selected_slot if team_project else None,
+        )
+        source_flag = "--team-handoff" if team_project else "--personal-handoff"
         argv = [
             *cli_argv,
             "agent",
@@ -388,14 +474,12 @@ class AgentOnboardService:
     ) -> dict[str, Any]:
         """Project-bound read-only requirement clarity gate before submitting any pending scope card."""
         observed_at = datetime.now(UTC).isoformat()
-        context, project_root, _slot, identity = self._resolve_single_project(
+        context, project_root, _slot, base_identity = self._resolve_single_project(
             project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
-        if expect_identity.strip() and identity != expect_identity.strip():
-            raise AgentOnboardError(
-                "项目绑定身份与交接时不一致，已停止澄清检查。请到工程中心核对原工程，并重新复制 Agent 入门入口。",
-                reason_code="BINDING_IDENTITY_MISMATCH",
-            )
+        identity, _, _ = self._handoff_identity(
+            base_identity, team_project=context.subject.source != "personal-workspace", expected=expect_identity.strip(),
+        )
         assessment = assess_requirement_clarity(
             objective,
             acceptance_criteria=acceptance_criteria,
@@ -454,9 +538,12 @@ class AgentOnboardService:
     def _inspect_ledger(
         self,
         project_id: str,
+        *,
+        store: IntakeStore | None = None,
+        workspace_ledger: bool = False,
     ) -> tuple[bool, dict[str, Any], str]:
         """Read ONLY project_id's records if continuity.db already exists; never create a DB."""
-        store = IntakeStore(self._control_root)
+        store = store or IntakeStore(self._control_root)
         empty_orders: dict[str, Any] = {
             "zero_orders": True,
             "raw_notes": [],
@@ -485,14 +572,26 @@ class AgentOnboardService:
                     return executor
                 return f"{run.adapter}:{executor}"
 
+            def ledger_facade() -> PmFacadeService:
+                changes = decisions = orchestrator = None
+                if workspace_ledger:
+                    # Use the workspace approval files and already verified store.
+                    changes = ChangeService(str(self._control_root))
+                    decisions = DecisionService(self._control_root)
+                    supervisor = ExecutionSupervisorService(
+                        self._control_root, execution=ContinuityExecutionService(self._control_root, store=store),
+                    )
+                    orchestrator = LocalExecutionOrchestrator(
+                        self._control_root, execution_root=self._workspace_root, store=store, supervisor=supervisor,
+                    )
+                return PmFacadeService(
+                    self._control_root, execution_root=self._workspace_root, store=store,
+                    change_service=changes, decision_service=decisions, local_orchestrator=orchestrator,
+                )
+
             def acceptance_evidence_current(mission: Mission) -> bool:
                 try:
-                    facade = PmFacadeService(
-                        self._control_root,
-                        execution_root=self._workspace_root,
-                        store=store,
-                    )
-                    return facade.acceptance_gate_reason(mission.mission_id) == ""
+                    return ledger_facade().acceptance_gate_reason(mission.mission_id) == ""
                 except (PmFacadeError, ContinuityStoreError, sqlite3.Error, OSError, ValueError):
                     return False
 
@@ -575,7 +674,7 @@ class AgentOnboardService:
                 request_id = binding[0] if binding else ""
                 approved_specifications: list[dict[str, str]] = []
                 spec_verification = "unverified"
-                facade = PmFacadeService(self._control_root, store=store)
+                facade = ledger_facade()
                 check_station = mission.state in {MissionState.ACTIVE, MissionState.PARKED}
                 card, issue = facade.handoff_evidence(mission, latest_run if check_station else None)
                 if binding and card is None and not issue:
@@ -794,20 +893,13 @@ class AgentOnboardService:
     ) -> dict[str, Any]:
         """Run a pure read-only single-project onboarding check and return structured guidance."""
         observed_at = datetime.now(UTC).isoformat()
-        context, project_root, slot, identity = self._resolve_single_project(
+        context, project_root, slot, base_identity = self._resolve_single_project(
             project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
-        if expect_identity.strip() and identity != expect_identity.strip():
-            raise AgentOnboardError(
-                "项目绑定身份与交接时不一致，已停止读取。请到工程中心核对原工程，并重新复制 Agent 入门入口。",
-                reason_code="BINDING_IDENTITY_MISMATCH",
-            )
-
+        identity, team_store, team_ledger_present = self._handoff_identity(
+            base_identity, team_project=context.subject.source != "personal-workspace", expected=expect_identity.strip(),
+        )
         read_paths = [entry.path for entry in context.read_set]
-        if slot is not None and project_root != self._control_root:
-            reg_ev = local_registration_evidence(slot, context.subject_project_id)
-            if str(reg_ev) not in read_paths:
-                read_paths.append(str(reg_ev))
 
         checks: list[dict[str, str]] = []
         conflicts: list[str] = list(context.conflicts)
@@ -882,7 +974,21 @@ class AgentOnboardService:
                 "当前为无 .git 普通目录：只读体检、需求澄清与草稿可用；进入隔离工位施工前需先由负责人完成 Git 仓库化，开位失败时绝不回写原工程。",
             )
 
-        ledger_present, orders, ledger_err = self._inspect_ledger(context.subject_project_id)
+        ledger_present, orders, ledger_err = self._inspect_ledger(
+            context.subject_project_id, store=team_store, workspace_ledger=identity.startswith("team-workspace:"),
+        )
+        if team_store is not None:
+            try:
+                current_identity, current_has_ledger = self._team_handoff_evidence(base_identity, team_store)
+            except (ContinuityStoreError, PersonalWorkspaceError, OSError, ControlRootGuardError) as error:
+                raise _team_ledger_unavailable() from error
+            if current_identity != identity or ledger_present != team_ledger_present or current_has_ledger != ledger_present:
+                raise _team_ledger_unavailable()
+            if ledger_err:
+                raise AgentOnboardError(
+                    "无法安全核验原账本，请在原驾驶舱窗口核对账本。",
+                    reason_code="TEAM_LEDGER_UNVERIFIED",
+                )
         if ledger_err:
             conflicts.append(ledger_err)
             add_check(

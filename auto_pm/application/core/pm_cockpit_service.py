@@ -6,10 +6,11 @@ import hashlib
 import logging
 import secrets
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
@@ -162,6 +163,14 @@ class PmCockpitService:
         self._facade_override = facade
         self._approver = approver.strip()
         self._now = now or (lambda: datetime.now(UTC))
+
+    def build_agent_handoff(self, project_id: str, *, cli_argv: Sequence[str]) -> dict[str, Any]:
+        """Copy the binding of the existing cockpit store without reopening it under another profile."""
+        from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+
+        return AgentOnboardService(
+            self._workspace_root, control_root=self._control_root,
+        ).build_handoff(project_id, cli_argv=cli_argv, opened_store=self._store)
 
     def _real_facade(self) -> PmFacadeService:
         """The facade of the governed control root; execution runs against the GUI's own root."""

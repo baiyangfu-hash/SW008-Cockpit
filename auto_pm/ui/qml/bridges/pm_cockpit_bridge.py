@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from PySide6.QtCore import Property, QObject, QRunnable, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QGuiApplication
 
-from auto_pm.application.core.agent_onboard_service import AgentOnboardError, AgentOnboardService
+from auto_pm.application.core.agent_onboard_service import AgentOnboardError
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.pm_cockpit_service import (
@@ -523,10 +523,7 @@ class PmCockpitBridge(QObject):
         if self._closing:
             return {"success": False, "message": "驾驶舱正在关闭。"}
         try:
-            handoff = AgentOnboardService(
-                self._workspace_root,
-                control_root=self._studio_root,
-            ).build_handoff(project_id, cli_argv=self._cli_argv)
+            handoff = self._service.build_agent_handoff(project_id, cli_argv=self._cli_argv)
         except (AgentOnboardError, OSError, ValueError) as error:
             return {"success": False, "message": str(error)}
         clipboard: Any = QGuiApplication.clipboard()

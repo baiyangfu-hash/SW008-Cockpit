@@ -26,6 +26,7 @@ from auto_pm.contracts.workspace_context import (
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalRegistrationAccessError,
     PersonalWorkspaceError,
     personal_registration_access,
     personal_state_root,
@@ -213,8 +214,12 @@ class WorkspaceContextService:
             raise WorkspaceContextError("原工作空间的个人登记已改变。")
         try:
             return read_local_project(self._workspace_root, slot, requested)
+        except PersonalRegistrationAccessError:
+            raise
+        except PersonalWorkspaceError as error:
+            raise WorkspaceContextError(str(error)) from error
         except (OSError, ValueError, RuntimeError) as error:
-            raise WorkspaceContextError(f"所选个人工程的编号与请求不一致：{error}") from error
+            raise WorkspaceContextError("无法核验所选个人工程登记，请核对原记录。") from error
 
     def _personal_context(self, mapping: WorkspaceProjectMapping, requested: str) -> WorkspaceContext:
         root = self._workspace_root

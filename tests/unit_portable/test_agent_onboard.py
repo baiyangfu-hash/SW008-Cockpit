@@ -732,7 +732,10 @@ def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
     copied = json.loads(handoff["clipboard_text"].splitlines()[-1])
     assert copied == handoff["command"]
     assert "--personal-handoff" in copied
-    legacy = [arg for arg in copied if arg != "--personal-handoff"]
+    self_describing = [arg for arg in copied if arg != "--personal-handoff"]
+    legacy = self_describing.copy()
+    legacy_identity = legacy.index("--expect-identity") + 1
+    legacy[legacy_identity] = handoff["binding_identity"].removeprefix("personal:")
     runner = CliRunner()
 
     def run(argv: list[str], exit_code: int = 0) -> dict[str, Any]:
@@ -742,7 +745,8 @@ def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
 
     before = _snapshot_tree(slot)
     assert run(copied)["zero_orders"] is True
-    assert run(legacy)["project"]["binding_identity"] == handoff["binding_identity"]
+    assert run(self_describing)["project"]["binding_identity"] == handoff["binding_identity"]
+    assert run(legacy, 1)["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
 
     redirected = tmp_path / "redirected"
     redirected.mkdir()
@@ -804,7 +808,9 @@ def test_copied_personal_handoff_preserves_registration_access_denial(
             assert str(slot.parent) not in refusal["reason"]
             assert "project" not in refusal
 
-            legacy = runner.invoke(cli, [arg for arg in argv if arg != "--personal-handoff"])
+            old_argv = [arg for arg in argv if arg != "--personal-handoff"]
+            old_argv[old_argv.index("--expect-identity") + 1] = handoff["binding_identity"].removeprefix("personal:")
+            legacy = runner.invoke(cli, old_argv)
             assert legacy.exit_code == 1, legacy.output
             reason = json.loads(legacy.output)
             assert reason["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
@@ -838,6 +844,101 @@ def test_copied_personal_handoff_preserves_registration_access_denial(
     assert str(slot.parent) not in mismatch.output
 
 
+def test_copied_child_handoff_distinguishes_registration_read_failures(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_pm.application.core.local_project_registration import local_registration_evidence
+
+    root = tmp_path / "synthetic studio"
+    child = root / "selected-child"
+    child.mkdir(parents=True)
+    (child / "README.md").write_text("SYNTHETIC_CHILD_BODY", encoding="utf-8")
+    slot = register_personal_workspace(root)
+    pid = register_local_folder(root, child).project_id
+    record = local_registration_evidence(slot, pid)
+    original = record.read_bytes()
+    service = AgentOnboardService(root)
+    prefix = ["-w", str(root)]
+    handoff = service.build_handoff(pid, cli_argv=prefix)
+    before_profile = _snapshot_tree(isolated_profile)
+    before_project = _snapshot_tree(root)
+    commands = (handoff["command"], handoff["clarify_command_template"])
+    runner = CliRunner()
+
+    def refusal(argv: list[str]) -> dict[str, Any]:
+        result = runner.invoke(cli, argv)
+        assert result.exit_code == 1, result.output
+        payload = json.loads(result.output)
+        assert payload["ok"] is False and "project" not in payload
+        assert str(slot) not in payload["reason"] and str(root) not in payload["reason"]
+        assert "SYNTHETIC_CHILD_BODY" not in result.output
+        return dict(payload)
+
+    for argv in commands:
+        ok = runner.invoke(cli, argv)
+        assert ok.exit_code == 0, ok.output
+        assert json.loads(ok.output)["project"]["binding_identity"] == handoff["binding_identity"]
+        wrong = argv.copy()
+        wrong[wrong.index("--expect-identity") + 1] = "0" * 24
+        assert refusal(wrong)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+
+    read_text = Path.read_text
+    is_symlink = Path.is_symlink
+
+    def deny_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == record:
+            raise PermissionError(13, "synthetic child ACL", str(path))
+        return read_text(path, *args, **kwargs)
+
+    def deny_guard(path: Path) -> bool:
+        if path == record:
+            raise PermissionError(13, "synthetic child reparse denial", str(path))
+        return is_symlink(path)
+
+    for name, denied in (("read_text", deny_read), ("is_symlink", deny_guard)):
+        with monkeypatch.context() as denied_profile:
+            denied_profile.setattr(Path, name, denied)
+            assert personal_state_root(root) == slot
+            with pytest.raises(AgentOnboardError) as copied:
+                service.build_handoff(pid, cli_argv=prefix)
+            assert copied.value.reason_code == "PERSONAL_REGISTRATION_UNAVAILABLE"
+            assert str(record) not in str(copied.value)
+            for argv in commands:
+                assert refusal(argv)["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+
+    def fail_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        if path == record:
+            raise OSError(5, "synthetic read failure", str(path))
+        return read_text(path, *args, **kwargs)
+
+    with monkeypatch.context() as failing_profile:
+        failing_profile.setattr(Path, "read_text", fail_read)
+        for argv in commands:
+            payload = refusal(argv)
+            assert "reason_code" not in payload and "登记读取失败" in payload["reason"]
+
+    record.unlink()
+    for argv in commands:
+        payload = refusal(argv)
+        assert "reason_code" not in payload and "未登记" in payload["reason"]
+
+    record.write_text("{ invalid json", encoding="utf-8")
+    for argv in commands:
+        payload = refusal(argv)
+        assert "reason_code" not in payload and "格式无效" in payload["reason"]
+
+    wrong_record = json.loads(original)
+    wrong_record["project_id"] = "SW-2099-882"
+    record.write_text(json.dumps(wrong_record), encoding="utf-8")
+    for argv in commands:
+        payload = refusal(argv)
+        assert "reason_code" not in payload and "不符" in payload["reason"]
+
+    record.write_bytes(original)
+    assert _snapshot_tree(isolated_profile) == before_profile
+    assert _snapshot_tree(root) == before_project
+
+
 def test_team_handoff_distinguishes_missing_roster_for_local_shaped_id(
     tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -864,7 +965,7 @@ def test_team_handoff_distinguishes_missing_roster_for_local_shaped_id(
         assert original.exit_code == 0, original.output
         assert json.loads(original.output)["project"]["binding_identity"] == built["binding_identity"]
         invalid = argv.copy()
-        invalid[invalid.index("--expect-identity") + 1] = "0" * 24
+        invalid[invalid.index("--expect-identity") + 1] = "team-workspace:" + "0" * 24
         mismatch = runner.invoke(cli, invalid)
         assert mismatch.exit_code == 1
         assert json.loads(mismatch.output)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
@@ -888,11 +989,147 @@ def test_team_handoff_distinguishes_missing_roster_for_local_shaped_id(
         assert "Workspace Registry 不存在" in json.loads(result.output)["reason"]
         assert "请在原工作空间核对团队名册" in result.output
         assert "授权" not in result.output and "studio open" not in result.output
-        legacy = runner.invoke(cli, [arg for arg in argv if arg != "--team-handoff"])
+        old_argv = [arg for arg in argv if arg != "--team-handoff"]
+        old_argv[old_argv.index("--expect-identity") + 1] = built["binding_identity"].split(":", 1)[1]
+        legacy = runner.invoke(cli, old_argv)
         assert legacy.exit_code == 1, legacy.output
         assert json.loads(legacy.output)["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
         assert "授权" not in legacy.output
     assert _snapshot_tree(isolated_profile) == before
+
+
+@pytest.mark.parametrize("ledger_source", ["workspace", "personal"])
+def test_team_clipboard_uses_only_original_ledger(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, ledger_source: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from auto_pm.application.core.mission_service import MissionService
+    from auto_pm.infrastructure.continuity_store import ContinuityStoreBindingError
+    from auto_pm.infrastructure.intake_store import IntakeStore
+
+    root = tmp_path / "team"
+    project = root / "fixture"
+    project.mkdir(parents=True)
+    pid = "SW-2099-881"
+    mission_id = f"TEAM-{ledger_source.upper()}-ORDER"
+    (project / ".copier-answers.yml").write_text(json.dumps({
+        "project_id": pid, "project_name": "Synthetic team", "stack": "python",
+    }), encoding="utf-8")
+    (project / "README.md").write_text("Synthetic document", encoding="utf-8")
+    registry = root / REGISTRY
+    registry.parent.mkdir()
+    registry.write_text(json.dumps({
+        "schema_version": "workspace-registry.v1",
+        "projects": [{"project_id": pid, "project_root": "fixture", "development_root": "fixture"}],
+    }), encoding="utf-8")
+    _git(root, "init", "-b", "main")
+    _git(root, "add", ".")
+    _git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
+    slot = register_personal_workspace(root) if ledger_source == "personal" else None
+    store = IntakeStore(root)
+    now = datetime.now(UTC)
+    store.initialize(now.isoformat(), "synthetic")
+    authority = AuthorityEnvelope.model_validate({
+        "envelope_id": "Synthetic authority", "subject_project_id": pid, "change_id": "CHG-FIXTURE",
+        "decision_id": "DEC-FIXTURE", "scope_paths": ["fixture/README.md"],
+        "valid_from": now - timedelta(hours=1), "expires_at": now + timedelta(hours=1),
+        "audit": {"created_by": "Fixture", "created_at": now, "approved_by": "Fixture", "approved_at": now,
+                  "source_fingerprint": "sha256:" + "a" * 64},
+    })
+    MissionService(root, store=store).create(
+        mission_id=mission_id, subject_project_id=pid, title="Synthetic original order",
+        objective="Verify the selected ledger", acceptance_criteria=["Copy and replay the same binding"],
+        authority=authority, created_by="Fixture", idempotency_key=mission_id,
+    )
+    cockpit = PmCockpitService(root, store=store)
+    prefix = ["-w", str(root)]
+    runner = CliRunner()
+
+    def deny_profile(*_args: Any, **_kwargs: Any) -> None:
+        raise PermissionError(13, "synthetic profile is not visible", str(isolated_profile))
+
+    def capture() -> tuple[dict[str, Any], list[str], list[str]]:
+        copied = cockpit.build_agent_handoff(pid, cli_argv=prefix)
+        clarify, onboard = [json.loads(line) for line in copied["clipboard_text"].splitlines()
+                            if line.startswith("[")]
+        clarify[clarify.index("--objective") + 1] = "Verify the original synthetic order and read-only scope"
+        clarify.extend(["--acceptance", "Existing order ID is preserved", "--scope", "fixture/README.md"])
+        assert copied["binding_identity"].startswith(f"team-{ledger_source}:")
+        return copied, onboard, clarify
+
+    with monkeypatch.context() as profile:
+        if ledger_source == "workspace":
+            profile.setattr("auto_pm.infrastructure.continuity_store.personal_state_root", deny_profile)
+            profile.setattr("auto_pm.application.core.agent_onboard_service.personal_state_root", deny_profile)
+            profile.setattr("auto_pm.application.core.planning_change_service.personal_state_root", deny_profile)
+            profile.setattr("auto_pm.domain.change.decision_service.personal_state_root", deny_profile)
+        handoff, onboard, clarify = capture()
+        if slot is not None:
+            from_center = AgentOnboardService(root).build_handoff(
+                pid, cli_argv=prefix, selected_team=True, selected_slot=slot,
+            )
+            assert from_center["binding_identity"] == handoff["binding_identity"]
+        for argv in (onboard, clarify):
+            result = runner.invoke(cli, argv)
+            assert result.exit_code == 0, result.output
+            payload = json.loads(result.output)
+            assert payload["project"]["binding_identity"] == handoff["binding_identity"]
+            if argv is onboard:
+                assert payload["zero_orders"] is False and mission_id in result.output
+            else:
+                assert payload["read_only"] is True and payload["validated_scope_paths"] == ["fixture/README.md"]
+                assert mission_id not in result.output
+
+            legacy = argv.copy()
+            legacy[legacy.index("--expect-identity") + 1] = "0" * 24
+            old = runner.invoke(cli, legacy)
+            assert old.exit_code == 1 and json.loads(old.output)["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
+
+    if slot is not None:
+        # Reading the originally personal ledger must stop before checking any workspace fallback.
+        with monkeypatch.context() as profile:
+            profile.setattr("auto_pm.infrastructure.continuity_store.personal_state_root", deny_profile)
+
+            def no_alternate(*_args: Any, **_kwargs: Any) -> None:
+                raise AssertionError("alternate ledger must not be selected")
+
+            profile.setattr(ContinuityStore, "_current_binding", no_alternate)
+            for argv in (onboard, clarify):
+                refused = runner.invoke(cli, argv)
+                assert refused.exit_code == 1, refused.output
+                payload = json.loads(refused.output)
+                assert payload["reason_code"] == "TEAM_LEDGER_UNAVAILABLE"
+                assert "project" not in payload and "zero_orders" not in payload
+                assert str(slot) not in payload["reason"] and mission_id not in refused.output
+        redirected = tmp_path / "redirected-profile"
+        redirected.mkdir()
+        with monkeypatch.context() as profile:
+            profile.setenv("LOCALAPPDATA", str(redirected))
+            profile.setenv("XDG_DATA_HOME", str(redirected))
+            profile.setenv("HOME", str(redirected))
+            for argv in (onboard, clarify):
+                refused = runner.invoke(cli, argv)
+                assert refused.exit_code == 1, refused.output
+                payload = json.loads(refused.output)
+                assert payload["reason_code"] == "TEAM_LEDGER_UNAVAILABLE"
+                assert "project" not in payload and "zero_orders" not in payload
+    else:
+        # A DB at the same path after a replace is no longer the copied DB.
+        replacement = store.db_path.with_suffix(".replacement")
+        shutil.copyfile(store.db_path, replacement)
+        replacement.replace(store.db_path)
+        for argv in (onboard, clarify):
+            refused = runner.invoke(cli, argv)
+            assert refused.exit_code == 1, refused.output
+            assert json.loads(refused.output)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+            assert mission_id not in refused.output
+
+    readonly = IntakeStore(root, _handoff_ledger_source=ledger_source)
+    original = _snapshot_tree(store.db_path.parent)
+    with pytest.raises(ContinuityStoreBindingError, match="只允许读取"):
+        readonly.initialize(now.isoformat(), "synthetic")
+    assert _snapshot_tree(store.db_path.parent) == original
 
 
 def test_runtime_locator_records_only_installation_and_fails_closed(

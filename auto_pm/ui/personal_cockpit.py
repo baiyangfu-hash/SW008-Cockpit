@@ -622,7 +622,9 @@ class PersonalCockpit(QObject):
                     return
                 try:
                     argv = installed_cli_argv(str(project.root), str(project.root))
-                    handoff = AgentOnboardService(project.root).build_handoff(project.project_id, cli_argv=argv)
+                    handoff = AgentOnboardService(project.root).build_handoff(
+                        project.project_id, cli_argv=argv, selected_team=project.team_project, selected_slot=project.slot,
+                    )
                 except (OSError, RuntimeError, ValueError):
                     status.setText("无法核验所选工程的 Agent 入门入口。")
                     return

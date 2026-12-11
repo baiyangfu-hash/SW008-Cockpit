@@ -80,11 +80,16 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
     assert not any(redirected.iterdir()), "Copied commands changed the empty profile"
 
     if not baseline:
-        legacy = [part for part in copied if part != _PERSONAL_FLAG]
+        self_describing = [part for part in copied if part != _PERSONAL_FLAG]
         assert (
-            run(legacy, original_env, 0)["project"]["binding_identity"]
+            run(self_describing, original_env, 0)["project"]["binding_identity"]
             == project["binding_identity"]
         )
+        legacy = self_describing.copy()
+        legacy[legacy.index("--expect-identity") + 1] = project["binding_identity"].removeprefix(
+            "personal:"
+        )
+        assert run(legacy, original_env, 1)["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"
         neutral = run(legacy, isolated, 1)
         assert (
             neutral["reason_code"] == "HANDOFF_SOURCE_UNAVAILABLE"

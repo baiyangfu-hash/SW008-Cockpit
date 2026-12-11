@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from auto_pm import __version__
 from auto_pm.contracts.continuity import (
@@ -107,6 +107,7 @@ from auto_pm.infrastructure.ledger_binding import (
 )
 from auto_pm.infrastructure.personal_planning import microtask_repository_path
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalRegistrationAccessError,
     PersonalWorkspaceError,
     is_plain_personal_workspace,
     personal_state_root,
@@ -644,9 +645,13 @@ class ContinuityStore:
         db_path: str | Path | None = None,
         *,
         _clock: Callable[[], datetime] | None = None,
+        _handoff_ledger_source: Literal["workspace", "personal"] | None = None,
     ) -> None:
         root = Path(workspace_root).resolve()
         self.workspace_root = root
+        self._handoff_ledger_source = _handoff_ledger_source
+        if _handoff_ledger_source is not None and db_path is not None:
+            raise ContinuityStoreBindingError("交接只读账本必须使用原登记位置。")
         self._personal_root = self._current_personal_root()
         self._binding = self._current_binding()
         if self._personal_root is not None:
@@ -679,8 +684,13 @@ class ContinuityStore:
         self.last_write_timing: dict[str, Any] = {}
 
     def _current_personal_root(self) -> Path | None:
+        if self._handoff_ledger_source == "workspace":
+            return None
         try:
-            return personal_state_root(self.workspace_root)
+            slot = personal_state_root(self.workspace_root)
+            if slot is None and self._handoff_ledger_source == "personal":
+                raise PersonalRegistrationAccessError("原个人登记在当前会话不可见。")
+            return slot
         except PersonalWorkspaceError as error:
             raise ContinuityStoreBindingError(str(error)) from error
 
@@ -701,6 +711,8 @@ class ContinuityStore:
         return current.astimezone(UTC)
 
     def _require_control_root(self) -> None:
+        if self._handoff_ledger_source is not None:
+            raise ContinuityStoreBindingError("交接账本只允许读取。")
         self._check_binding_unchanged()
         if self._binding is not None:
             raise ContinuityStoreBindingError("外置账本在兼容阶段仅可读取，写入尚未启用")
@@ -708,6 +720,39 @@ class ContinuityStore:
             require_control_root(self.workspace_root)
         except ControlRootGuardError as error:
             raise ContinuityStoreError(str(error)) from error
+
+    def handoff_ledger_evidence(self) -> tuple[Literal["workspace", "personal"], tuple[str, ...]]:
+        """Describe the store already selected by this window, without reading ledger contents."""
+        source: Literal["workspace", "personal"] = "workspace"
+        if self._personal_root is not None:
+            source = "personal"
+            self._check_binding_unchanged()
+        elif self._current_binding() != self._binding:
+            raise ContinuityStoreBindingError("原工作区账本绑定已变更。")
+        canonical = self._binding.database if source == "workspace" and self._binding else (
+            self._storage_root / _CANONICAL_RUNTIME_DB
+        )
+        if canonical != self.db_path:
+            raise ContinuityStoreBindingError("交接只读账本必须使用原登记位置。")
+        db = require_safe_workspace_path(self._storage_root, self.db_path, label="交接账本")
+        try:
+            metadata = db.stat()
+        except FileNotFoundError:
+            if source == "personal":
+                self._new_personal_ledger()
+            file_identity = "absent"
+        else:
+            if not stat.S_ISREG(metadata.st_mode) or not metadata.st_ino:
+                raise ContinuityStoreBindingError("无法核验原账本文件身份。")
+            birth = getattr(metadata, "st_birthtime_ns", None)
+            if birth is None and os.name == "nt":
+                birth = metadata.st_ctime_ns
+            file_identity = f"{metadata.st_dev}/{metadata.st_ino}/{birth}"
+        return source, (
+            os.path.normcase(str(db)),
+            str(self._binding.workspace_id) if source == "workspace" and self._binding else "",
+            file_identity,
+        )
 
     def ledger_exists(self) -> bool:
         """Tell a fresh checkout from a registered ledger whose data is missing."""
@@ -1237,6 +1282,8 @@ class ContinuityStore:
                 statement = ""
 
     def initialize(self, now: str, tool_version: str) -> None:
+        if self._handoff_ledger_source is not None:
+            self._require_control_root()
         self._check_binding_unchanged()
         with studio_write(self.workspace_root, "initialize", ContinuityStoreError):
             self._initialize_schema(now, tool_version)
@@ -1386,6 +1433,8 @@ class ContinuityStore:
     @contextmanager
     def _validated_transaction(self, *, private_draft: bool = False, initializing: bool = False) -> Iterator[sqlite3.Connection]:
         """Acquire the validated bound DB lock after the caller has checked write authority."""
+        if self._handoff_ledger_source is not None:
+            self._require_control_root()
         caller = sys._getframe(2).f_code.co_name
         with studio_write(self.workspace_root, caller, ContinuityStoreError, private_draft=private_draft):
             with self._sqlite_transaction(caller, initializing=initializing) as conn:
@@ -1822,6 +1871,8 @@ class ContinuityStore:
     @contextmanager
     def _pre_auth_draft_transaction(self, now: str) -> Iterator[sqlite3.Connection]:
         """Allow only the creation/replay of a PRE_AUTH draft in an unversioned personal folder."""
+        if self._handoff_ledger_source is not None:
+            self._require_control_root()
         if self._personal_root is None or not is_plain_personal_workspace(self.workspace_root):
             if self._personal_root is not None and not (self._personal_root / "ledger-established").exists():
                 with studio_write(self.workspace_root, "create_planning_draft", ContinuityStoreError, private_draft=True):

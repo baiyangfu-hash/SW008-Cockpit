@@ -250,7 +250,7 @@ def onboard(
 
 @agent_group.command("clarify")
 @click.option("--project-id", default="", help="已登记项目编号（多项目工作区必须显式指定）")
-@click.option("--expect-identity", default="", help="驾驶舱窗口交接的项目与个人账本绑定身份摘要")
+@click.option("--expect-identity", default="", help="驾驶舱窗口交接的项目与账本绑定身份摘要")
 @click.option("--personal-handoff", is_flag=True, help="要求使用原个人登记")
 @click.option("--team-handoff", is_flag=True, help="要求使用原团队名册")
 @click.option("--objective", default="", help="负责人提出的需求目标原文")
