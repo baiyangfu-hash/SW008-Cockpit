@@ -36,6 +36,10 @@ $wheel = (Get-ChildItem "$trial\wheel\*.whl").FullName
 & "$app\Scripts\python.exe" -m pip uninstall -y auto-pm
 ```
 
+## Windows 开发环境
+
+Windows x64 在仓库根运行 `py -3.12 -B scripts/windows_dev_env.py setup`，即可准备本检出的固定版 MinGit 和 Python 虚拟环境。之后可离线自检，详见 [Windows 开发环境指南](docs/windows-dev.md)。
+
 ## Linux 云端开发环境
 
 干净的 Linux 云工位（Python 3.12 + Git）可用仓库自带的单一入口一键建隔离虚拟环境、按锁安装依赖并执行只读自检（与 CI `quality-hygiene-gate` 共用同一份锁定依赖与检查入口；Linux 结果不替代 Windows 便携包或跨版本升级验收）：
