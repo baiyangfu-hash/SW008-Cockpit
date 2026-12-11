@@ -1,0 +1,33 @@
+name: Cockpit 62 one-shot Windows baseline
+on:
+  push:
+    branches: [codex/cockpit62-win-baseline-20261211]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cockpit62-windows-baseline-once
+  cancel-in-progress: false
+
+jobs:
+  baseline:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      # The launcher checks native prerequisites before acquiring the release ZIP,
+      # writing fixture registrations or launching its packaged executable.
+      - name: Check preflight and run the pinned portable baseline once
+        shell: powershell
+        run: |
+          $python = Get-Command python.exe -CommandType Application -ErrorAction SilentlyContinue
+          if (-not $python) {
+            Write-Output '{"stage":"bootstrap_failed","exe_started":false,"exe_start_known":true,"baseline_passed":false}'
+            exit 1
+          }
+          & $python.Source -I -B -X utf8 .github/cockpit62-baseline/public_receipt.py
+          exit $LASTEXITCODE
