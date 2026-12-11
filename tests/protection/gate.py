@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import runpy
 import shutil
 import subprocess
@@ -15,6 +16,20 @@ from pathlib import Path
 SOURCE = Path(__file__).resolve().parents[2]
 GROUPS = ("workspace", "workflow")
 BUDGET = 720
+GIT_FIELDS = ("archive_sha256", "version", "launcher_sha256", "core_sha256")
+# The probe runs inside the same clean interpreter that calls pytest. run_path on a script
+# leaves its checkout directory off sys.path. Only observe.py adds the copied test suite.
+OBSERVE_WITH_GIT = """
+import json, runpy
+selected = json.loads(sys.argv.pop(1))
+observed = verify_git_process(selected)
+# The parent already verified the complete pinned archive; the actual pytest process
+# independently proves the launcher and core it resolved from the prepared tree.
+observed['archive_sha256'] = selected['archive_sha256']
+(Path(sys.argv[3]) / 'git-process.json').write_text(json.dumps(observed), encoding='utf-8')
+sys.argv.pop(0)
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
 # Keep the hooks, journal and workbench fixture consumers together in their original order.
 WORKSPACE = set("""
 test_m1_hooks test_m1_studio_state test_m2a_workbench test_r1_worktree
@@ -38,8 +53,13 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def binding(wheel):
-    head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], cwd=SOURCE, text=True).split()
+def binding(wheel, git, env):
+    checkout = subprocess.check_output(
+        [git["path"], "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}"], cwd=SOURCE, env=env, text=True,
+        encoding="utf-8",
+    ).splitlines()
+    top, head, tree = checkout
+    require(Path(top).resolve() == SOURCE, "Git resolved a different protection checkout")
     return dict(head=head, tree=tree, wheel=hashlib.sha256(wheel.read_bytes()).hexdigest(),
                 run=os.environ["GITHUB_RUN_ID"])
 
@@ -54,17 +74,87 @@ def assign(ids):
     return groups
 
 
+def prepare_protection_git(env):
+    sys.path.insert(0, str(SOURCE / "scripts"))
+    try:
+        from windows_dev_env import GIT_PROCESS_PROBE, _git, git_process_environment
+        from windows_dev_mingit import prepare_mingit
+    finally:
+        sys.path.pop(0)
+    launcher, pin = prepare_mingit(SOURCE, create=True)
+    return _git(SOURCE, launcher, pin), git_process_environment(env, launcher.parent), GIT_PROCESS_PROBE
+
+
+def git_identity(git):
+    return {field: git[field] for field in GIT_FIELDS}
+
+
+def validate_environment(environment):
+    require(isinstance(environment, dict) and set(environment) == {"os", "python", "packages", "git"},
+            "Invalid protection environment receipt")
+    git = environment["git"]
+    require(isinstance(git, dict) and set(git) == set(GIT_FIELDS)
+            and all(isinstance(git[key], str) and git[key].strip() for key in GIT_FIELDS)
+            and all(re.fullmatch("[a-f0-9]{64}", git[key]) for key in GIT_FIELDS if key != "version"),
+            "Missing or invalid protection Git identity")
+    require(all(isinstance(environment[key], str) and environment[key].strip() for key in ("os", "python"))
+            and isinstance(environment["packages"], list) and environment["packages"]
+            and all(isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k].strip()
+                    for k in ("name", "version")) for row in environment["packages"]),
+            "Missing or invalid installed environment identity")
+    return environment
+
+
+def confirmed_environment(folder):
+    environment = validate_environment(read(folder / "environment.json"))
+    require(read(folder / "git-process.json") == environment["git"], "Git process receipt mismatch")
+    return environment
+
+
+def compare_environment(actual, frozen):
+    require(validate_environment(actual) == validate_environment(frozen),
+            "Installed environment differs from freeze")
+
+
+def record_environment(evidence, packages, git):
+    environment = dict(os=platform.platform(), python=platform.python_version(), packages=packages,
+                       git=git_identity(git))
+    write(evidence / "environment.json", environment)
+    write(evidence / "runner-image.json", {"image": os.environ.get("ImageVersion")})
+    return environment
+
+
+def observe(installed, name, inputs, evidence, suite, environment, git, git_probe, prepared_at):
+    if name != "freeze":
+        compare_environment(environment, confirmed_environment(inputs))
+    command = [
+        "-u", "-c", git_probe + OBSERVE_WITH_GIT, json.dumps(git),
+        str(Path(__file__).with_name("observe.py")), str(suite), str(evidence), name,
+    ]
+    if name != "freeze":
+        command.append(str(inputs / "manifest.json"))
+    begin = time.time()
+    tick = time.monotonic()
+    try:
+        with (evidence / "pytest.log").open("wb") as log:
+            installed(*command, timeout=BUDGET, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        write(evidence / "timing.json", dict(prepare_start=prepared_at, start=begin, end=time.time(),
+              elapsed=time.monotonic()-tick, runner=os.environ["RUNNER_NAME"]))
+    compare_environment(confirmed_environment(evidence), environment)
+
+
 def run_group(name, inputs, evidence):
     evidence.mkdir(parents=True, exist_ok=True)
     started = time.time()
     wheel, = inputs.glob("*.whl")
-    identity = binding(wheel)
-    if name != "freeze":
-        require(identity == read(inputs / "binding.json"), "Wheel or checkout mismatch before installation")
     suite = evidence.parent / "project-data-tests"
     suite.mkdir()
     harness = runpy.run_path(str(SOURCE / "tests/test_installed_product.py"))
-    env = harness["clean_environment"](suite.parent)
+    git, env, git_probe = prepare_protection_git(harness["clean_environment"](suite.parent))
+    identity = binding(wheel, git, env)
+    if name != "freeze":
+        require(identity == read(inputs / "binding.json"), "Wheel or checkout mismatch before installation")
     # setup-python exposes a fresh interpreter on each disposable hosted runner.
     # Use a dedicated venv to retain the standalone gate's installed-only import checks.
     venv = suite.parent / "clean-venv"
@@ -79,24 +169,11 @@ def run_group(name, inputs, evidence):
     installed(*pip, "pytest>=8,<10", "ruff>=0.5,<0.17", "mypy>=1,<3")
     installed("-c", harness["PROBE"], str(SOURCE))
     packages = installed("-m", "pip", "list", "--disable-pip-version-check", "--format=json", capture_output=True)
-    environment = dict(image=os.environ["ImageVersion"], os=platform.platform(), python=platform.python_version(),
-                       packages=json.loads(packages.stdout))
-    write(evidence / "environment.json", environment)
+    environment = record_environment(evidence, json.loads(packages.stdout), git)
     write(evidence / "binding.json", identity)
     for module in harness["PROTECTION_MODULES"]:
         shutil.copyfile(SOURCE / "tests/unit_portable" / (module + ".py"), suite / (module + ".py"))
-    command = ["-u", str(Path(__file__).with_name("observe.py")), str(suite), str(evidence), name]
-    if name != "freeze":
-        require(environment == read(inputs / "environment.json"), "Installed environment differs from freeze")
-        command.append(str(inputs / "manifest.json"))
-    begin = time.time()
-    tick = time.monotonic()
-    try:
-        with (evidence / "pytest.log").open("wb") as log:
-            installed(*command, timeout=BUDGET, stdout=log, stderr=subprocess.STDOUT)
-    finally:
-        write(evidence / "timing.json", dict(prepare_start=started, start=begin, end=time.time(),
-              elapsed=time.monotonic()-tick, runner=os.environ["RUNNER_NAME"]))
+    observe(installed, name, inputs, evidence, suite, environment, git, git_probe, started)
     if name == "freeze":
         ids = read(evidence / "collection.json")
         modules = {Path(n.split("::", 1)[0]).stem for n in ids}
@@ -104,21 +181,22 @@ def run_group(name, inputs, evidence):
         write(evidence / "manifest.json", dict(collection=ids, groups=assign(ids)))
 
 
-def verify(root, identity, out):
+def verify(root, identity, out, pinned_git):
     inputs = root / "protection-input"
     ids = read(inputs / "collection.json")
     groups = assign(ids)
     require(read(inputs / "manifest.json") == dict(collection=ids, groups=groups), "Invalid frozen manifest")
     require(read(inputs / "binding.json") == identity, "Frozen inputs differ from wheel under acceptance")
-    environment = read(inputs / "environment.json")
+    environment = confirmed_environment(inputs)
+    require(environment["git"] == pinned_git, "Frozen Git differs from the pinned tool under acceptance")
     jobs = read(root / "jobs.json")["jobs"]
     merged = ET.Element("testsuites")
     timings = {}
     runners = set()
     for name, expected in groups.items():
         folder = root / ("protection-" + name)
-        require(read(folder / "binding.json") == identity and read(folder / "environment.json") == environment,
-                f"{name}: wheel, checkout or environment mismatch")
+        require(read(folder / "binding.json") == identity, f"{name}: wheel or checkout mismatch")
+        compare_environment(confirmed_environment(folder), environment)
         require(read(folder / "collection.json") == ids, f"{name}: collection mismatch")
         timing = read(folder / "timing.json")
         job, = [j for j in jobs if j["name"] == f"protection ({name})"]
@@ -164,6 +242,7 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "verify":
         root, wheel, out = map(Path, sys.argv[2:])
-        verify(root, binding(wheel), out)
+        git, env, _ = prepare_protection_git(os.environ)
+        verify(root, binding(wheel, git, env), out, git_identity(git))
     else:
         run_group(mode, *map(Path, sys.argv[2:]))
