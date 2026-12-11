@@ -29,6 +29,7 @@ M2_SUITES = (
 
 PROTECTION_MODULES = (
     "test_h02_preview",
+    "test_h02_feasibility",
     *(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES,
     "test_r1_worktree", "test_r1_vartable_export", "test_r1_entrypoints_final", "test_r13_restore_refusal", "test_r13_isolated_backup",
 )
