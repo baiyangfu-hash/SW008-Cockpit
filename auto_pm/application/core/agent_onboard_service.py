@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -66,6 +67,7 @@ from auto_pm.infrastructure.personal_workspace import (
 SCHEMA_VERSION = "agent-onboard.v1"
 CLARIFY_SCHEMA_VERSION = "agent-clarify.v1"
 HANDOFF_SCHEMA_VERSION = "agent-onboard-handoff.v1"
+_LOCAL_PROJECT_ID = re.compile(r"LOCAL-[0-9A-F]{16}")
 
 CheckStatus = Literal["pass", "warn", "blocked", "unchecked", "not_applicable"]
 
@@ -83,6 +85,25 @@ _VAGUE_OBJECTIVE_MARKERS = (
 
 class AgentOnboardError(RuntimeError):
     """Raised when a single project cannot be safely bound or verified for read-only onboarding."""
+
+    def __init__(self, message: str, *, reason_code: str = "") -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _personal_registration_unavailable() -> AgentOnboardError:
+    return AgentOnboardError(
+        "当前会话看不到交接所需的原个人登记。请由原桌面用户在工程中心核对接管状态；"
+        "若登记正常，请按客户端权限流程，授权在原用户桌面会话执行同一条只读命令。",
+        reason_code="PERSONAL_REGISTRATION_UNAVAILABLE",
+    )
+
+
+def _personal_project_not_registered() -> AgentOnboardError:
+    return AgentOnboardError(
+        "当前用户数据范围内未找到此目录的个人登记。请在工程中心核对原工程及登记状态。",
+        reason_code="PERSONAL_PROJECT_NOT_REGISTERED",
+    )
 
 
 def assess_requirement_clarity(
@@ -223,9 +244,7 @@ class AgentOnboardService:
         except PersonalWorkspaceError as error:
             raise AgentOnboardError(str(error)) from error
         if slot is None:
-            raise AgentOnboardError(
-                "当前目录尚未在驾驶舱登记；请先在驾驶舱打开该工程目录，再由窗口复制项目入门入口。"
-            )
+            raise _personal_project_not_registered()
         child_ids = active_local_ids(slot)
         if child_ids:
             raise AgentOnboardError(
@@ -234,18 +253,36 @@ class AgentOnboardService:
             )
         return f"LOCAL-{slot.name[:16].upper()}"
 
-    def _resolve_single_project(self, project_id: str) -> tuple[WorkspaceContext, Path, Path | None, str]:
+    def _resolve_single_project(
+        self, project_id: str, *, expect_identity: str = "", personal_handoff: bool = False,
+    ) -> tuple[WorkspaceContext, Path, Path | None, str]:
         """Resolve ONLY the requested project without touching or validating sibling projects."""
+        if personal_handoff and not (project_id.strip() and expect_identity.strip()):
+            raise AgentOnboardError("个人交接入口须同时提供项目编号与绑定身份。请从原工程中心重新复制入口。")
         selected = project_id.strip() or self._single_unambiguous_project_id()
+        # v1.3.5 personal root commands did not mark their source. A present team
+        # registry retains precedence even if a team ID happens to have this shape.
+        legacy_local = bool(_LOCAL_PROJECT_ID.fullmatch(selected)) and not os.path.lexists(
+            self._control_root / REGISTRY
+        )
         try:
             slot = personal_state_root(self._control_root)
         except PersonalWorkspaceError as error:
+            if (personal_handoff or legacy_local) and isinstance(error.__cause__, PermissionError):
+                raise _personal_registration_unavailable() from error
             raise AgentOnboardError(str(error)) from error
+        if slot is None:
+            if personal_handoff or (legacy_local and expect_identity.strip()):
+                raise _personal_registration_unavailable()
+            if legacy_local:
+                raise _personal_project_not_registered()
         try:
             context = WorkspaceContextService(
                 str(self._control_root),
                 execution_root=str(self._workspace_root),
-            ).resolve(project_id=selected, start_path=self._control_root)
+            ).resolve(
+                project_id=selected, start_path=self._control_root, require_personal=personal_handoff or legacy_local,
+            )
         except (WorkspaceContextError, PersonalWorkspaceError, OSError, ValueError) as error:
             raise AgentOnboardError(str(error)) from error
 
@@ -264,6 +301,7 @@ class AgentOnboardService:
         if not requested:
             raise AgentOnboardError("请先在驾驶舱中选择一个已登记项目，再复制入门入口。")
         context, project_root, _slot, identity = self._resolve_single_project(requested)
+        personal_flag = ["--personal-handoff"] if context.subject.source == "personal-workspace" else []
         argv = [
             *cli_argv,
             "agent",
@@ -272,6 +310,7 @@ class AgentOnboardService:
             context.subject_project_id,
             "--expect-identity",
             identity,
+            *personal_flag,
             "--json",
         ]
         clarify_argv = [
@@ -282,6 +321,7 @@ class AgentOnboardService:
             context.subject_project_id,
             "--expect-identity",
             identity,
+            *personal_flag,
             "--objective",
             "<用户需求原文>",
             "--json",
@@ -315,16 +355,20 @@ class AgentOnboardService:
         *,
         project_id: str = "",
         expect_identity: str = "",
+        personal_handoff: bool = False,
         objective: str = "",
         acceptance_criteria: Sequence[str] = (),
         scope_paths: Sequence[str] = (),
     ) -> dict[str, Any]:
         """Project-bound read-only requirement clarity gate before submitting any pending scope card."""
         observed_at = datetime.now(UTC).isoformat()
-        context, project_root, _slot, identity = self._resolve_single_project(project_id)
+        context, project_root, _slot, identity = self._resolve_single_project(
+            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff,
+        )
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(
-                "项目绑定身份与交接时不一致，已停止澄清检查。请到工程中心核对原工程，并重新复制 Agent 入门入口。"
+                "项目绑定身份与交接时不一致，已停止澄清检查。请到工程中心核对原工程，并重新复制 Agent 入门入口。",
+                reason_code="BINDING_IDENTITY_MISMATCH",
             )
         assessment = assess_requirement_clarity(
             objective,
@@ -718,13 +762,18 @@ class AgentOnboardService:
         role_info["stack_execution_role"] = stack_role_id or "unresolved"
         return stage, next_action, role_info, stack_role_id
 
-    def onboard(self, *, project_id: str = "", expect_identity: str = "") -> dict[str, Any]:
+    def onboard(
+        self, *, project_id: str = "", expect_identity: str = "", personal_handoff: bool = False,
+    ) -> dict[str, Any]:
         """Run a pure read-only single-project onboarding check and return structured guidance."""
         observed_at = datetime.now(UTC).isoformat()
-        context, project_root, slot, identity = self._resolve_single_project(project_id)
+        context, project_root, slot, identity = self._resolve_single_project(
+            project_id, expect_identity=expect_identity, personal_handoff=personal_handoff,
+        )
         if expect_identity.strip() and identity != expect_identity.strip():
             raise AgentOnboardError(
-                "项目绑定身份与交接时不一致，已停止读取。请到工程中心核对原工程，并重新复制 Agent 入门入口。"
+                "项目绑定身份与交接时不一致，已停止读取。请到工程中心核对原工程，并重新复制 Agent 入门入口。",
+                reason_code="BINDING_IDENTITY_MISMATCH",
             )
 
         read_paths = [entry.path for entry in context.read_set]

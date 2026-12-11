@@ -716,6 +716,63 @@ def _bind_synthetic_spec_vault(root: Path) -> Path:
     return vault
 
 
+def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = tmp_path / "synthetic Git project"
+    project.mkdir()
+    _git(project, "init", "-b", "main")
+    (project / "README.md").write_text("Synthetic checkout", encoding="utf-8")
+    _git(project, "add", "README.md")
+    _git(project, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Seed")
+    slot = register_personal_workspace(project)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    prefix = ["--workspace", str(project), "--control-root", str(project)]
+    handoff = AgentOnboardService(project).build_handoff(pid, cli_argv=prefix)
+    copied = json.loads(handoff["clipboard_text"].splitlines()[-1])
+    assert copied == handoff["command"]
+    assert "--personal-handoff" in copied
+    legacy = [arg for arg in copied if arg != "--personal-handoff"]
+    runner = CliRunner()
+
+    def run(argv: list[str], exit_code: int = 0) -> dict[str, Any]:
+        result = runner.invoke(cli, argv)
+        assert result.exit_code == exit_code, result.output
+        return dict(json.loads(result.output))
+
+    before = _snapshot_tree(slot)
+    assert run(copied)["zero_orders"] is True
+    assert run(legacy)["project"]["binding_identity"] == handoff["binding_identity"]
+
+    redirected = tmp_path / "redirected"
+    redirected.mkdir()
+    data_home = "LOCALAPPDATA" if sys.platform == "win32" else "XDG_DATA_HOME"
+    with monkeypatch.context() as other:
+        other.setenv(data_home, str(redirected))
+        if sys.platform == "darwin":
+            other.setenv("HOME", str(redirected))
+        for argv in (copied, legacy):
+            refusal = run(argv, 1)
+            assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
+            assert refusal["ok"] is False and "project" not in refusal
+            assert "授权" in refusal["reason"] and str(slot) not in refusal["reason"]
+        assert run([*prefix, "agent", "onboard", "--json"], 1)["reason_code"] == "PERSONAL_PROJECT_NOT_REGISTERED"
+        assert _snapshot_tree(redirected) == {}
+
+        other_slot = register_personal_workspace(project)
+        assert other_slot != slot and other_slot.name == slot.name
+        other_before = _snapshot_tree(other_slot)
+        # The wrong profile has independently registered the same checkout.
+        assert run(copied, 1)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+        assert _snapshot_tree(other_slot) == other_before
+
+    wrong = copied.copy()
+    wrong[wrong.index("--expect-identity") + 1] = "0" * 24
+    assert run(wrong, 1)["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+    assert run(copied)["project"]["binding_identity"] == handoff["binding_identity"]
+    assert _snapshot_tree(slot) == before
+
+
 def test_runtime_locator_records_only_installation_and_fails_closed(
     tmp_path: Path, isolated_profile: Path
 ) -> None:
@@ -967,7 +1024,13 @@ def test_multi_project_workspace_isolation_and_ambiguity_refusal(
     handoff = service.build_handoff("SW-2099-971", cli_argv=["python", "-m", "auto_pm", "-w", str(ws)])
     assert handoff["project_id"] == "SW-2099-971"
     assert handoff["binding_identity"] == data["project"]["binding_identity"]
+    assert "--personal-handoff" not in handoff["command"]
     assert _snapshot_tree(ws) == before_ws
+    reg = ws / REGISTRY
+    reg.unlink()
+    missing = runner.invoke(cli, handoff["command"][3:])
+    assert missing.exit_code == 1, missing.output
+    assert "Workspace Registry 不存在" in json.loads(missing.output)["reason"]
 
 
 def test_stage_and_confirmed_assignment_role_resolution_and_plan_hash_invalidation(

@@ -406,6 +406,28 @@ internal static class TrialDesktop
                 }
                 Press((IntPtr)dialog.Current.NativeWindowHandle, Named(dialog, "取消"));
             }
+            else if (args[1] == "copy-onboard")
+            {
+                Click(window, Named(root, "工程中心"));
+                var dialog = Dialog(int.Parse(args[0]), "工程中心");
+                var handle = (IntPtr)dialog.Current.NativeWindowHandle;
+                string marker = Guid.NewGuid().ToString();
+                System.Windows.Forms.Clipboard.SetText(marker);
+                Press(handle, Named(dialog, ControlType.Button, "复制 Agent 入门入口"));
+                var end = DateTime.UtcNow.AddSeconds(12);
+                do
+                {
+                    var value = System.Windows.Forms.Clipboard.GetText();
+                    if (value.Contains("--expect-identity") && value != marker)
+                    {
+                        File.WriteAllText(args[2], value);
+                        Press(handle, Named(dialog, "取消"));
+                        return 0;
+                    }
+                    Thread.Sleep(150);
+                } while (DateTime.UtcNow < end);
+                throw new Exception("No Agent onboard handoff on the native clipboard");
+            }
             else if (args[1] == "save")
             {
                 var deadline = DateTime.UtcNow.AddSeconds(12);

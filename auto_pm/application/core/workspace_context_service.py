@@ -65,6 +65,8 @@ class WorkspaceContextService:
         self,
         project_id: str = "",
         start_path: str | Path | None = None,
+        *,
+        require_personal: bool = False,
     ) -> WorkspaceContext:
         """Return a context.v2 identity card from the registry and a local anchor."""
         candidate_path = Path(start_path) if start_path is not None else Path.cwd()
@@ -83,6 +85,8 @@ class WorkspaceContextService:
                 except (OSError, ValueError, RuntimeError) as error:
                     raise WorkspaceContextError(f"无法核验本地工程登记：{error}") from error
             return self._personal_context(mapping, project_id.strip())
+        if require_personal:
+            raise WorkspaceContextError("无法核验原个人登记。请在原用户会话的工程中心核对当前状态。")
         _, mappings = self._load_registry()
 
         if project_id.strip():

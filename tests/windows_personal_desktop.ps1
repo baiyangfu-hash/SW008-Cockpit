@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Bundle,
-    [Parameter(Mandatory)][string]$Evidence
+    [Parameter(Mandatory)][string]$Evidence,
+    [switch]$BaselineHandoff
 )
 $ErrorActionPreference = 'Stop'
 $Bundle = (Get-Item -LiteralPath $Bundle).FullName
@@ -12,6 +13,7 @@ $hostPython = (Get-Command python.exe -CommandType Application | Select-Object -
 $bundledPython = Join-Path $Bundle 'runtime/python.exe'
 $fixture = Join-Path $tests 'windows_personal_fixtures.py'
 $observers = Join-Path $tests 'windows_trial_observations.py'
+$onboardProbe = Join-Path $tests 'windows_onboard_handoff.py'
 $scratch = [IO.Directory]::CreateDirectory((Join-Path $env:RUNNER_TEMP ('desktop-' + [guid]::NewGuid().ToString('N')))).FullName
 $client = Join-Path $scratch 'desktop.exe'
 $report = [ordered]@{
@@ -75,6 +77,10 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         }
     }
     $exe = Join-Path $Bundle 'SW008-Cockpit-Trial.exe'
+    if (-not $Reopen -and $Tag -eq 'A') {
+        & $bundledPython -I -B -X utf8 $onboardProbe prepare $root
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare a managed personal project in the synthetic profile' }
+    }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $true
     $start.Verb = 'open'
@@ -111,6 +117,17 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         }
         if (-not $Reopen) {
             $null = Read-Drafts $root ''
+            if ($Tag -eq 'A') {
+                $clipboard = Join-Path $scratch 'onboard-clipboard.txt'
+                & $client $gui.Id copy-onboard $clipboard
+                if ($LASTEXITCODE -ne 0) { throw 'Could not copy the real Agent command from the packaged EXE' }
+                $probeMode = if ($BaselineHandoff) { 'baseline' } else { 'candidate' }
+                $probeJson = & $hostPython -I -B -X utf8 $onboardProbe $probeMode $root $Bundle $clipboard
+                if ($LASTEXITCODE -ne 0) { throw 'Copied Agent handoff failed the personal profile matrix' }
+                $report.agent_onboard = $probeJson -join "`n" | ConvertFrom-Json
+                Remove-Item -LiteralPath $clipboard
+                Save-Report
+            }
             & $client $gui.Id save $Goal
             if ($LASTEXITCODE -ne 0) { throw "Could not save native UI draft: $stage" }
             Start-Sleep -Milliseconds 800
@@ -202,7 +219,7 @@ try {
         '/reference:' + (Get-Item -LiteralPath (Join-Path $framework "WPF/$_")).FullName
     }
     $source = (Get-Item -LiteralPath (Join-Path $tests 'windows_trial_desktop.cs')).FullName
-    & (Join-Path $framework 'csc.exe') /nologo /codepage:65001 /target:exe /platform:x64 "/out:$client" /reference:System.Drawing.dll @references $source
+    & (Join-Path $framework 'csc.exe') /nologo /codepage:65001 /target:exe /platform:x64 "/out:$client" /reference:System.Drawing.dll /reference:System.Windows.Forms.dll @references $source
     if ($LASTEXITCODE -ne 0) { throw 'Failed to compile desktop UI Automation client' }
 
     $acl = Get-Acl -LiteralPath $Bundle
