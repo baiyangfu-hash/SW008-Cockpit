@@ -18,6 +18,7 @@ from PySide6.QtGui import QGuiApplication
 from auto_pm.application.core.agent_onboard_service import AgentOnboardError
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.personal_studio import resume_personal_window
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
     PmCockpitService,
@@ -28,7 +29,6 @@ from auto_pm.application.core.project_specification import specification_summary
 from auto_pm.application.core.studio_state_service import (
     attach_window,
     pause_on_close,
-    resume_personal_window,
     studio_operating_status,
     studio_registered,
     transition,
