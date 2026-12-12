@@ -14,7 +14,7 @@ from pathlib import Path
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.hook_repair_guidance import capture_hook_launcher, hook_repair_refusal
 from auto_pm.application.core.lease_handover_service import agent_markers
-from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
 from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
@@ -256,6 +256,29 @@ def attach_window(workspace_root: str | Path, token: str) -> str:
         return state["mode"]
 
 
+def resume_personal_window(root: Path, project_id: str, token: str) -> bool:
+    """Resume the open personal studio only. Other studios use the usual approval flow."""
+    # Agent sessions retain the existing read-only guidance. The button is only
+    # available in Git studios, never in the plain-folder draft view.
+    if _agent_session() or not (root / ".git").exists() or personal_project_mapping(root) is None:
+        return False
+    slot = _slot(root)
+    with journal(slot, write=True, create=False) as conn:
+        state = _state(conn, slot)
+        if not state["window_managed"] or token not in state["windows"]:
+            raise StudioStateError("原工作室窗口已关闭，请重新打开。")
+        if state["maintenance"] is not None or state["mode"] != "PAUSED":
+            raise StudioStateError("工作室状态已变化，请刷新后重试。")
+        if _authority_root(root) != root or _slot(root) != slot:
+            raise StudioStateError("工作室已变化，请重新打开原工程。")
+        WorkspaceContextService(str(root)).resolve(
+            project_id=project_id, start_path=root, require_personal=True,
+        )
+        state["mode"] = "ACTIVE"
+        _record(conn, "resume", state, project=project_id, reason="个人工作室窗口恢复营业")
+    return True
+
+
 def pause_on_close(workspace_root: str | Path, token: str) -> str:
     slot = _slot(workspace_root)
     with journal(slot, write=True, create=False) as conn:
@@ -268,10 +291,14 @@ def pause_on_close(workspace_root: str | Path, token: str) -> str:
         return state["mode"]
 
 
-def require_owner_session() -> None:
-    if agent_markers(os.environ) or any(
+def _agent_session() -> bool:
+    return bool(agent_markers(os.environ)) or any(
         os.environ.get(key) for key in ("GEMINI_CLI", "GEMINI_CLI_SESSION_ID")
-    ):
+    )
+
+
+def require_owner_session() -> None:
+    if _agent_session():
         raise StudioStateError("这是 Agent 会话，工作室状态须由本人在自己的终端或驾驶舱变更。")
 
 
