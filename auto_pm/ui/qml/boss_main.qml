@@ -88,6 +88,15 @@ ApplicationWindow {
                 onClicked: {
                     var action = root.studio.mode === "ACTIVE" ? "pause" : "resume"
                     if (action === "resume") {
+                        var result = pmCockpitBridge.resumePersonalStudio(root.currentProjectId)
+                        if (!result.needsProof) {
+                            if (result.success)
+                                root.clearActionAlert("studio")
+                            else
+                                root.raiseActionAlert("studio", result.message)
+                            root.refreshStudio()
+                            return
+                        }
                         enrollmentDialog.refresh()
                         if (!enrollmentDialog.stateInfo.ready) {
                             enrollmentDialog.open()

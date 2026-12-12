@@ -18,6 +18,7 @@ from PySide6.QtGui import QGuiApplication
 from auto_pm.application.core.agent_onboard_service import AgentOnboardError
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.personal_studio import resume_personal_window
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
     PmCockpitService,
@@ -316,20 +317,38 @@ class PmCockpitBridge(QObject):
             return str(error)
         return ""
 
-    @Slot(str, result="QVariant")
-    def studioEnrollment(self, project_id: str) -> dict[str, Any]:
-        blocked = {"kind": "blocked", "canEnroll": False, "ready": False,
-                   "message": "窗口或所选工程已变化，请重新打开原工作室。"}
+    def _current_studio_root(self, project_id: str) -> Path | None:
         if (self._closing or self._window_session is None or not project_id
                 or project_id != self._daily_project or not self._studio_root.is_absolute()):
-            return blocked
+            return None
         try:
             root = self._studio_root.resolve(strict=True)
             identity = root.stat()
             if (identity.st_dev, identity.st_ino) != self._studio_identity:
-                return blocked
+                return None
         except (OSError, RuntimeError):
-            return blocked
+            return None
+        return root
+
+    @Slot(str, result="QVariant")
+    def resumePersonalStudio(self, project_id: str) -> dict[str, Any]:
+        root = self._current_studio_root(project_id)
+        if root is None or self._window_session is None:
+            return {"message": "窗口或所选工程已变化，请重新打开原工作室。"}
+        try:
+            if not resume_personal_window(root, project_id, self._window_session.token):
+                return {"needsProof": True}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            return {"message": str(error)}
+        self.studioChanged.emit()
+        return {"success": True}
+
+    @Slot(str, result="QVariant")
+    def studioEnrollment(self, project_id: str) -> dict[str, Any]:
+        root = self._current_studio_root(project_id)
+        if root is None:
+            return {"kind": "blocked", "canEnroll": False, "ready": False,
+                    "message": "窗口或所选工程已变化，请重新打开原工作室。"}
         result = enrollment_status(root, project_id)
         result["root"] = str(root)
         if self._enrollment is not None and self._enrollment.poll() is None:
