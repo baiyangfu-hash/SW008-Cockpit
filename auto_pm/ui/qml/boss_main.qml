@@ -88,9 +88,9 @@ ApplicationWindow {
                 onClicked: {
                     var action = root.studio.mode === "ACTIVE" ? "pause" : "resume"
                     if (action === "resume") {
-                        var problem = pmCockpitBridge.studioResumeProblem()
-                        if (problem) {
-                            root.raiseActionAlert("studio", problem)
+                        enrollmentDialog.refresh()
+                        if (!enrollmentDialog.stateInfo.ready) {
+                            enrollmentDialog.open()
                             return
                         }
                     }
@@ -299,6 +299,116 @@ ApplicationWindow {
     }
 
     Dialog {
+        id: enrollmentDialog
+        objectName: "studioEnrollmentDialog"
+        title: "恢复营业 · 本人登记"
+        modal: true
+        anchors.centerIn: parent
+        width: Math.min(560, root.width - 48)
+        property var stateInfo: ({})
+        property string project: ""
+        property bool instructions: false
+        property string notice: ""
+
+        function refresh() {
+            project = root.currentProjectId
+            stateInfo = pmCockpitBridge.studioEnrollment(project)
+            notice = ""
+            instructions = false
+            enrollmentName.clear()
+        }
+
+        onClosed: enrollmentName.clear()
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingSm
+            Label {
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                text: "原控制根  " + (enrollmentDialog.stateInfo.root || "未核验")
+            }
+            Label {
+                objectName: "studioEnrollmentState"
+                Layout.fillWidth: true
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: enrollmentDialog.stateInfo.message || ""
+            }
+            RowLayout {
+                visible: !!enrollmentDialog.stateInfo.canEnroll
+                TextField {
+                    id: enrollmentName
+                    objectName: "studioEnrollmentName"
+                    Layout.fillWidth: true
+                    maximumLength: 80
+                    placeholderText: "本人姓名"
+                    Accessible.name: placeholderText
+                }
+                Button {
+                    objectName: "studioEnrollmentOpen"
+                    text: "打开本人登记"
+                    enabled: !!enrollmentName.text.trim() && enrollmentDialog.project === root.currentProjectId
+                    onClicked: {
+                        enrollmentDialog.notice = pmCockpitBridge.startStudioEnrollment(
+                            enrollmentDialog.project, enrollmentName.text)
+                        enrollmentName.clear()
+                    }
+                }
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: !!text
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: enrollmentDialog.notice
+            }
+            Label {
+                Layout.fillWidth: true
+                visible: enrollmentDialog.instructions
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                text: "请本人核对原控制根的 SYS-2026-001_WorkspaceGovernance/approvers.json 和负责人编号，按原治理流程提交登记文件。提交后核对 key ID，再另行恢复营业。"
+            }
+        }
+        footer: RowLayout {
+            Button {
+                objectName: "studioEnrollmentClose"
+                text: "返回"
+                onClicked: enrollmentDialog.close()
+            }
+            Item { Layout.fillWidth: true }
+            Button {
+                objectName: "studioEnrollmentInstructions"
+                visible: ["first", "pending", "changed"].indexOf(enrollmentDialog.stateInfo.kind) >= 0
+                text: "查看提交说明"
+                onClicked: enrollmentDialog.instructions = !enrollmentDialog.instructions
+            }
+            Button {
+                objectName: "studioEnrollmentRefresh"
+                text: "重新检查"
+                onClicked: enrollmentDialog.refresh()
+            }
+            Button {
+                objectName: "studioEnrollmentResume"
+                visible: !!enrollmentDialog.stateInfo.ready
+                text: "恢复营业…"
+                onClicked: {
+                    enrollmentDialog.refresh()
+                    if (enrollmentDialog.stateInfo.ready) {
+                        enrollmentDialog.close()
+                        proofDialog.request("resume", enrollmentDialog.project, "")
+                    }
+                }
+            }
+        }
+    }
+
+    onCurrentProjectIdChanged: {
+        if (enrollmentDialog && enrollmentDialog.visible)
+            enrollmentDialog.close()
+    }
+
+    Dialog {
         id: proofDialog
         objectName: "humanProofDialog"
         modal: true
@@ -401,6 +511,14 @@ ApplicationWindow {
                 placeholderText: "当前任务做到哪一步？"
                 Accessible.name: "当前任务断点"
                 Layout.fillWidth: true
+            }
+            Label {
+                objectName: "studioEnrollmentWarning"
+                visible: proofDialog.action === "resume" && enrollmentDialog.stateInfo.kind === "changed"
+                text: visible ? enrollmentDialog.stateInfo.message : ""
+                textFormat: Text.PlainText
+                Layout.maximumWidth: 400
+                wrapMode: Text.Wrap
             }
             Label {
                 text: "请输入本人的批准口令。"
