@@ -58,6 +58,17 @@ def readback_mission_quality(directory: Path, manifest_sha256: str) -> None:
     assert failed["argv"] == succeeded["argv"] and failed["output_sha256"] != succeeded["output_sha256"]
 
 
+def readback_checklist(archive: zipfile.ZipFile, prefix: str) -> None:
+    name = "本机验收清单.md"
+    member = prefix + name
+    expected = (Path(__file__).resolve().parents[1] / "packaging" / "windows" / name).read_bytes()
+    if not expected.decode("utf-8").strip():
+        raise ValueError("Empty local acceptance checklist")
+    matches = [path for path in archive.namelist() if PureWindowsPath(path) == PureWindowsPath(member)]
+    if matches != [member] or archive.read(member) != expected:
+        raise ValueError("Missing, duplicate or changed local acceptance checklist")
+
+
 def readback(directory: Path, expected_commit: str) -> None:
     def read(name: str) -> dict:
         return json.loads((directory / name).read_text(encoding="utf-8-sig"))
@@ -125,6 +136,7 @@ def readback(directory: Path, expected_commit: str) -> None:
     with zipfile.ZipFile(archive) as z:
         assert z.testzip() is None
         prefix = "SW008-Cockpit-Trial/"
+        readback_checklist(z, prefix)
         wheels = [name for name in z.namelist() if name.startswith(prefix + "wheel/") and name.endswith(".whl")]
         assert len(wheels) == 1
         assert hashlib.sha256(z.read(wheels[0])).hexdigest() == wheel["wheel_sha256"] == package["wheel_sha256"]

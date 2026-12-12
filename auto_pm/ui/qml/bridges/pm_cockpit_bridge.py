@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, cast
@@ -42,6 +43,7 @@ from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_window import StudioWindowSession
 from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
+from auto_pm.ui.studio_enrollment import MANUAL, enrollment_status, open_enrollment
 
 log = logging.getLogger(__name__)
 
@@ -221,6 +223,8 @@ class PmCockpitBridge(QObject):
         self._studio_root = Path(control_root or workspace_root)
         self._github = GithubIntegrationBridge(str(self._studio_root), self)
         self._window_session: StudioWindowSession | None = None
+        self._studio_identity: tuple[int, int] | None = None
+        self._enrollment: subprocess.Popen[bytes] | None = None
         self._cli_argv = installed_cli_argv(workspace_root, control_root or workspace_root)
         self._service = service or PmCockpitService(workspace_root, control_root=control_root)
         self._facade = facade or (
@@ -274,7 +278,9 @@ class PmCockpitBridge(QObject):
             return
         window = StudioWindowSession(runtime_data_root(self._studio_root))
         try:
+            identity = self._studio_root.stat()
             attach_window(self._studio_root, window.token)
+            self._studio_identity = identity.st_dev, identity.st_ino
         except BaseException:
             window.close()
             raise
@@ -309,6 +315,39 @@ class PmCockpitBridge(QObject):
                 return (f"{error} 普通文件夹仍可保存私人草稿；办理正式任务时请打开已登记的 Git 工程。")
             return str(error)
         return ""
+
+    @Slot(str, result="QVariant")
+    def studioEnrollment(self, project_id: str) -> dict[str, Any]:
+        blocked = {"kind": "blocked", "canEnroll": False, "ready": False,
+                   "message": "窗口或所选工程已变化，请重新打开原工作室。"}
+        if (self._closing or self._window_session is None or not project_id
+                or project_id != self._daily_project or not self._studio_root.is_absolute()):
+            return blocked
+        try:
+            root = self._studio_root.resolve(strict=True)
+            identity = root.stat()
+            if (identity.st_dev, identity.st_ino) != self._studio_identity:
+                return blocked
+        except (OSError, RuntimeError):
+            return blocked
+        result = enrollment_status(root, project_id)
+        result["root"] = str(root)
+        if self._enrollment is not None and self._enrollment.poll() is None:
+            result.update(canEnroll=False, message="本人登记终端仍在运行。结束后请重新检查。")
+        return result
+
+    @Slot(str, str, result=str)
+    def startStudioEnrollment(self, project_id: str, name: str) -> str:
+        state = self.studioEnrollment(project_id)
+        if not state["canEnroll"]:
+            return str(state["message"])
+        if not name.strip() or not name.strip().isprintable() or name.strip().startswith("-"):
+            return "请核对本人姓名。"
+        try:
+            self._enrollment = open_enrollment(Path(state["root"]), name)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return MANUAL
+        return "已打开本人登记终端。结束后请重新检查登记状态。"
 
     @Slot(str, str, str, result="QVariant")
     def setStudioMode(self, project_id: str, action: str, pin: str) -> dict[str, Any]:
