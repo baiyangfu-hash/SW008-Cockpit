@@ -9,10 +9,9 @@ import json
 import sys
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
 from pathlib import Path
-
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("promotion", Path(__file__).resolve().parents[1] / "scripts/promote_release.py")
 promotion = importlib.util.module_from_spec(spec)
