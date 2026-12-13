@@ -27,6 +27,21 @@ function Save-Report {
     $report | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 -LiteralPath (Join-Path $Evidence 'report.json')
 }
 
+# Use the installed CLI as an independent observer, never UI text as ledger identity.
+function Read-CloneBinding([string]$Root) {
+    $raw = & $bundledPython -I -B -X utf8 -m auto_pm -w $Root agent onboard --json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify the personal checkout' }
+    $data = ($raw -join [Environment]::NewLine) | ConvertFrom-Json
+    $project = $data.project
+    if ($data.ok -ne $true -or $data.read_only -ne $true -or $data.zero_orders -ne $true -or
+        $project.source -cne 'personal-workspace' -or $project.project_root -ne $Root -or
+        $project.control_root -ne $Root -or $project.workspace_root -ne $Root -or
+        -not $project.project_id -or -not $project.binding_identity) {
+        throw 'Unexpected original project or ledger'
+    }
+    return $project
+}
+
 function Read-Drafts([string]$Root, [string]$Goal) {
     $projectJson = & $bundledPython -I -B -X utf8 -m auto_pm -w $Root project list --json
     if ($LASTEXITCODE -ne 0) { throw "Installed CLI failed to locate the registered checkout" }
@@ -69,7 +84,7 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
     $env:HOME = $env:USERPROFILE
     $env:LOCALAPPDATA = [IO.Directory]::CreateDirectory((Join-Path $profile 'AppData/Local')).FullName
     $env:APPDATA = [IO.Directory]::CreateDirectory((Join-Path $profile 'AppData/Roaming')).FullName
-    $root = Join-Path $scratch "$Tag/同名 工程"
+    $root = [IO.Path]::GetFullPath((Join-Path $scratch "$Tag/同名 工程"))
     if ($NewProjectName) {
         $parent = [IO.Directory]::CreateDirectory((Join-Path $scratch 'Created projects')).FullName
         if (-not $Reopen -and @(Get-ChildItem -Force -LiteralPath $parent).Count -ne 0) {
@@ -81,6 +96,12 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         & $bundledPython -I -B -X utf8 $onboardProbe prepare $root
         if ($LASTEXITCODE -ne 0) { throw 'Could not prepare a managed personal project in the synthetic profile' }
     }
+    $registered = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'A'
+    $firstTakeover = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'B'
+    if ($registered) {
+        $original = Read-CloneBinding $root
+        if ($original.managed_git -ne $true) { throw 'A must already be registered and managed' }
+    }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $true
     $start.Verb = 'open'
@@ -91,14 +112,30 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
     try {
         if (-not $Reopen) {
             $picker = Wait-Window $launcher @('工程中心', '选择工程')
+            $null = $picker.Handle
             if ($NewProjectName) {
                 & $client $picker.Id create-project $parent $NewProjectName
+            } elseif ($registered) {
+                & $client $picker.Id enter-registered $root $original.project_id
+            } elseif ($firstTakeover) {
+                & $client $picker.Id first-takeover $root
             } else {
                 & $client $picker.Id open-project $root
             }
             if ($LASTEXITCODE -ne 0) { throw "Could not select the project: $stage" }
+            if ($firstTakeover) {
+                $createdBinding = Read-CloneBinding $root
+                & $client $picker.Id verify-report $createdBinding.project_id
+                if ($LASTEXITCODE -ne 0) { throw 'Could not verify the automatic first takeover report' }
+            }
         }
         $gui = Wait-Window $launcher '我的驾驶舱'
+        if (($registered -or $firstTakeover) -and $gui.Id -ne $picker.Id) { throw 'Cockpit process changed' }
+        if ($registered) {
+            $opened = Read-CloneBinding $root
+            if ($opened.project_id -cne $original.project_id -or $opened.managed_git -ne $true -or
+                $opened.binding_identity -cne $original.binding_identity) { throw 'A switched checkout or ledger' }
+        }
         $null = $gui.Handle   # Keep the original GUI process available for exit-code diagnostics.
         if ($NewProjectName) {
             $created = @(Get-ChildItem -Directory -LiteralPath $parent)
@@ -121,6 +158,14 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
                 $clipboard = Join-Path $scratch 'onboard-clipboard.txt'
                 & $client $gui.Id copy-onboard $clipboard
                 if ($LASTEXITCODE -ne 0) { throw 'Could not copy the real Agent command from the packaged EXE' }
+                if ($registered) {
+                    $line = Get-Content -LiteralPath $clipboard -Encoding utf8 | Where-Object { $_.Trim() } | Select-Object -Last 1
+                    $argv = @($line | ConvertFrom-Json)
+                    $index = [Array]::IndexOf($argv, '--expect-identity')
+                    if ($index -lt 0 -or $argv[$index + 1] -cne $original.binding_identity) {
+                        throw 'Clipboard does not point to the original ledger'
+                    }
+                }
                 $probeMode = if ($BaselineHandoff) { 'baseline' } else { 'candidate' }
                 $probeJson = & $hostPython -I -B -X utf8 $onboardProbe $probeMode $root $Bundle $clipboard
                 if ($LASTEXITCODE -ne 0) { throw 'Copied Agent handoff failed the personal profile matrix' }
@@ -179,6 +224,10 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         Save-Report
         return $requestId
     } catch {
+        if ($picker) {
+            $picker.Refresh()
+            Write-Host "Desktop stage=$stage pickerExited=$($picker.HasExited) launcherExited=$($launcher.HasExited)"
+        }
         if ($gui -and -not $gui.HasExited) { & $client $gui.Id capture (Join-Path $Evidence "failed-$stage") }
         elseif ($NewProjectName -and $picker) {
             "pickerPid=$($picker.Id) exited=$($picker.HasExited) launcherExited=$($launcher.HasExited)" |

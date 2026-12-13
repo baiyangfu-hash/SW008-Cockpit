@@ -78,6 +78,7 @@ internal static class TrialDesktop
             {
                 try
                 {
+                    input = "value-pattern";
                     editor.SetValue(value);
                     if (editor.Current.Value == value) return;
                 }
@@ -85,6 +86,7 @@ internal static class TrialDesktop
                 catch (NotSupportedException) {}
             }
         }
+        input = "posted-chars";
         Click(handle, field);
         foreach (char c in value) Post(handle, 0x102, c, 1);
         Thread.Sleep(150);
@@ -304,11 +306,127 @@ internal static class TrialDesktop
         throw new Exception("No visible " + string.Join(" or ", titles) + " for cockpit process " + processId);
     }
 
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+    static string input = "none", stage = "start";
+
+    static void Trace(int pid)
+    {
+        string kind = "other";
+        foreach (var title in new[] { "选择工程目录", "确认打开已有工程", "只读体检报告", "工程中心", "我的驾驶舱" })
+        {
+            var hwnd = FindWindow(null, title);
+            uint owner;
+            if (hwnd != IntPtr.Zero && IsWindowVisible(hwnd) &&
+                GetWindowThreadProcessId(hwnd, out owner) != 0 && owner == (uint)pid)
+            {
+                kind = title;
+                break;
+            }
+        }
+        bool alive;
+        try { using (var process = Process.GetProcessById(pid)) alive = !process.HasExited; }
+        catch (ArgumentException) { alive = false; }
+        Console.Error.WriteLine("Desktop stage={0} input={1} window={2} alive={3}", stage, input, kind, alive);
+    }
+
+    static AutomationElement Owned(int pid, string title)
+    {
+        stage = title;
+        var dialog = Dialog(pid, title);
+        var hwnd = (IntPtr)dialog.Current.NativeWindowHandle;
+        uint owner;
+        if (dialog.Current.ProcessId != pid || dialog.Current.Name != title || !IsWindowVisible(hwnd) ||
+            !IsWindowEnabled(hwnd) || GetWindowThreadProcessId(hwnd, out owner) == 0 || owner != (uint)pid)
+            throw new Exception("Unexpected desktop window");
+        return dialog;
+    }
+
+    static void ClickOwned(AutomationElement dialog, AutomationElement control)
+    {
+        if (control.Current.ProcessId != dialog.Current.ProcessId || control.Current.IsOffscreen ||
+            !control.Current.IsEnabled) throw new Exception("Unexpected desktop control");
+        Click((IntPtr)dialog.Current.NativeWindowHandle, control);
+    }
+
+    static void SelectClone(int pid, string folder, string registeredId)
+    {
+        var dialog = Owned(pid, "工程中心");
+        var field = Named(dialog, ControlType.Edit, "工程目录");
+        var enter = Named(dialog, ControlType.Button, "进入工程");
+        if (registeredId != null)
+        {
+            stage = "registered-row";
+            input = "list-click";
+            var list = Named(dialog, "已登记工程");
+            var row = Elements(list).Single(e => e.Current.ControlType == ControlType.ListItem &&
+                !e.Current.IsOffscreen && e.Current.Name.Split('·').Last().Trim() == registeredId);
+            ClickOwned(dialog, row);
+            stage = "registered-identity";
+            if (ValueMatches(field, folder) != "yes" || !enter.Current.IsEnabled)
+                throw new Exception("Registered directory or state mismatch");
+            Trace(pid);
+            ClickOwned(dialog, enter);
+            return;
+        }
+
+        stage = "new-directory";
+        if (ValueMatches(field, "") != "yes") throw new Exception("Expected a clean profile");
+        input = "posted-chars";
+        ClickOwned(dialog, field);
+        var handle = (IntPtr)dialog.Current.NativeWindowHandle;
+        foreach (char c in folder) Post(handle, 0x102, c, 1);
+        var end = DateTime.UtcNow.AddSeconds(12);
+        while (ValueMatches(field, folder) != "yes" && DateTime.UtcNow < end) Thread.Sleep(100);
+        if (ValueMatches(field, folder) != "yes" || enter.Current.IsEnabled)
+            throw new Exception("New directory or state mismatch");
+        ClickOwned(dialog, Named(dialog, ControlType.Button, "打开已有工程／接管…", "接管本地目录…"));
+        var preview = Owned(pid, "确认打开已有工程");
+        if (!Elements(preview).Any(e => e.Current.ControlType == ControlType.Text &&
+            e.Current.Name.Replace("\r", "").Split('\n').Contains(folder)))
+            throw new Exception("Unexpected preview directory");
+        var yes = Elements(preview).Single(e => e.Current.ControlType == ControlType.Button &&
+            (e.Current.Name == "Yes" || e.Current.Name == "是"));
+        Trace(pid);
+        ClickOwned(preview, yes);
+        Owned(pid, "只读体检报告");
+    }
+
+    static void VerifyReport(int pid, string projectId)
+    {
+        var report = Owned(pid, "只读体检报告");
+        var body = Named(report, "驾驶舱入门体检报告");
+        input = "read-only";
+        stage = "read-only-report";
+        if (body.Current.ProcessId != pid || body.Current.IsOffscreen) throw new Exception("Report not visible");
+        object pattern;
+        string text;
+        if (body.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+        {
+            var value = ((ValuePattern)pattern).Current;
+            if (!value.IsReadOnly) throw new Exception("Editable report");
+            text = value.Value;
+        }
+        else
+        {
+            var range = ((TextPattern)body.GetCurrentPattern(TextPattern.Pattern)).DocumentRange;
+            if (!Object.Equals(range.GetAttributeValue(TextPattern.IsReadOnlyAttribute), true))
+                throw new Exception("Cannot establish read-only report");
+            text = range.GetText(-1);
+        }
+        if (!text.Contains("项目 `" + projectId + "`") ||
+            Regex.Matches(text, @"## §\d+ ").Count != 13 || Regex.Matches(text, "下一步：").Count != 1)
+            throw new Exception("Unexpected report identity or coverage");
+        Trace(pid);
+        ClickOwned(report, Named(report, ControlType.Button, "关闭"));
+    }
+
     static void EnterFolder(AutomationElement dialog, string folder, bool confirm)
     {
         var handle = (IntPtr)dialog.Current.NativeWindowHandle;
         var field = Elements(dialog).First(e => e.Current.ControlType == ControlType.Edit && e.Current.Name == "工程目录");
         Type(handle, field, folder);
+        if (!confirm && ValueMatches(field, folder) != "yes") throw new Exception("Missing invalid path");
         var open = Named(dialog, "打开工程", "打开已有工程／接管…");
         var previews = open.Current.Name != "打开工程";
         Click(handle, open);
@@ -351,7 +469,15 @@ internal static class TrialDesktop
             if (window == IntPtr.Zero) throw new Exception("Missing native GUI handle");
             var root = AutomationElement.FromHandle(window);
             SetForegroundWindow(window);
-            if (args[1] == "open-project")
+            if (args[1] == "enter-registered" || args[1] == "first-takeover")
+            {
+                SelectClone(int.Parse(args[0]), args[2], args[1] == "enter-registered" ? args[3] : null);
+            }
+            else if (args[1] == "verify-report")
+            {
+                VerifyReport(int.Parse(args[0]), args[2]);
+            }
+            else if (args[1] == "open-project")
             {
                 EnterFolder(Dialog(int.Parse(args[0]), "工程中心", "选择工程"), args[2], true);
             }
@@ -395,8 +521,9 @@ internal static class TrialDesktop
             }
             else if (args[1] == "invalid-project")
             {
-                Press(window, Named(root, "工程中心", "切换工程"));
+                Click(window, Named(root, "工程中心", "切换工程"));
                 var dialog = Dialog(int.Parse(args[0]), "工程中心", "选择工程");
+                stage = "invalid-directory";
                 EnterFolder(dialog, args[2], false);
                 var end = DateTime.UtcNow.AddSeconds(12);
                 while (!Elements(dialog).Any(e => e.Current.Name.Contains("打开失败")))
@@ -404,6 +531,7 @@ internal static class TrialDesktop
                     if (DateTime.UtcNow >= end) throw new Exception("Missing failed-switch explanation");
                     Thread.Sleep(150);
                 }
+                Trace(int.Parse(args[0]));
                 Press((IntPtr)dialog.Current.NativeWindowHandle, Named(dialog, "取消"));
             }
             else if (args[1] == "copy-onboard")
@@ -477,6 +605,16 @@ internal static class TrialDesktop
             else throw new Exception("Invalid desktop operation");
             return 0;
         }
-        catch (Exception error) { Console.Error.WriteLine(error); return 1; }
+        catch (Exception error)
+        {
+            if (args.Length > 1 && (args[1] == "enter-registered" || args[1] == "first-takeover" ||
+                args[1] == "verify-report" || args[1] == "invalid-project"))
+            {
+                Trace(int.Parse(args[0]));
+                Console.Error.WriteLine("Desktop failure: " + error.GetType().Name);
+            }
+            else Console.Error.WriteLine(error);
+            return 1;
+        }
     }
 }
