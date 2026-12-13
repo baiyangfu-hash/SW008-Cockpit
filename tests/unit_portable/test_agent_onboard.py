@@ -3195,6 +3195,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 from click.testing import CliRunner
 from PySide6.QtCore import QMetaObject, QObject, Qt
@@ -3272,20 +3273,97 @@ def snapshot(*folders):
 def button(dlg, key):
     return dlg.findChild(QPushButton, key)
 
-def center(action):
-    with expect_dialog(QDialog, "工程中心", action):
-        if session.engine is None:
-            session.choose_folder()
-        else:
-            window = session.engine.rootObjects()[0]
-            control = window.findChild(QObject, "projectCenterButton")
-            assert QMetaObject.invokeMethod(control, "clicked")
-            while session._choosing:
-                app.processEvents()
+def record(line):
+    # Outside the Qt dispatch callback. Never echo a status string, exception, or path.
+    try:
+        with open(os.environ["CENTER_61_RECEIPT"], "a", encoding="ascii") as out:
+            print(line, file=out, flush=True)
+    except (KeyError, OSError):
+        pass  # Missing evidence must not replace the original failure.
+
+def center(action, step, *, opening=False):
+    record("step=" + step)
+    def checked(dlg):
+        if not opening:
+            return action(dlg)
+        label = dlg.findChild(QLabel, "projectCenterStatus")
+        before = label.text()
+        finished = []
+        dlg.finished.connect(lambda code: finished.append(int(code)))
+        try:
+            action(dlg)
+            assert finished == [QDialog.DialogCode.Accepted.value] and not dlg.isVisible() and (
+                dlg.result() == QDialog.DialogCode.Accepted
+            ), "project center did not accept"
+        except BaseException as error:
+            # Sample this click before the shared driver rejects the still-open picker.
+            detail = "reason=unknown window=unknown"
+            try:
+                prefix = "切换失败：" if step.startswith("switch") else "打开失败："
+                current = label.text()
+                reason = "unchanged" if current == before else "other"
+                if current != before and current == prefix + "当前工程正在处理任务，请稍后再打开另一个工程。":
+                    reason = "pending"
+                elif current != before and current == prefix + "原工程仍有任务在结束，请稍后重试。":
+                    reason = "closing"
+                elif isinstance(error, AssertionError):
+                    reason = {
+                        "unexpected work before switching": "other-work",
+                        "snapshot still pending before switching": "read-timeout",
+                        "snapshot preparation exceeded its budget": "read-timeout",
+                        "current bridge changed during the read": "bridge-changed",
+                    }.get(str(error), reason)
+                result = "unfinished" if not finished else (
+                    "accepted" if finished == [1] else "rejected" if finished == [0] else "other"
+                )
+                detail = f"reason={reason} visible={int(dlg.isVisible())} window={result}"
+            except Exception:
+                pass
+            note = f"step={step} {detail}"
+            failure.append(note)
+            error.add_note(note)
+            raise
+
+    failure = []
+    try:
+        with expect_dialog(QDialog, "工程中心", checked):
+            if session.engine is None:
+                session.choose_folder()
+            else:
+                window = session.engine.rootObjects()[0]
+                control = window.findChild(QObject, "projectCenterButton")
+                assert QMetaObject.invokeMethod(control, "clicked")
+                while session._choosing:
+                    app.processEvents()
+    finally:
+        if failure:
+            record(failure[0])
+
+def wait_for_snapshot():
+    # Let the current window finish a read before a positive cross-project click.
+    # Never suppress or resubmit an operation refused by open_folder.
+    bridge = session.bridge
+    if bridge is None:
+        return
+    deadline = time.monotonic() + 12
+    while tasks := bridge.pending_tasks():
+        assert tasks == ("_SnapshotWorker",), "unexpected work before switching"
+        assert time.monotonic() < deadline, "snapshot still pending before switching"
+        QTest.qWait(10)
+        assert session.bridge is bridge, "current bridge changed during the read"
+    assert time.monotonic() < deadline, "snapshot preparation exceeded its budget"
 
 def take(dlg, folder, choice):
     dlg.findChild(QLineEdit, "projectDirectory").setText(str(folder))
-    answer_question("确认打开已有工程", choice, button(dlg, "takeOverExistingProject").click)
+    def answer(question):
+        if choice == QMessageBox.StandardButton.Yes:
+            wait_for_snapshot()
+        response = question.button(choice)
+        assert response is not None and response.isEnabled()
+        assert question.defaultButton() == question.button(QMessageBox.StandardButton.Cancel)
+        response.click()
+    with expect_dialog(QMessageBox, "确认打开已有工程", answer):
+        button(dlg, "takeOverExistingProject").click()
     if choice == QMessageBox.StandardButton.Cancel:
         dlg.reject()
 
@@ -3303,33 +3381,6 @@ def inspect(reader, pid, state, note=None):
     reader.accept()
     return text
 
-source = snapshot(left, right)
-center(lambda d: take(d, left, QMessageBox.StandardButton.Cancel))
-assert not center_projects() and session.workspace is None and source == snapshot(left, right)
-center(lambda d: take(d, left, QMessageBox.StandardButton.Yes))
-left_id = session.engine.rootObjects()[0].property("currentProjectId")
-inspect(session._report, left_id, "未创建本地 Git")
-slot_a = personal_state_root(left)
-assert slot_a and not (slot_a / ".auto-pm/continuity.db").exists()
-assert source == snapshot(left, right)
-subprocess.run(["git", "-C", str(right), "init", "-q", "-b", "main"], check=True)
-source = snapshot(left, right)
-window_a = session.engine.rootObjects()[0]
-before = snapshot(slot_a)
-center(lambda d: take(d, right, QMessageBox.StandardButton.Cancel))
-assert window_a == session.engine.rootObjects()[0] and personal_state_root(right) is None
-assert session.workspace == left and before == snapshot(slot_a)
-center(lambda d: take(d, right, QMessageBox.StandardButton.Yes))
-right_id = session.engine.rootObjects()[0].property("currentProjectId")
-assert right_id and right_id != left_id
-inspect(session._report, right_id, "尚无首次提交")
-assert source == snapshot(left, right)
-slot_b = personal_state_root(right)
-assert slot_b and not (slot_b / ".auto-pm/continuity.db").exists()
-note = DailyTriageService(right).record(right_id, "Synthetic B", request_id="REQ-SIM-204")
-team = base / "team"
-slot_team = register_personal_workspace(team)
-
 def pick(dlg, number):
     search = dlg.findChild(QLineEdit, "projectSearch")
     search.setText(number.lower())
@@ -3345,6 +3396,8 @@ def pick(dlg, number):
 
 def go(dlg, number):
     pick(dlg, number)
+    wait_for_snapshot()
+    assert number in dlg.findChild(QLabel, "selectedProject").text()
     enter = button(dlg, "switchRegisteredProject")
     assert enter.isEnabled() and enter.text() == "进入工程"
     enter.click()
@@ -3406,19 +3459,61 @@ def verify(dlg, folder, pid, state, expected_note):
     assert normalized(text[0]) == normalized(actual.output)
     dlg.reject()
 
-prior = snapshot(left, right, slot_a, slot_b, team, slot_team)
-center(preview)
-assert prior == snapshot(left, right, slot_a, slot_b, team, slot_team), "preview mutated the original"
-for number, folder, pid, state, pending in (
-    ("SIM-101", left, left_id, "未创建本地 Git", None),
-    ("SIM-204", right, right_id, "尚无首次提交", note),
-):
-    center(lambda d: go(d, number))
-    before = snapshot(left, right, slot_a, slot_b)
-    center(lambda d: verify(d, folder, pid, state, pending))
-    assert before == snapshot(left, right, slot_a, slot_b)
-assert source == snapshot(left, right)
-assert shutdown_cockpit(session.engine, session.bridge)
+try:
+    source = snapshot(left, right)
+    center(lambda d: take(d, left, QMessageBox.StandardButton.Cancel), "cancel-a")
+    assert not center_projects() and session.workspace is None and source == snapshot(left, right)
+    center(lambda d: take(d, left, QMessageBox.StandardButton.Yes), "take-a", opening=True)
+    left_id = session.engine.rootObjects()[0].property("currentProjectId")
+    inspect(session._report, left_id, "未创建本地 Git")
+    slot_a = personal_state_root(left)
+    assert slot_a and not (slot_a / ".auto-pm/continuity.db").exists()
+    assert source == snapshot(left, right)
+    subprocess.run(["git", "-C", str(right), "init", "-q", "-b", "main"], check=True)
+    source = snapshot(left, right)
+    window_a = session.engine.rootObjects()[0]
+    before = snapshot(slot_a)
+    center(lambda d: take(d, right, QMessageBox.StandardButton.Cancel), "cancel-b")
+    assert window_a == session.engine.rootObjects()[0] and personal_state_root(right) is None
+    assert session.workspace == left and before == snapshot(slot_a)
+    center(lambda d: take(d, right, QMessageBox.StandardButton.Yes), "take-b", opening=True)
+    right_id = session.engine.rootObjects()[0].property("currentProjectId")
+    assert right_id and right_id != left_id
+    inspect(session._report, right_id, "尚无首次提交")
+    assert source == snapshot(left, right)
+    slot_b = personal_state_root(right)
+    assert slot_b and not (slot_b / ".auto-pm/continuity.db").exists()
+    note = DailyTriageService(right).record(right_id, "Synthetic B", request_id="REQ-SIM-204")
+    team = base / "team"
+    slot_team = register_personal_workspace(team)
+
+    prior = snapshot(left, right, slot_a, slot_b, team, slot_team)
+    center(preview, "preview")
+    assert prior == snapshot(left, right, slot_a, slot_b, team, slot_team), "preview mutated the original"
+    for number, folder, pid, state, pending in (
+        ("SIM-101", left, left_id, "未创建本地 Git", None),
+        ("SIM-204", right, right_id, "尚无首次提交", note),
+    ):
+        center(lambda d: go(d, number), "switch-a" if folder == left else "switch-b", opening=True)
+        before = snapshot(left, right, slot_a, slot_b)
+        center(lambda d: verify(d, folder, pid, state, pending), "verify-a" if folder == left else "verify-b")
+        assert before == snapshot(left, right, slot_a, slot_b)
+    assert source == snapshot(left, right)
+finally:
+    first_error = sys.exc_info()[1]
+    record("shutdown=begin primary=" + ("yes" if first_error is not None else "no"))
+    try:
+        if session.engine is not None or session.bridge is not None:
+            assert session.engine is not None and session.bridge is not None
+            assert shutdown_cockpit(session.engine, session.bridge)
+            record("shutdown=done")
+        else:
+            record("shutdown=not-opened")
+    except BaseException:
+        record("shutdown=failed")
+        if first_error is None:
+            raise
+        first_error.add_note("project center shutdown also failed")
 """
 
 
@@ -3433,8 +3528,27 @@ def test_project_center_current_report_and_preview_are_separate(tmp_path: Path, 
     script.write_text(_GUI_DIALOG_DRIVER + _GUI_CENTER_REPORT_SCRIPT, encoding="utf-8")
     env, installed = _child_env(isolated_profile)
     source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
-    proc = subprocess.run(
-        [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source_args],
-        env=env, capture_output=True, encoding="utf-8", timeout=90,
-    )
+    # Preserve just this case's bounded labels in the existing workspace artifact,
+    # even if pytest's final summary never flushes. Local runs stay in tmp_path.
+    directory = tmp_path
+    if installed and len(sys.argv) == 5 and Path(sys.argv[0]).name == "observe.py" and sys.argv[3] == "workspace":
+        suite = Path(__file__).resolve().parent
+        target = suite.parent / "receipt"
+        if (suite.name == "project-data-tests" and Path(sys.argv[1]).resolve() == suite
+                and target.is_dir() and target.resolve() == target and Path(sys.argv[2]).resolve() == target):
+            directory = target
+    with tempfile.NamedTemporaryFile(dir=directory, prefix="center61-", suffix=".log", delete=False) as receipt:
+        env["CENTER_61_RECEIPT"] = receipt.name
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source_args],
+            env=env, capture_output=True, encoding="utf-8", timeout=90,
+        )
+    except subprocess.TimeoutExpired as error:
+        try:
+            with Path(receipt.name).open("a", encoding="ascii") as out:
+                print("parent=timeout", file=out)
+        except OSError:
+            error.add_note("center receipt unavailable")
+        raise
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
