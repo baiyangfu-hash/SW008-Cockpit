@@ -21,6 +21,40 @@ def prepare(root: Path) -> None:
     assert convert_git_binding(preview_git_conversion(root)) == slot
 
 
+def clone_path(root: Path, *, registered: bool) -> dict[str, str]:
+    """Derive the fixture's UI spelling without reading the UI or trusting text equality."""
+    from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
+    from auto_pm.infrastructure.personal_workspace import checkout_identity, personal_state_root
+
+    def checked(path: Path) -> Path:
+        if not path.is_absolute():
+            raise ValueError("Expected an absolute clone path")
+        safe = require_safe_workspace_path(Path(path.anchor), path, label="clone")
+        if not (safe / ".git").is_dir():
+            raise ValueError("Expected a local Git directory")
+        return safe.resolve(strict=True)
+
+    canonical = checked(root)
+    identity = checkout_identity(canonical)
+    # A displays identity.json's checkout. B displays the resolved takeover preview.
+    display = Path(os.path.normcase(str(canonical))) if registered else canonical
+    target = checked(display)
+    if not root.samefile(display) or not canonical.samefile(target) or checkout_identity(target) != identity:
+        raise ValueError("Display path does not identify the original clone")
+    slot = personal_state_root(root)
+    shown_slot = personal_state_root(display)
+    if slot is None:
+        if registered or shown_slot is not None:
+            raise ValueError("Missing or unexpected registration")
+    elif shown_slot is None or not slot.samefile(shown_slot):
+        raise ValueError("Different personal ledger")
+    return {
+        "folder": str(display),
+        "checkout": identity,
+        "project_id": f"LOCAL-{slot.name[:16].upper()}" if slot else "",
+    }
+
+
 def run(argv: list[str], environment: dict[str, str], code: int) -> dict[str, Any]:
     result = subprocess.run(
         argv, env=environment, capture_output=True, encoding="utf-8", timeout=60
@@ -172,13 +206,20 @@ def verify(root: Path, bundle: Path, clipboard: Path, baseline: bool) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("prepare", "candidate", "baseline"))
+    parser.add_argument(
+        "mode", choices=("prepare", "candidate", "baseline", "registered-path", "takeover-path")
+    )
     parser.add_argument("root", type=Path)
     parser.add_argument("bundle", type=Path, nargs="?")
     parser.add_argument("clipboard", type=Path, nargs="?")
     args = parser.parse_args()
     if args.mode == "prepare":
         prepare(args.root)
+    elif args.mode in ("registered-path", "takeover-path"):
+        try:
+            print(json.dumps(clone_path(args.root, registered=args.mode == "registered-path")))
+        except (OSError, RuntimeError, ValueError):
+            raise SystemExit("Cannot verify synthetic clone identity") from None
     else:
         if args.bundle is None or args.clipboard is None:
             parser.error("candidate and baseline require a bundle and the native clipboard capture")
