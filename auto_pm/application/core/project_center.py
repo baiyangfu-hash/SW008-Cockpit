@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -20,7 +21,12 @@ from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
 from auto_pm.domain.spec.core.vault import SpecVaultError, resolve_spec_vault
-from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
+from auto_pm.infrastructure.control_root_guard import (
+    clean_git_environment,
+    require_control_root,
+    require_safe_workspace_path,
+)
+from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.personal_workspace import (
     GitRebindPlan,
     PersonalWorkspaceError,
@@ -42,6 +48,7 @@ class CenterProject:
     project_id: str
     status: str
     team_project: bool = False
+    kind: str = ""
 
     def detached_recovery(self) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
         """Verify the original registration and current Git, even if a binding was stored."""
@@ -106,7 +113,7 @@ def center_projects() -> tuple[CenterProject, ...]:
             try:
                 for mapping in WorkspaceContextService(str(root)).active_project_mappings():
                     rows.append(CenterProject(root, root / mapping.project_root, slot, mapping.project_id,
-                                              "已接管", team_project=True))
+                                              "已接管", team_project=True, kind=mapping.kind))
             except (OSError, RuntimeError, ValueError):
                 pass
         elif status == "已接管":
@@ -135,6 +142,8 @@ class TakeoverPreview:
     stack: str
     vault_status: str
     resumes: bool
+    vault_source: tuple[str, ...] = ()
+    registration: Path | None = None
 
 
 def preview_takeover(folder: Path) -> TakeoverPreview:
@@ -149,9 +158,15 @@ def preview_takeover(folder: Path) -> TakeoverPreview:
         next(items, None)
     project = ProjectScanner(str(root)).try_identify_project(str(root))
     try:
-        vault_status = resolve_spec_vault(root).status()
+        vault = resolve_spec_vault(root)
+        vault_status = vault.status()
+        vault_source: tuple[str, ...] = (str(vault.root), str(vault.bound))
+        if vault_status == "ready":
+            entry = vault.registry_path.stat()
+            vault_source += (str(entry.st_dev), str(entry.st_ino), str(entry.st_mtime_ns), str(entry.st_size))
     except SpecVaultError:
         vault_status = "unreadable"
+        vault_source = ()
     binding = personal_state_root(root, include_detached=True)
     resumes = binding is not None and any(
         item.slot == binding and item.folder == root and item.status == "已解除接管" for item in center_projects()
@@ -159,7 +174,7 @@ def preview_takeover(folder: Path) -> TakeoverPreview:
     return TakeoverPreview(
         root, checkout_identity(root), project.project_id if project else "",
         project.name if project else root.name, project.stack if project else "unknown",
-        vault_status, resumes,
+        vault_status, resumes, vault_source, binding,
     )
 
 
@@ -196,3 +211,42 @@ def detach_project(project: CenterProject) -> None:
         detach_personal_root(project.root, project.slot)
     else:
         detach_local_child(project.slot, project.project_id, project.folder.relative_to(project.root))
+
+
+NO_GIT = "未创建本地 Git 仓库，尚无基线提交"
+NO_COMMIT = "已有本地 Git，当前分支尚无首次提交"
+HAS_COMMIT = "已有基线提交（仅核验当前 HEAD，不代表任务已批准）"
+UNVERIFIED = "本地 Git 或基线无法核验"
+
+
+def baseline_status(root: Path) -> str:
+    """Observe only the original control root. A failed lookup is not proof of an unborn branch."""
+    try:
+        try:
+            (root / ".git").lstat()
+        except FileNotFoundError:
+            return NO_GIT if root.is_dir() else UNVERIFIED
+        require_control_root(root)
+
+        def read(*args: str) -> tuple[int, str]:
+            result = run_git_bounded_text(
+                ["git", "-C", str(root), *args], where=root, default_timeout=5,
+                env={**clean_git_environment(), "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0",
+                     "GIT_NO_REPLACE_OBJECTS": "1", "GIT_TERMINAL_PROMPT": "0"},
+                error_cls=PersonalWorkspaceError, capture_output=True, check=False,
+            )
+            if result.stderr.strip():
+                raise PersonalWorkspaceError("Git 基线检查有诊断")
+            return result.returncode, result.stdout.strip()
+
+        code, head = read("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+        if code == 0 and re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", head):
+            return HAS_COMMIT
+        if code == 1 and not head:
+            code, branch = read("symbolic-ref", "--quiet", "HEAD")
+            if (code == 0 and branch.startswith("refs/heads/")
+                    and read("show-ref", "--verify", "--quiet", branch) == (1, "")):
+                return NO_COMMIT
+    except (OSError, RuntimeError, ValueError):
+        return UNVERIFIED
+    return UNVERIFIED

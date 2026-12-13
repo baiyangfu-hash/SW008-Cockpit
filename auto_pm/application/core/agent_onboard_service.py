@@ -449,9 +449,11 @@ class AgentOnboardService:
         ]
         instruction = (
             f"请接入我在驾驶舱中已选定的项目 {context.subject_project_id}（{context.subject.name}），"
-            "先执行最下方只读入门体检命令（不要修改任何文件、不要自建工单或工位）。\n"
+            "先选择最下方只读入门体检命令的输出格式并执行一次（不要修改任何文件、不要自建工单或工位）。\n"
             "规则：\n"
-            "1. 仅读取此项目的体检结果与列出的文档，用中文向我汇报项目现状、缺项与岗位角色后停下等我提需求；\n"
+            "1. 获取正式报告时，仅将末行参数数组最后的 --json 换成 --report，保留项目、身份和其余参数。"
+            "直接交付驾驶舱输出的 Markdown 正文，不改写。模型解读另列，不改变事实或授权。"
+            "机器读取保留 --json。仅读取此项目的体检结果与列出的文档，停下等我提需求；\n"
             "2. 我提出需求后、起草待批范围卡前，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
             + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
@@ -662,6 +664,9 @@ class AgentOnboardService:
                     elif latest_run is not None and latest_run.state is RunState.VERIFYING:
                         ws_status = "已交件，独立品控未通过／待复核"
                         resume_action = "FIX_AND_RESUBMIT"
+                    elif latest_run is not None and latest_run.state is RunState.READY and intent is not None:
+                        ws_status = "工位已准备，待领单"
+                        resume_action = "RETRY_CLAIM"
                     elif latest_run is not None:
                         ws_status = "工位已开"
                         resume_action = "RESUME_WORKSTATION"
@@ -849,11 +854,15 @@ class AgentOnboardService:
             chosen_role = "test-engineer"
             basis = "stage_verification_review"
         elif orders["active_missions"]:
-            stage = "active_execution"
+            awaiting_claim = any(m["resume_action"] in {"CLAIM_ORDER", "RETRY_CLAIM"}
+                                 for m in orders["active_missions"])
+            stage = "mission_waiting" if awaiting_claim else "active_execution"
             needs_retry_claim = any(
                 m.get("resume_action") == "RETRY_CLAIM" for m in orders["active_missions"]
             )
             next_action = "RETRY_ORIGINAL_CLAIM" if needs_retry_claim else "RESUME_ACTIVE_MISSION"
+            if awaiting_claim and not needs_retry_claim:
+                next_action = "CLAIM_ORDER"
             if any(m.get("resume_action") == "REVIEW_ORDER_SPECIFICATIONS" for m in orders["active_missions"]):
                 next_action = "REVIEW_ORDER_SPECIFICATIONS"
             if orders["confirmed_intent_role"]:
@@ -1021,7 +1030,7 @@ class AgentOnboardService:
             if orders["acceptance_pending_missions"]:
                 summary_parts.append(f"待人工签收 {len(orders['acceptance_pending_missions'])} 项")
             if orders["active_missions"]:
-                summary_parts.append(f"进行中 Mission {len(orders['active_missions'])} 项")
+                summary_parts.append(f"当前焦点工单 {len(orders['active_missions'])} 项")
             if orders["pending_scope_cards"]:
                 summary_parts.append(f"待审批范围卡 {len(orders['pending_scope_cards'])} 项")
             if orders["raw_notes"] or orders["triage_items"]:

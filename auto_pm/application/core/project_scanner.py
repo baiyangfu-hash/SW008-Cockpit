@@ -265,7 +265,7 @@ class ProjectScanner:
             return "plc"
         return "unknown"
 
-    def read_copier_answers(self, project_path: str) -> ProjectInfo | None:
+    def read_copier_answers(self, project_path: str, *, identity_only: bool = False) -> ProjectInfo | None:
         """从 .copier-answers.yml 读取项目元数据
 
         V0.3.0-M0.5-Phase1: 修复元数据契约不一致问题。
@@ -318,7 +318,7 @@ class ProjectScanner:
 
         # V0.3.0-M0.5-Phase1: version 回退到 pyproject.toml
         version = answers.get("version", "") or ""
-        if not version:
+        if not version and not identity_only:
             version = self._read_version_from_pyproject(project_path)
 
         phase = answers.get("phase", "") or ""
@@ -340,7 +340,8 @@ class ProjectScanner:
             source="copier",
             extra=extra,
         )
-        self._attach_asset_summary(info)
+        if not identity_only:
+            self._attach_asset_summary(info)
         return info
 
     def _read_version_from_pyproject(self, project_path: str) -> str:
@@ -357,7 +358,7 @@ class ProjectScanner:
         except OSError:
             return ""
 
-    def read_plc_json(self, project_path: str) -> ProjectInfo | None:
+    def read_plc_json(self, project_path: str, *, identity_only: bool = False) -> ProjectInfo | None:
         """从 .plc.json 读取项目元数据（仅检查项目根目录，用于项目识别）
 
         注意：递归查找 .plc.json 仅在 _enrich_from_plc_json 中使用，
@@ -390,7 +391,8 @@ class ProjectScanner:
             source="plc_json",
             extra=dict(cfg),
         )
-        self._attach_asset_summary(info)
+        if not identity_only:
+            self._attach_asset_summary(info)
         return info
 
     def _enrich_from_plc_json(self, info: ProjectInfo) -> ProjectInfo:

@@ -23,6 +23,13 @@ Item {
     property string actionAlert: ""
     property var github: null
     property string selectedProjectId: ""
+    signal switchingProject()
+    function switchSelection(nextId) {
+        if (selectedProjectId !== nextId) {
+            switchingProject()
+            selectedProjectId = nextId
+        }
+    }
     property var projectChoices: []
     property var dailyQueue: ({ notes: [], items: [] })
     property var dailyScope: null
@@ -40,14 +47,14 @@ Item {
         var chosen = choices.findIndex(function(c) { return c.project_id === target })
         projectChoices = choices
         planningProject.currentIndex = chosen < 0 ? (choices.length ? 0 : -1) : chosen
-        selectedProjectId = planningProject.currentValue || ""
+        switchSelection(planningProject.currentValue || "")
     }
 
     function selectRegisteredProject(projectId) {
         var index = projectChoices.findIndex(function(c) { return c.project_id === projectId })
         if (index >= 0) {
             planningProject.currentIndex = index
-            selectedProjectId = projectId
+            switchSelection(projectId)
         }
     }
 
@@ -304,7 +311,7 @@ Item {
                             model: root.projectChoices
                             textRole: "project_name"
                             valueRole: "project_id"
-                            onActivated: { root.selectedProjectId = currentValue || ""; root.draftInputChanged() }
+                            onActivated: { root.switchSelection(currentValue || ""); root.draftInputChanged() }
                         }
                         Button {
                             id: copyProjectOnboardButton

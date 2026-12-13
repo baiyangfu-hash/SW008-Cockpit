@@ -24,10 +24,10 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
-from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.constants import DEFAULT_PLC_MODE, get_template_name
 from auto_pm.application.core.local_project_registration import (
     ChildGitRecovery,
@@ -44,7 +44,11 @@ from auto_pm.application.core.paths import (
 )
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.project_center import (
+    HAS_COMMIT,
+    NO_COMMIT,
+    NO_GIT,
     CenterProject,
+    baseline_status,
     center_project_for_path,
     center_projects,
     detach_impact,
@@ -76,9 +80,12 @@ from auto_pm.infrastructure.personal_workspace import (
 from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
 from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
+from auto_pm.ui.cli.onboard_report import render_report, unavailable_report
+from auto_pm.ui.cli.onboard_summary import checked_guidance
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.portable_examples import is_archived_example, previous_examples, validate_example
+from auto_pm.ui.project_browser import ProjectBrowser
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 from auto_pm.ui.qml.bridges.update_check_bridge import UpdateCheckBridge
 
@@ -124,33 +131,26 @@ def _specification_text(report: SpecificationReport) -> str:
 
 
 def _handoff_text(report: dict[str, Any]) -> str:
-    if report["conflicts"]:
-        return "交接状态无法核验，请先核对原工程及账本。"
-    if report["zero_orders"]:
-        return "只读体检，等需求"
-    lines = [
-        {
-            "clarification": "下一步 澄清原需求",
-            "scope_review": "下一步 复核原范围卡",
-            "active_execution": "下一步 按原工单阶段续办",
-            "acceptance_pending": "下一步 核对原交件与签收",
-            "mission_waiting": "下一步 核对原工单的等待条件",
-            "parked": "下一步 核对原断点并申请续办",
-        }.get(report["stage"], f"下一步 {report['next_action']}"),
-    ]
-    if report["next_action"] == "CONFIRM_ORIGINAL_MISSION":
-        lines[0] = "有多个原工单，请本人确认要办理哪一项。"
-    elif report["next_action"] == "REVIEW_HANDOFF_EVIDENCE":
-        lines[0] = "请先核对原工单的交接缺项。"
-    elif report["next_action"] == "REVIEW_ORDER_SPECIFICATIONS":
-        lines[0] = "下一步 重新核验原工单规范，再续办"
+    blocked = [item["label"] for item in report["checks"] if item["status"] == "blocked"]
+    handoff, hint = checked_guidance(report, bool(blocked), blocked_hint="先核对阻断项。")
+    if report["zero_orders"] and handoff != "无法核验":
+        handoff += " · 账本状态：只读体检，等需求"
+        if blocked:
+            handoff += "（仍有阻断）"
+    if report["next_action"] == "CONFIRM_ORIGINAL_MISSION" and handoff != "无法核验":
+        handoff += "，请本人确认要办理哪一项。"
+    lines = [handoff]
+    if blocked:
+        lines.append("阻断 · " + "、".join(blocked))
+    lines.append(f"下一步：{hint}")
     pointers = report["resume_pointers"]
     for mission in pointers["missions"]:
         lines.append(f"{mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']}")
         if mission["run_id"]:
             lines.append(f"原 Run {mission['run_id']}")
         if mission["checkpoint_id"]:
-            lines.append(f"断点 {mission['checkpoint_id']} · {mission['checkpoint_summary']}")
+            summary = " ".join(mission["checkpoint_summary"].split())
+            lines.append(f"断点 {mission['checkpoint_id']} · 历史引用『{summary}』")
         if mission["approved_specifications"]:
             lines.append("工单规范 " + "、".join(
                 f"{spec['spec_id']} {spec['version']}" for spec in mission["approved_specifications"]
@@ -179,6 +179,93 @@ class PersonalCockpit(QObject):
         self.engine: QQmlApplicationEngine | None = None
         self.bridge: PmCockpitBridge | None = None
         self._choosing = False
+        self._report: QDialog | None = None
+
+    def _current_id(self) -> str:
+        if self.engine is None:
+            return ""
+        return str(self.engine.rootObjects()[0].property("currentProjectId") or "")
+
+    def _current(self, project: CenterProject) -> bool:
+        return self.workspace == project.root and self._current_id() == project.project_id
+
+    @Slot()
+    def _close_report(self) -> None:
+        if self._report is not None:
+            self._report.close()
+            self._report.deleteLater()
+            self._report = None
+
+    def _handoff(self, project: CenterProject) -> dict[str, Any]:
+        if (project.status != "已接管" or project not in center_projects()
+                or personal_state_root(project.root) != project.slot):
+            raise ValueError("工程登记已改变，请重新核对。")
+        if self._current(project) and self.bridge is not None:
+            return self.bridge.project_handoff(project.project_id)
+        return AgentOnboardService(project.root).build_handoff(
+            project.project_id, cli_argv=installed_cli_argv(str(project.root), str(project.root)),
+            selected_team=project.team_project, selected_slot=project.slot,
+        )
+
+    def _read_project(self, project: CenterProject) -> dict[str, Any]:
+        identity = self._handoff(project)["binding_identity"]
+        report = AgentOnboardService(project.root).onboard(project_id=project.project_id, expect_identity=identity)
+        data = report["project"]
+        if (data["project_id"] != project.project_id or Path(data["project_root"]) != project.folder
+                or data["binding_identity"] != identity
+                or (data["source"] == "personal-workspace") == project.team_project):
+            raise ValueError("当前工程与报告身份不符。")
+        return report
+
+    def _show_report(self, parent: QDialog | None = None, project: CenterProject | None = None,
+                     report: dict[str, Any] | None = None) -> None:
+        # First takeover opens a non-blocking reader. Manual viewing belongs to the current picker.
+        self._close_report()
+        reader = QDialog(parent)
+        reader.setWindowTitle("只读体检报告")
+        reader.setObjectName("onboardReport")
+        reader.resize(810, 585)
+        layout = QVBoxLayout(reader)
+        notice = QLabel()
+        notice.setObjectName("reportBaseline")
+        notice.setTextFormat(Qt.TextFormat.PlainText)
+        notice.setWordWrap(True)
+        layout.addWidget(notice)
+        body = QPlainTextEdit()
+        body.setObjectName("reportMarkdown")
+        body.setAccessibleName("驾驶舱入门体检报告")
+        body.setReadOnly(True)
+        layout.addWidget(body)
+        try:
+            if project is None:
+                project, = [item for item in center_projects() if self._current(item)]
+            if not self._current(project):
+                raise ValueError("请选择当前工程")
+            if report is None:
+                report = self._read_project(project)
+            if self._handoff(project)["binding_identity"] != report["project"]["binding_identity"]:
+                raise ValueError("报告身份已改变")
+            state = baseline_status(project.root)
+            guidance = {
+                NO_GIT: "可查看报告、澄清需求和准备草稿。暂不能开隔离工位。独立个人工程可在工程中心另行确认转为受管 Git 工程。",
+                NO_COMMIT: "暂不能开隔离工位。请本人在本地 Git 工具中逐项核对文件和暂存区，排除敏感及无关文件后单独确认首次提交。",
+                HAS_COMMIT: "执行仍须满足原工单、审批和工位条件。",
+            }.get(state, "请先核对原控制根与 Git 状态，暂不进入施工。")
+            if state != HAS_COMMIT and report["project"]["has_git"]:
+                guidance += "  §5 的 Git 检查仅表示检测到仓库标记。"
+            notice.setText(f"原控制根 · {state}。{guidance}  查看报告不授权 Agent 开工。")
+            body.setPlainText(render_report(report))
+        except (OSError, RuntimeError, ValueError):
+            notice.setText("请在原工程重新核验。")
+            body.setPlainText(unavailable_report("当前工程身份或原账本无法核验"))
+        close = QPushButton("关闭")
+        close.clicked.connect(reader.accept)
+        layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+        if parent is None:
+            self._report = reader
+            reader.show()
+        else:
+            _exec_picker(reader)
 
     def open_folder(
         self, folder: Path, *, restore: bool = False, reload: bool = False,
@@ -204,6 +291,9 @@ class PersonalCockpit(QObject):
                 raise ValueError("当前工程登记无法核验，请到工程中心重新核对。")
             if project_id and self.engine is not None:
                 cast(Any, self.engine.rootObjects()[0]).selectRegisteredProject(project_id)
+                if self._current_id() != project_id:
+                    raise ValueError("原窗口无法定位所选工程。")
+                self._close_report()
             return
         if self.bridge and self.bridge.pending_tasks():
             raise RuntimeError("当前工程正在处理任务，请稍后再打开另一个工程。")
@@ -243,6 +333,11 @@ class PersonalCockpit(QObject):
             engine.load(QUrl.fromLocalFile(str(qml)))
             if not engine.rootObjects():
                 raise RuntimeError("驾驶舱界面未能打开。")
+            window = engine.rootObjects()[0]
+            # Seed the verified snapshot immediately; never accept QML fallback to the first row.
+            window.setProperty("snapshot", snapshot)
+            if project_id and window.property("currentProjectId") != project_id:
+                raise ValueError("未能在新窗口定位所选工程，已保留原窗口。")
             bridge.open_studio_window()
         except Exception:
             shutdown_cockpit(engine, bridge)
@@ -252,7 +347,10 @@ class PersonalCockpit(QObject):
             if not shutdown_cockpit(self.engine, self.bridge):
                 shutdown_cockpit(engine, bridge)
                 raise RuntimeError("原工程仍有任务在结束，请稍后重试。")
+        self._close_report()
         self.engine, self.bridge, self.workspace = engine, bridge, folder
+        cast(Any, window).currentProjectIdChanged.connect(self._close_report)
+        cast(Any, window).closing.connect(self._close_report)
         _safe_record_runtime_locator()
         try:
             write_workspace_preference(str(folder))
@@ -384,29 +482,72 @@ class PersonalCockpit(QObject):
         try:
             dialog = QDialog()
             dialog.setWindowTitle("工程中心")
-            dialog.setMinimumWidth(690)
+            dialog.setObjectName("projectCenter")
+            dialog.resize(960, 670)
+            dialog.setMinimumWidth(725)
+            dialog.setStyleSheet("""
+                QDialog#projectCenter { background: #f0f4f3; color: #17363c; }
+                #projectCenter QLabel { color: #23434a; }
+                #projectCenter QLabel#currentProject { color: #08665f; font-weight: bold; }
+                #projectCenter QLabel#selectedProject { font-weight: bold; color: #155b58; }
+                #projectCenter QWidget#selectionCard { background: white; border: 1px solid #c9dbd8;
+                                                        border-radius: 8px; }
+                #projectCenter QLabel#selectionHint { color: #49646b; }
+                #projectCenter QLineEdit, #projectCenter QListView, #projectCenter QPlainTextEdit,
+                #projectCenter QComboBox, #projectCenter QPushButton {
+                    color: #17363c; background: white; border: 1px solid #b9cfcb;
+                    border-radius: 5px; padding: 5px;
+                }
+                #projectCenter QListView::item { padding: 7px; border-bottom: 1px solid #dce5e3; }
+                #projectCenter QListView::item:selected { color: #104d46; background: #d9f2e9; }
+                #projectCenter QPushButton:hover { background: #e2efed; }
+                #projectCenter QPushButton#switchRegisteredProject:enabled { background: #11625f; color: white; }
+                #projectCenter QPushButton:disabled { background: #e7edec; color: #657676; }
+                #projectCenter QPushButton:focus, #projectCenter QLineEdit:focus { border: 1px solid #bf7219; }
+            """)
             layout = QVBoxLayout(dialog)
-            picker = QComboBox()
-            picker.setObjectName("registeredProjects")
-            picker.setAccessibleName("已接管工程")
-            picker.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-            picker.setMinimumContentsLength(44)
-            layout.addWidget(QLabel("已接管工程"))
-            layout.addWidget(picker)
+            layout.setContentsMargins(18, 14, 18, 14)
+            entry = QLineEdit(dialog)
+            entry.setObjectName("projectDirectory")
+            current_label = QLabel()
+            current_label.setObjectName("currentProject")
+            current_label.setTextFormat(Qt.TextFormat.PlainText)
+            current_label.setWordWrap(True)
+            layout.addWidget(current_label)
+            columns = QHBoxLayout()
+            layout.addLayout(columns, 1)
+            browser = ProjectBrowser()
+            picker = browser.picker
+            columns.addWidget(browser, 5)
+            card = QWidget()
+            card.setObjectName("selectionCard")
+            preview_panel = QVBoxLayout(card)
+            preview_panel.setContentsMargins(14, 12, 14, 12)
+            columns.addWidget(card, 4)
+            selected_label = QLabel()
+            selected_label.setObjectName("selectedProject")
+            selected_label.setTextFormat(Qt.TextFormat.PlainText)
+            selected_label.setWordWrap(True)
+            preview_panel.addWidget(selected_label)
             detail = QLabel()
             detail.setTextFormat(Qt.TextFormat.PlainText)
             detail.setWordWrap(True)
             detail.setObjectName("projectCenterDetail")
-            layout.addWidget(detail)
+            preview_panel.addWidget(detail)
+            hint = QLabel()
+            hint.setObjectName("selectionHint")
+            hint.setWordWrap(True)
+            preview_panel.addWidget(hint)
+            preview_panel.addStretch()
             project_actions = QHBoxLayout()
-            switch = QPushButton("切换到所选工程")
+            switch = QPushButton("进入工程")
             switch.setObjectName("switchRegisteredProject")
             detach = QPushButton("解除接管…")
             detach.setObjectName("detachRegisteredProject")
             project_actions.addWidget(switch)
             project_actions.addWidget(detach)
             project_actions.addStretch()
-            layout.addLayout(project_actions)
+            preview_panel.addLayout(project_actions)
             panels = QHBoxLayout()
             spec_panel = QVBoxLayout()
             spec_panel.addWidget(QLabel("规范来源与核验"))
@@ -436,7 +577,12 @@ class PersonalCockpit(QObject):
             handoff_panel.addWidget(handoff_detail)
             copy_entry = QPushButton("复制 Agent 入门入口")
             copy_entry.setObjectName("copyCenterOnboard")
-            handoff_panel.addWidget(copy_entry)
+            read_report = QPushButton("查看当前工程体检报告")
+            read_report.setObjectName("viewOnboardReport")
+            reading = QHBoxLayout()
+            reading.addWidget(read_report)
+            reading.addWidget(copy_entry)
+            handoff_panel.addLayout(reading)
             handoff_panel.addStretch()
             panels.addLayout(spec_panel, 1)
             panels.addLayout(handoff_panel, 1)
@@ -444,7 +590,6 @@ class PersonalCockpit(QObject):
             path_label = QLabel("工程目录")
             layout.addWidget(path_label)
             row = QHBoxLayout()
-            entry = QLineEdit()
             entry.setAccessibleName("工程目录")
             path_label.setBuddy(entry)
             initial = previous or self.workspace
@@ -487,51 +632,55 @@ class PersonalCockpit(QObject):
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
-            submit = QPushButton("打开已有工程／接管…")
+            submit = QPushButton("接管本地目录…")
             submit.setObjectName("takeOverExistingProject")
-            submit.setDefault(True)
+            submit.setAccessibleName("打开已有工程／接管…")
+            cancel.setDefault(True)
             actions.addWidget(submit)
             layout.addLayout(actions)
 
             def selected() -> CenterProject | None:
                 return cast(CenterProject | None, picker.currentData())
 
-            def current_pid() -> str:
-                if self.engine is None:
-                    return ""
-                return str(self.engine.rootObjects()[0].property("currentProjectId") or "")
+            preview_report: dict[str, Any] | None = None
 
             def refresh_projects() -> None:
-                picker.clear()
-                picker.addItem("选择已接管工程…", None)
-                current = current_pid()
-                for project in center_projects():
-                    active = project.root == self.workspace and project.project_id == current
-                    suffix = " · 当前" if active else ""
-                    picker.addItem(
-                        f"{project.project_id} · {project.folder} · {project.display_status}{suffix}", project,
-                    )
-                    if active or (project.folder == initial and picker.currentIndex() == 0):
-                        picker.setCurrentIndex(picker.count() - 1)
+                projects = center_projects()
+                current = next((item for item in projects if self._current(item)), None)
+                browser.populate(projects, current, initial)
+                title = next((row.title for row in browser.rows if row.project == current), "未打开")
+                current_label.setText(f"当前工程    {title}" + (f"    {current.project_id}" if current else ""))
+                project_selected()
 
             def project_selected() -> None:
                 project = selected()
-                if project is not None:
-                    with QSignalBlocker(entry):
-                        entry.setText(str(project.folder))
+                status.clear()
+                with QSignalBlocker(entry):
+                    entry.setText(str(project.folder) if project else "")
                 show_project(project)
 
             def path_changed(path: str) -> None:
                 folder = Path(path)
-                matches = [index for index in range(1, picker.count()) if picker.itemData(index).folder == folder]
+                matches = [index for index in range(1, picker.count()) if picker.itemData(index).folder == folder
+                           and not browser.view.isRowHidden(index)]
                 if picker.currentIndex() not in matches:
                     with QSignalBlocker(picker):
-                        picker.setCurrentIndex(matches[0] if matches else 0)
+                        picker.setCurrentIndex(matches[0] if len(matches) == 1 else 0)
+                    browser.highlight(picker.currentIndex())
                 status.clear()
                 show_project(selected())
 
             def show_project(project: CenterProject | None) -> None:
+                nonlocal preview_report
+                preview_report = None
+                read_report.setEnabled(False)
+                selected_label.setText("预览所选工程" if project is None else
+                                       f"已选 · {browser.rows[picker.currentIndex() - 1].title}\n{project.project_id}")
                 active = project is not None and project.status == "已接管"
+                current = project is not None and self._current(project)
+                hint.setText(("这是当前工程，可直接查看固定体检报告。" if current else
+                              "这里只预览。进入成功后，新需求才归入所选工程，原工程仍保留接管状态。")
+                             if active else "")
                 recovery = project.recovery_state if project else ""
                 switch.setEnabled(active)
                 refresh_checks.setEnabled(active)
@@ -543,6 +692,7 @@ class PersonalCockpit(QObject):
                 restored = recovery == "绑定已恢复，仍未接管"
                 submit.setEnabled(not (unavailable or pending or restored and child))
                 recover.setEnabled(not (unavailable or restored and not child))
+                submit.setText("重新接管…" if project and project.status == "已解除接管" else "接管本地目录…")
                 if project and project.status == "子登记不可用":
                     recover.setText("恢复子工程登记…")
                 elif pending or unavailable:
@@ -552,7 +702,8 @@ class PersonalCockpit(QObject):
                 else:
                     recover.setText("转为受管 Git 工程…")
                 if project is None:
-                    detail.setText("选择已接管工程，或打开一个已有目录。")
+                    recover.setEnabled(bool(entry.text().strip()))
+                    detail.setText("选择只更新预览。核对编号和目录后，点「进入工程」切换。")
                     spec_detail.setPlainText("选择工程后核验适用规范。")
                     handoff_detail.setPlainText("选择工程后读取原账本。")
                     return
@@ -573,29 +724,43 @@ class PersonalCockpit(QObject):
                     return
                 try:
                     git_status = project.git_status
-                    approval = ApprovalProofService(project.root).cockpit_readiness() if active else None
-                    approval_status = {
-                        "PIN_REQUIRED": "批准口令已配置",
-                        "BLOCKED": "审批设置不可用",
-                        "LEGACY_CONFIRMATION": "批准口令未登记",
-                    }.get(approval.status, "审批设置未核验") if approval else "审批设置未核验"
-                    detail.setText(f"{git_status} · {approval_status}")
+                    detail.setText(f"{project.status}  ·  {git_status}")
                 except (OSError, RuntimeError, ValueError):
-                    detail.setText("Git 或审批设置未核验。")
+                    detail.setText("Git 状态未核验。")
                 if not active or project.project_id.startswith("LOCAL-") and (project.root / REGISTRY).is_file():
                     spec_detail.setPlainText("规范未核验。请选择可用的原工程。")
                     handoff_detail.setPlainText("交接状态未核验。请选择可用的原工程。")
                     copy_entry.setEnabled(False)
+                    switch.setEnabled(False)
                     return
                 try:
-                    report = AgentOnboardService(project.root).onboard(project_id=project.project_id)
+                    report = self._read_project(project)
+                    approval_status = {
+                        "PIN_REQUIRED": "工单批准口令已配置",
+                        "BLOCKED": "工单审批设置不可用",
+                        "LEGACY_CONFIRMATION": "工单沿用原确认方式",
+                    }.get(report["project"]["approval_readiness"], "工单审批设置未核验")
+                    detail.setText(f"{detail.text()}\n{approval_status}")
+                    preview_report = report
+                    read_report.setEnabled(self._current(project))
+                    if report["conflicts"]:
+                        hint.setText("交接存在冲突，请先核对原记录。")
+                        switch.setEnabled(False)
+                        copy_entry.setEnabled(False)
                 except (OSError, RuntimeError, ValueError):
+                    hint.setText("原工程身份或账本未核验，请重新核对。")
                     spec_detail.setPlainText("原工程无法核验，适用规范未核验。")
                     handoff_detail.setPlainText("原工程无法核验，交接状态未核验。")
                     copy_entry.setEnabled(False)
+                    switch.setEnabled(False)
                     return
                 spec_detail.setPlainText(_specification_text(report["specifications"]))
                 handoff_detail.setPlainText(_handoff_text(report))
+
+            def open_report() -> None:
+                project = selected()
+                if project and self._current(project) and preview_report:
+                    self._show_report(dialog, project, preview_report)
 
             def select_spec_vault() -> None:
                 directory = QFileDialog.getExistingDirectory(dialog, "选择现有只读规范库")
@@ -621,11 +786,11 @@ class PersonalCockpit(QObject):
                 if project is None or project.status != "已接管":
                     return
                 try:
-                    argv = installed_cli_argv(str(project.root), str(project.root))
-                    handoff = AgentOnboardService(project.root).build_handoff(
-                        project.project_id, cli_argv=argv, selected_team=project.team_project, selected_slot=project.slot,
-                    )
+                    handoff = self._handoff(project)
+                    if not preview_report or handoff["binding_identity"] != preview_report["project"]["binding_identity"]:
+                        raise ValueError("所选登记已改变。")
                 except (OSError, RuntimeError, ValueError):
+                    show_project(project)
                     status.setText("无法核验所选工程的 Agent 入门入口。")
                     return
                 clipboard = QApplication.clipboard()
@@ -638,9 +803,13 @@ class PersonalCockpit(QObject):
                 if project is None or project.status != "已接管":
                     return
                 try:
+                    if (not preview_report or self._handoff(project)["binding_identity"]
+                            != preview_report["project"]["binding_identity"]):
+                        raise ValueError("所选工程已改变，请重新核验。")
                     self.open_folder(project.root if project.team_project else project.folder,
                                      restore=True, selected_project_id=project.project_id)
                 except (OSError, RuntimeError, ValueError) as error:
+                    show_project(project)
                     status.setText(f"切换失败：{error}")
                     return
                 dialog.accept()
@@ -653,6 +822,7 @@ class PersonalCockpit(QObject):
                     path_changed(folder)
                 else:
                     entry.setText(folder)
+                entry.setModified(True)
 
             def require_idle() -> None:
                 if self.bridge and self.bridge.pending_tasks():
@@ -747,16 +917,23 @@ class PersonalCockpit(QObject):
                             identity = preview.detected_id or "未检测到工程内编号，将使用本机登记编号"
                             records = ("确认后打开原工程，读取原记录。取消不改变当前登记状态。"
                                        if preview.resumes else "待只读体检核对交接记录。")
+                            first = preview.registration is None and not preview.resumes
+                            if first:
+                                records = "确认后打开只读体检报告。不自动建库、提交或开工。取消不登记。"
+                            git_state = baseline_status(preview.folder)
                             if not _confirmed(
                                 dialog, "重新接管此工程？" if preview.resumes else "确认打开已有工程",
                                 f"{preview.name} · {preview.stack}\n{preview.folder}\n{identity}\n\n"
-                                f"{vault}。{records}\n"
+                                f"{git_state}。{vault}。{records}\n"
                                 "在个人数据目录登记工程。工程文件、Git 和工单保持原样。",
                             ):
                                 return
-                            if preview_takeover(selected_folder) != preview:
+                            if (preview_takeover(selected_folder) != preview
+                                    or baseline_status(preview.folder) != git_state):
                                 raise ValueError("工程或规范来源在预览后改变，请重新预览。")
                             self.open_folder(preview.folder, reattach=preview.resumes, reload=preview.resumes)
+                            if first:
+                                self._show_report()
                 except Exception as error:
                     show_project(selected())
                     status.setText(f"打开失败：{error}")
@@ -846,6 +1023,7 @@ class PersonalCockpit(QObject):
                     if self.workspace == project.root and project.folder == project.root:
                         if self.engine is not None and self.bridge is not None:
                             shutdown_cockpit(self.engine, self.bridge)
+                        self._close_report()
                         self.engine = self.bridge = self.workspace = None
                         write_workspace_preference("")
                     elif self.workspace == project.root:
@@ -860,18 +1038,32 @@ class PersonalCockpit(QObject):
             entry.textChanged.connect(path_changed)
             bind_vault.clicked.connect(select_spec_vault)
             refresh_checks.clicked.connect(project_selected)
+            read_report.clicked.connect(open_report)
             copy_entry.clicked.connect(copy_onboard)
             switch.clicked.connect(switch_project)
             detach.clicked.connect(detach_selected)
             browse.clicked.connect(select_directory)
             create.clicked.connect(new_project)
             recover.clicked.connect(recover_project)
-            submit.clicked.connect(lambda: submit_folder())
+
+            def choose_takeover() -> None:
+                project = selected()
+                if not entry.text().strip() or (project and project.status == "已接管" and not entry.isModified()):
+                    folder = QFileDialog.getExistingDirectory(dialog, "选择工程目录", entry.text())
+                    if not folder:
+                        return
+                    entry.setText(folder)
+                submit_folder()
+
+            submit.clicked.connect(choose_takeover)
             demo.clicked.connect(lambda: submit_folder(True))
             cancel.clicked.connect(dialog.reject)
             refresh_projects()
-            project_selected()
-            picker.setFocus()
+            if selected() is None and initial:
+                entry.setText(str(initial))
+            if problem:
+                status.setText(problem)
+            browser.search.setFocus()
             return _exec_picker(dialog)
         finally:
             self._choosing = False

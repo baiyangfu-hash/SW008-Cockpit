@@ -175,12 +175,14 @@ def desk(ctx: click.Context, action: str, project_id: str, request_id: str) -> N
 @click.option("--team-handoff", is_flag=True, help="要求使用原团队名册")
 @click.option("--json", "as_json", is_flag=True, help="机器可读 JSON 输出")
 @click.pass_context
+@click.option("--report", "as_report", is_flag=True, help="将本次体检直接输出为固定 Markdown 报告，与 --json 互斥。")
 def onboard(
     ctx: click.Context,
     project_id: str,
     expect_identity: str,
     personal_handoff: bool,
     team_handoff: bool,
+    as_report: bool,
     as_json: bool,
 ) -> None:
     """单项目只读入门体检：零落盘、不扫描兄弟项目、不联网、输出阶段与岗位角色引导。"""
@@ -189,6 +191,11 @@ def onboard(
         AgentOnboardError,
         AgentOnboardService,
     )
+
+    if as_report and as_json:
+        raise click.UsageError("请在 --report 和 --json 中选择一种输出格式。")
+    if as_report:
+        from auto_pm.ui.cli.onboard_report import render_report, unavailable_report
 
     root_ctx = ctx.find_root()
     app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
@@ -215,36 +222,21 @@ def onboard(
             if isinstance(error, AgentOnboardError) and error.reason_code:
                 failure["reason_code"] = error.reason_code
             click.echo(json.dumps(failure, ensure_ascii=False))
+        elif as_report:
+            click.echo(unavailable_report(str(error)))
         else:
             click.echo(f"拒绝：{error}", err=True)
+            click.echo("交接：无法核验\n下一步：按拒绝原因核对原工程登记与账本。", err=True)
         ctx.exit(1)
     if as_json:
         click.echo(json.dumps({"ok": result["zero_orders"] is not None, **result}, ensure_ascii=False, indent=2))
         if result["zero_orders"] is None:
             ctx.exit(1)
         return
-    project = result["project"]
-    role = result["role"]
-    click.echo(f"项目：{project['project_id']}（{project['name']}）  技术栈：{project['stack']}")
-    click.echo(f"阶段：{result['stage']}  下一步：{result['next_action']}")
-    click.echo(f"岗位角色：{role['role_id']}（依据：{role['selection_basis']}；执行栈参考：{role['stack_execution_role']}）")
-    for check in result["checks"]:
-        click.echo(f"  [{check['status']}] {check['label']}：{check['summary']}")
-    for spec in result["specifications"]["applicable"]:
-        click.echo(f"  {spec['spec_id']} {spec['version']} · {spec['status']}")
-    if result["specifications"]["missing"]:
-        click.echo("  缺项 " + "、".join(result["specifications"]["missing"]))
-    for mission in result["resume_pointers"]["missions"]:
-        click.echo(f"  原工单 {mission['request_id'] or mission['mission_id']} · {mission['state']} · {mission['workstation_status']} · {mission['resume_action']}")
-        if mission["checkpoint_id"]:
-            click.echo(f"  原 Run {mission['run_id']} · 断点 {mission['checkpoint_id']}")
-        for spec in mission["approved_specifications"]:
-            click.echo(f"  原卡规范 {spec['spec_id']} {spec['version']} · {mission['specification_verification']}")
-    for spec in result["handoff_specifications"]["applicable"]:
-        click.echo(f"  交接规范 {spec['spec_id']} {spec['version']} · {spec['status']}")
-    if result["suggested_docs"]:
-        click.echo("建议优先阅读：" + "、".join(result["suggested_docs"]))
-    if result["zero_orders"] is None:
+    from auto_pm.ui.cli.onboard_summary import render_onboard_text
+
+    click.echo(render_report(result) if as_report else render_onboard_text(result))
+    if result.get("zero_orders") is None:
         ctx.exit(1)
 
 

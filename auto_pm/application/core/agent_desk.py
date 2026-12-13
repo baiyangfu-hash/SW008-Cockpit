@@ -24,7 +24,7 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextService,
 )
 from auto_pm.application.core.worktree_policy_service import WorktreePolicyService
-from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS
+from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS, WorkState
 from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.mission import MissionState
 from auto_pm.domain.spec.core.vault import read_agent_spec_documents
@@ -212,6 +212,8 @@ class AgentDeskService:
     ) -> None:
         if not work.scope_paths:
             raise DeskAccessError("缺少工作范围")
+        if work.state not in {WorkState.READY, WorkState.IN_PROGRESS}:
+            raise DeskAccessError("root Work 不在可执行状态")
         existing = self.store.get_execution_intent(operation)
         if existing and (existing.receipt.owner_id != "manual:" + actor or existing.receipt.run_id != run_id):
             raise DeskAccessError("原工单已被另一主办领取")
@@ -228,7 +230,6 @@ class AgentDeskService:
                     raise DeskAccessError("原工位基线已变化，需负责人核验")
                 policy.materialize(plan)
             execution_root = candidate
-        PmFacadeService(self.root).execute(mission.mission_id)
         dispatch = (
             ExecutionDispatchService(self.root, execution_root=execution_root)
             if execution_root is not None
