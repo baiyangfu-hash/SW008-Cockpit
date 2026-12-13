@@ -42,6 +42,16 @@ function Read-CloneBinding([string]$Root) {
     return $project
 }
 
+function Read-ClonePath([string]$Root, [string]$Mode) {
+    $raw = & $bundledPython -I -B -X utf8 $onboardProbe $Mode $Root
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot verify original clone path' }
+    $proof = $raw | ConvertFrom-Json
+    if (-not $proof.folder -or $proof.checkout -cnotmatch '^[a-f0-9]{64}$') {
+        throw 'Missing clone path evidence'
+    }
+    return $proof
+}
+
 function Read-Drafts([string]$Root, [string]$Goal) {
     $projectJson = & $bundledPython -I -B -X utf8 -m auto_pm -w $Root project list --json
     if ($LASTEXITCODE -ne 0) { throw "Installed CLI failed to locate the registered checkout" }
@@ -92,15 +102,28 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
         }
     }
     $exe = Join-Path $Bundle 'SW008-Cockpit-Trial.exe'
+    $registered = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'A'
+    $firstTakeover = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'B'
+    if ($registered) {
+        $initialPath = Read-ClonePath $root 'takeover-path'
+        if ($initialPath.project_id -cne '') { throw 'A must start as a fresh clone' }
+    }
     if (-not $Reopen -and $Tag -eq 'A') {
         & $bundledPython -I -B -X utf8 $onboardProbe prepare $root
         if ($LASTEXITCODE -ne 0) { throw 'Could not prepare a managed personal project in the synthetic profile' }
     }
-    $registered = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'A'
-    $firstTakeover = -not $BaselineHandoff -and -not $Reopen -and $Tag -eq 'B'
     if ($registered) {
         $original = Read-CloneBinding $root
         if ($original.managed_git -ne $true) { throw 'A must already be registered and managed' }
+    }
+    if ($registered -or $firstTakeover) {
+        $pathMode = if ($registered) { 'registered-path' } else { 'takeover-path' }
+        $beforePath = Read-ClonePath $root $pathMode
+        if (($registered -and ($beforePath.project_id -cne $original.project_id -or
+                               $beforePath.checkout -cne $initialPath.checkout)) -or
+            ($firstTakeover -and $beforePath.project_id -cne '')) {
+            throw 'Unexpected initial clone registration'
+        }
     }
     $start = [Diagnostics.ProcessStartInfo]::new($exe)
     $start.UseShellExecute = $true
@@ -116,9 +139,9 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
             if ($NewProjectName) {
                 & $client $picker.Id create-project $parent $NewProjectName
             } elseif ($registered) {
-                & $client $picker.Id enter-registered $root $original.project_id
+                & $client $picker.Id enter-registered $beforePath.folder $original.project_id
             } elseif ($firstTakeover) {
-                & $client $picker.Id first-takeover $root
+                & $client $picker.Id first-takeover $beforePath.folder
             } else {
                 & $client $picker.Id open-project $root
             }
@@ -135,6 +158,14 @@ function Open-Trial([string]$Tag, [string]$Goal, [bool]$Reopen, [string]$NewProj
             $opened = Read-CloneBinding $root
             if ($opened.project_id -cne $original.project_id -or $opened.managed_git -ne $true -or
                 $opened.binding_identity -cne $original.binding_identity) { throw 'A switched checkout or ledger' }
+        }
+        if ($registered -or $firstTakeover) {
+            $afterPath = Read-ClonePath $root $pathMode
+            $openedId = if ($registered) { $opened.project_id } else { $createdBinding.project_id }
+            if ($afterPath.checkout -cne $beforePath.checkout -or $afterPath.folder -cne $beforePath.folder -or
+                -not $openedId -or $afterPath.project_id -cne $openedId) {
+                throw 'Clone or registration changed across entry'
+            }
         }
         $null = $gui.Handle   # Keep the original GUI process available for exit-code diagnostics.
         if ($NewProjectName) {
