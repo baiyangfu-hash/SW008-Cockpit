@@ -44,9 +44,11 @@ def shutdown_cockpit(engine: QQmlApplicationEngine, bridge: PmCockpitBridge, tim
     Returns False, deleting nothing, when a worker is still running after ``timeout_ms``: it is neither cancelled nor killed (that needs V04-R1).
     """
 
+    update_bridge = engine.rootContext().contextProperty("updateCheckBridge")
+    if isinstance(update_bridge, UpdateCheckBridge):
+        update_bridge.stop_download()
     if not bridge.shutdown(timeout_ms):
         return False
-    update_bridge = engine.rootContext().contextProperty("updateCheckBridge")
     if isinstance(update_bridge, UpdateCheckBridge):
         update_bridge.close()
     engine.deleteLater()
@@ -81,7 +83,7 @@ def run_boss_cockpit(workspace_root: str, debug: bool = False, *, control_root: 
             selected, allowed=control_root is None or Path(control_root).resolve() == selected
         )
         engine.rootContext().setContextProperty("localWorkspaceRegistration", register)
-        update_bridge = UpdateCheckBridge(str(control_root or workspace_root), engine)
+        update_bridge = UpdateCheckBridge(str(control_root or workspace_root), engine, workspace=workspace_root)
         engine.rootContext().setContextProperty("updateCheckBridge", update_bridge)
 
         def rebind_after_registration() -> None:

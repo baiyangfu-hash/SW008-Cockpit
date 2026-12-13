@@ -575,13 +575,17 @@ class PmCockpitBridge(QObject):
         clipboard.setText(json.dumps(scope, ensure_ascii=False, indent=2))
         return {"success": True, "message": "已复制本卡的已知范围、七栏缺项及交接入口。"}
 
+    def project_handoff(self, project_id: str) -> dict[str, Any]:
+        """Read the original window binding without accessing the clipboard."""
+        return self._service.build_agent_handoff(project_id, cli_argv=self._cli_argv)
+
     @Slot(str, result="QVariant")
     def copyProjectOnboardHandoff(self, project_id: str) -> dict[str, Any]:
         """Copy an explicit, tamper-evident single-project onboarding handoff without global snapshots."""
         if self._closing:
             return {"success": False, "message": "驾驶舱正在关闭。"}
         try:
-            handoff = self._service.build_agent_handoff(project_id, cli_argv=self._cli_argv)
+            handoff = self.project_handoff(project_id)
         except (AgentOnboardError, OSError, ValueError) as error:
             return {"success": False, "message": str(error)}
         clipboard: Any = QGuiApplication.clipboard()

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from auto_pm.contracts.continuity import RunItem, RunState, WorkItem
+from auto_pm.contracts.continuity import RunItem, RunState, WorkItem, WorkState
 from auto_pm.contracts.mission import Mission, MissionState
 from auto_pm.contracts.pm_facade import PlanningScopeCard
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
@@ -69,6 +69,15 @@ class DeskStore(ContinuityStore):
             if current.state != source or current.version != run.version:
                 raise ContinuityStoreError("该工单当前不能领取或交件")
             now = self._utc_now().isoformat()
+            # A failed desk preparation must not start Work. Use the original Work event
+            # and key in the transaction that actually moves this Run to RUNNING.
+            if not submit and work.state is WorkState.READY:
+                work = self._transition_work_in_tx(
+                    conn, work.work_id, work.version, WorkState.IN_PROGRESS, work.authorization_ref,
+                    f"pm-execute:{mission.mission_id}:work-v{work.version}", now,
+                )
+            if not submit and work.state is not WorkState.IN_PROGRESS:
+                raise ContinuityStoreError("原 Work 不在可执行状态")
             conn.execute("UPDATE run_items SET state=?,version=version+1,updated_at=? WHERE run_id=?",
                          (destination.value, now, run.run_id))
             event = "DESK_CANDIDATE_SUBMITTED" if submit else "DESK_WORK_ORDER_CLAIMED"

@@ -134,6 +134,55 @@ class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 @dataclass(frozen=True)
+class ReleaseAsset:
+    repository: str
+    tag: str
+    release_id: int
+    asset_id: int
+    name: str
+    size: int
+    digest: str
+
+    @property
+    def url(self) -> str:
+        return f"{OFFICIAL_RELEASES_INDEX_URL}/download/{self.tag}/{self.name}"
+
+
+def verified_asset(data: Any, tag: str, digest: str) -> ReleaseAsset | None:
+    """Bind the exact asset from the check. Never retain redirect URLs or credentials."""
+    if (
+        not isinstance(data, dict)
+        or data.get("draft") is not False
+        or data.get("prerelease") is not False
+        or not tag.isascii()
+        or not _TAG_SEGMENT_RE.fullmatch(tag)
+        or data.get("tag_name") != tag
+        or data.get("html_url") != OFFICIAL_RELEASE_TAG_PREFIX + tag
+        or not re.fullmatch("[a-f0-9]{64}", digest)
+    ):
+        return None
+    assets = data.get("assets")
+    if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
+        return None
+    matches = [a for a in assets if a.get("name") == PORTABLE_ZIP_NAME]
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    if (
+        item.get("state") != "uploaded"
+        or item.get("digest") != "sha256:" + digest
+        or not all(
+            type(i) is int and i > 0 for i in (data.get("id"), item.get("id"), item.get("size"))
+        )
+        or item["size"] >= 2**31
+    ):
+        return None
+    return ReleaseAsset(
+        OFFICIAL_REPO, tag, data["id"], item["id"], PORTABLE_ZIP_NAME, item["size"], digest
+    )
+
+
+@dataclass(frozen=True)
 class UpdateCheckResult:
     status: UpdateStatus
     current_version: str
@@ -144,6 +193,9 @@ class UpdateCheckResult:
     zip_sha256: str
     notes_summary: str
     checked_at: str
+    # GUI-only evidence. The public CLI wire schema remains update-check.v1.
+    asset: ReleaseAsset | None = None
+    direct_link_verified: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -358,9 +410,18 @@ def check_for_updates(
     raw_body = payload.get("body")
     notes_summary = summarize_release_notes(raw_body if isinstance(raw_body, str) else "")
 
+    asset = verified_asset(payload, tag_name, zip_sha256)
+    direct = asset is not None and any(
+        item.get("id") == asset.asset_id
+        and item.get("name") == asset.name
+        and item.get("browser_download_url") == asset.url
+        for item in payload["assets"]
+    )
     if parsed_latest > parsed_current:
         return UpdateCheckResult(
             status="update_available",
+            asset=asset,
+            direct_link_verified=direct,
             current_version=current_display,
             latest_version=latest_display,
             has_update=True,
@@ -376,6 +437,8 @@ def check_for_updates(
 
     return UpdateCheckResult(
         status="up_to_date",
+        asset=asset,
+        direct_link_verified=direct,
         current_version=current_display,
         latest_version=latest_display,
         has_update=False,

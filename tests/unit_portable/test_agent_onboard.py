@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -201,13 +202,10 @@ def test_recover_git_binding_keeps_original_draft_order_checkpoint_and_history(
     assert store.db_path.read_bytes() == ledger_bytes
 
 
-def test_converted_single_git_root_plans_and_opens_original_work_order(
-    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    folder = tmp_path / "single-project"
-    folder.mkdir()
+@pytest.fixture
+def plain_synthetic_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Exclude only the empty guard mounts present in this Linux sandbox.
-    placeholders = {parent / ".git" for parent in folder.parents
+    placeholders = {parent / ".git" for parent in tmp_path.parents
                     if (parent / ".git").is_dir() and not any((parent / ".git").iterdir())}
     if placeholders:
         normal_stat = Path.stat
@@ -225,6 +223,14 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
             return normal_lstat(path, *args, **kwargs)
 
         monkeypatch.setattr(os, "lstat", lstat_without_placeholders)
+
+
+def test_converted_single_git_root_plans_and_opens_original_work_order(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+    plain_synthetic_path: None,
+) -> None:
+    folder = tmp_path / "single-project"
+    folder.mkdir()
     (folder / ".copier-answers.yml").write_text(
         "stack: python\nproject_id: SW-2099-034\nproject_name: Synthetic\nbusiness_line: SW\n", encoding="utf-8",
     )
@@ -291,16 +297,20 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
     assert claimed.exit_code == 0, claimed.output
     receipt = json.loads(claimed.output)
     assert Path(receipt["workstation"]).is_relative_to(slot)
+    checkpoint_summary = (
+        "原工作断点\r\n\n下一步：历史动作\n交接：历史冲突\u2028下一步：历史复核"
+    )
     checkpoint = runner.invoke(cli, [
         "-w", str(folder), "continuity", "checkpoint", "create", "--checkpoint-id", "CHECK-ROOT-GIT",
         "--run-id", receipt["run_id"], "--owner", "manual:gemini", "--lease-wallet", "--summary",
-        "原工作断点", "--evidence", "synthetic readback", "--idempotency-key", "checkpoint-root-git",
+        checkpoint_summary, "--evidence", "synthetic readback", "--idempotency-key", "checkpoint-root-git",
     ])
     assert checkpoint.exit_code == 0, checkpoint.output
     service = AgentOnboardService(folder)
     order, = service.onboard(project_id=pid)["resume_pointers"]["missions"]
     assert order["mission_id"] == approval.mission_id and order["run_id"] == receipt["run_id"]
     assert order["request_id"] == req and order["checkpoint_id"] == "CHECK-ROOT-GIT"
+    assert order["checkpoint_summary"] == checkpoint_summary
     assert order["approved_specifications"] == [{"spec_id": "PY-101", "version": "1.0"}]
     assert order["specification_verification"] == "verified"
     assert source.read_bytes() == original_source
@@ -308,14 +318,19 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
     # A retained Markdown file references a fictitious competing work order.
     (folder / "README.md").write_text("Legacy transcript: REQ-FAKE and RUN-FAKE", encoding="utf-8")
     env, installed = _child_env(isolated_profile)
+    session_temp = tmp_path / "onboard-session-temp"
+    session_temp.mkdir()
+    env.update(TMPDIR=str(session_temp), TEMP=str(session_temp), TMP=str(session_temp))
     cli_argv = [sys.executable, "-I", "-X", "utf8", "-m", "auto_pm"] if installed else [
         sys.executable, "-X", "utf8", "-m", "auto_pm",
     ]
     handoff = service.build_handoff(pid, cli_argv=[*cli_argv, "-w", str(folder)])
     before = _snapshot_tree(slot)
+    original_project = _snapshot_tree(folder)
+    child_env = {**env, "AUTO_PM_AGENT": "gemini"}
     for session in ("first", "second"):
         observed = subprocess.run(
-            handoff["command"], env={**env, "AUTO_PM_AGENT": "gemini", "GEMINI_CLI_SESSION_ID": session},
+            handoff["command"], env={**child_env, "GEMINI_CLI_SESSION_ID": session},
             capture_output=True, encoding="utf-8", timeout=45,
         )
         assert observed.returncode == 0, observed.stdout or observed.stderr
@@ -323,7 +338,47 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
         assert report["resume_pointers"]["missions"] == [order]
         assert report["handoff_source"] == "ledger" and report["legacy_handoff_usage"] == "reference_only"
         assert "REQ-FAKE" not in observed.stdout
+        assert not _snapshot_tree(session_temp)
     assert _snapshot_tree(slot) == before
+    assert handoff["command"][-1] == "--json"
+    human = subprocess.run(
+        handoff["command"][:-1], env={**child_env, "GEMINI_CLI_SESSION_ID": "human"},
+        capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert human.returncode == 0, human.stdout or human.stderr
+    assert f"交接：交接可核验，原工单 {approval.mission_id}" in human.stdout
+    assert f"原请求 {req} · 原工单 {approval.mission_id}" in human.stdout
+    assert f"原 Run {receipt['run_id']} · 断点 CHECK-ROOT-GIT" in human.stdout
+    assert f"原工位 {order['workstation_path']}" in human.stdout
+    next_step = ("先核对上方阻断项。" if any(check["status"] == "blocked" for check in report["checks"])
+                 else "先只读核对原工单和最近断点。")
+    human_lines = human.stdout.splitlines()
+    assert [line for line in human_lines if line.startswith("下一步：")] == [f"下一步：{next_step}"]
+    assert [line for line in human_lines if line.startswith("交接：")] == [
+        f"交接：交接可核验，原工单 {approval.mission_id}",
+    ]
+    assert (
+        "  历史断点引用：『原工作断点 下一步：历史动作 交接：历史冲突 下一步：历史复核』"
+        in human_lines
+    )
+    assert "REQ-FAKE" not in human.stdout
+    assert _snapshot_tree(slot) == before and _snapshot_tree(folder) == original_project
+    assert not _snapshot_tree(session_temp)
+
+    assert "--report" in handoff["clipboard_text"] and "模型解读另列" in handoff["clipboard_text"]
+    assert json.loads(handoff["clipboard_text"].splitlines()[-1]) == handoff["command"]
+    for session in ("report-one", "report-two"):
+        formal = subprocess.run(
+            [*handoff["command"][:-1], "--report"], env={**child_env, "GEMINI_CLI_SESSION_ID": session},
+            capture_output=True, encoding="utf-8", timeout=45,
+        )
+        assert formal.returncode == 0 and not formal.stderr, formal.stderr
+        for fact in (req, approval.mission_id, receipt["run_id"], "CHECK-ROOT-GIT", order["workstation_path"]):
+            assert fact in formal.stdout
+        assert "REQ-FAKE" not in formal.stdout and "历史断点引用" in formal.stdout
+        assert len([line for line in formal.stdout.splitlines() if line.startswith("下一步：")]) == 1
+        assert _snapshot_tree(slot) == before and _snapshot_tree(folder) == original_project
+        assert not _snapshot_tree(session_temp)
     _check_refused_handoffs(folder, slot, pid, req, receipt, approval.decision_id)
     moved_vault = vault.with_name("temporarily unplugged")
     vault.rename(moved_vault)
@@ -364,6 +419,24 @@ def test_converted_single_git_root_plans_and_opens_original_work_order(
     assert all(row["resume_action"] == parked["next_action"] and row["checkpoint_id"] for row in rows)
     assert "请本人确认" in _handoff_text(parked)
     assert all(row["request_id"] in _handoff_text(parked) for row in rows)
+
+    human_parked = runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--project-id", pid])
+    assert human_parked.exit_code == 0, human_parked.output
+    assert "交接：有多个原工单，待本人确认" in human_parked.output
+    assert "下一步：请本人从候选中确认要核对的原工单。" in human_parked.output
+    formal_parked = runner.invoke(cli, ["-w", str(folder), "agent", "onboard", "--project-id", pid, "--report"])
+    assert formal_parked.exit_code == 0 and "待本人确认" in formal_parked.output
+    assert all(row["request_id"] in formal_parked.output for row in rows)
+    assert "交接可核验" not in formal_parked.output and "原工位" not in formal_parked.output
+    assert all(row["request_id"] in human_parked.output for row in rows)
+    for row in rows:
+        assert row["approved_specifications"]
+        for spec in row["approved_specifications"]:
+            assert (
+                f"原卡规范（原工单 {row['mission_id']}） {spec['spec_id']} {spec['version']}"
+                in human_parked.output
+            )
+    assert "交接可核验" not in human_parked.output and human_parked.output.count("下一步：") == 1
     assert _snapshot_tree(slot) == unchanged
 
     decisions = slot / ".auto-pm" / "decisions"
@@ -406,6 +479,12 @@ def _check_refused_handoffs(folder: Path, slot: Path, pid: str, req: str, receip
         assert row["request_id"] == req and row["run_id"] == receipt["run_id"]
         assert row["checkpoint_id"] == "CHECK-ROOT-GIT" and row["workstation_path"] == ""
         assert row["resume_action"] == report["next_action"]
+        human = runner.invoke(cli, [*cmd, "onboard", "--project-id", pid])
+        assert human.exit_code == 0, human.output
+        assert "交接：原单已找到，交接无法核验" in human.output
+        assert "CHECK-ROOT-GIT" in human.output
+        assert sum(line.startswith("下一步：") for line in human.output.splitlines()) == 1
+        assert "零工单" not in human.output and str(station) not in human.output
         board = PmCockpitService(folder).snapshot().boards[0].active[0]
         assert board.workstation_path == "" and board.workstation_status == row["workstation_status"]
         for reason in reasons:
@@ -718,6 +797,73 @@ def _bind_synthetic_spec_vault(root: Path) -> Path:
     return vault
 
 
+def test_onboard_distinguishes_missing_document_with_same_readable_registry(
+    tmp_path: Path, isolated_profile: Path, plain_synthetic_path: None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "synthetic-python"
+    folder.mkdir()
+    (folder / ".copier-answers.yml").write_text(
+        "stack: python\nproject_id: SW-2099-543\nproject_name: Synthetic\nbusiness_line: SW\n",
+        encoding="utf-8",
+    )
+    register_personal_workspace(folder)
+    vault = _bind_synthetic_spec_vault(tmp_path)
+    registry = vault / "spec_registry.json"
+    index_bytes = registry.read_bytes()
+    document = vault / "PY-101.md"
+    runner = CliRunner()
+    command = ["-w", str(folder), "agent", "onboard"]
+
+    def forbid_io(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Read-only onboarding attempted DNS, a network connection or a subprocess")
+
+    monkeypatch.setattr(socket, "getaddrinfo", forbid_io)
+    monkeypatch.setattr(socket.socket, "connect", forbid_io)
+    monkeypatch.setattr(socket.socket, "connect_ex", forbid_io)
+    monkeypatch.setattr(subprocess, "Popen", forbid_io)
+
+    def inspect(status: str, verification: str, severity: str, summary: str) -> str:
+        before = _snapshot_tree(tmp_path)
+        machine = runner.invoke(cli, [*command, "--json"])
+        assert machine.exit_code == 0, machine.output
+        assert _snapshot_tree(tmp_path) == before
+        report = json.loads(machine.stdout)
+        specs = report["specifications"]
+        assert specs["source"] == "external" and specs["source_status"] == "readable"
+        assert specs["source_id"] and specs["verification"] == verification
+        assert specs["applicable"] == [
+            {"spec_id": "PY-101", "version": "1.0", "domain": "python", "status": status},
+        ]
+        assert specs["missing"] == ([] if status == "verified" else ["PY-101"])
+        checks = {check["id"]: check for check in report["checks"]}
+        assert checks["remote_gates"]["status"] == "unchecked"
+        assert checks["spec_vault"]["status"] == severity
+        assert summary in checks["spec_vault"]["summary"]
+        human = runner.invoke(cli, command)
+        assert human.exit_code == machine.exit_code, human.output
+        assert _snapshot_tree(tmp_path) == before
+        assert registry.read_bytes() == index_bytes
+        assert f"PY-101 1.0 · {status}" in human.stdout
+        assert checks["spec_vault"]["summary"] in human.stdout
+        assert "[unchecked] 远端仓库与云端门禁" in human.stdout
+        assert ("缺项 PY-101" in human.stdout) == (status == "missing_document")
+        assert ("适用项已核验" in human.stdout) == (status == "verified")
+        formal = runner.invoke(cli, [*command, "--report"])
+        assert formal.exit_code == machine.exit_code and not formal.stderr
+        assert "PY-101" in formal.stdout and "1.0" in formal.stdout and f"（{status}）" in formal.stdout
+        assert ("原文缺失" in formal.stdout) == (status == "missing_document")
+        assert "未核验 ·" in formal.stdout and "远端仓库与云端门禁" in formal.stdout
+        assert str(vault) not in formal.stdout and "Synthetic Python Spec" not in formal.stdout
+        assert _snapshot_tree(tmp_path) == before
+        for output in (machine.stdout, human.stdout):
+            assert str(vault) not in output and "Synthetic Python Spec" not in output
+        return specs["source_id"]
+
+    source = inspect("verified", "verified", "pass", "适用项已核验")
+    document.rename(tmp_path / "withheld.md")
+    assert inspect("missing_document", "unverified", "warn", "有缺项 · 未核验") == source
+
+
 def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
     tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -757,6 +903,9 @@ def test_copied_onboard_refuses_invisible_registration_without_team_fallback(
         other.setenv(data_home, str(redirected))
         if sys.platform == "darwin":
             other.setenv("HOME", str(redirected))
+        formal = runner.invoke(cli, [*copied[:-1], "--report"])
+        assert formal.exit_code == 1 and "体检未完成" in formal.stdout
+        assert "检查计数未知" in formal.stdout and str(slot) not in formal.stdout
         refusal = run(copied, 1)
         assert refusal["reason_code"] == "PERSONAL_REGISTRATION_UNAVAILABLE"
         assert refusal["ok"] is False and "project" not in refusal
@@ -1085,6 +1234,11 @@ def test_team_clipboard_uses_only_original_ledger(
             assert payload["project"]["binding_identity"] == handoff["binding_identity"]
             if argv is onboard:
                 assert payload["zero_orders"] is False and mission_id in result.output
+                initial = _snapshot_tree(tmp_path)
+                formal = runner.invoke(cli, [*argv[:-1], "--report"])
+                assert formal.exit_code == 0 and mission_id in formal.stdout, formal.output
+                assert "团队名册" in formal.stdout and pid in formal.stdout
+                assert _snapshot_tree(tmp_path) == initial
             else:
                 assert payload["read_only"] is True and payload["validated_scope_paths"] == ["fixture/README.md"]
                 assert mission_id not in result.output
@@ -1260,7 +1414,8 @@ def test_runtime_locator_records_only_installation_and_fails_closed(
 
 
 def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
-    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+    plain_synthetic_path: None,
 ) -> None:
     """Two separate personal folders with identical basename:
     onboarding A must never read B, write zero files (no continuity.db), make zero network calls,
@@ -1323,6 +1478,12 @@ def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
     slot_a = personal_state_root(dir_a)
     assert slot_a is not None and not (slot_a / ".auto-pm" / "continuity.db").exists()
 
+    zero_text = runner.invoke(cli, ["-w", str(dir_a), "agent", "onboard"])
+    assert zero_text.exit_code == 0, zero_text.output
+    assert "个人登记" in zero_text.output and "交接：无交接，当前工程零工单" in zero_text.output
+    assert "下一步：等负责人提出需求。" in zero_text.output and zero_text.output.count("下一步：") == 1
+    assert _snapshot_tree(dir_a) == before_a and _snapshot_tree(isolated_profile) == before_profile
+
     from auto_pm.ui.personal_cockpit import _handoff_text
 
     unreadable = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard", "--json"])
@@ -1331,6 +1492,16 @@ def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
     assert damaged["ok"] is False and damaged["zero_orders"] is damaged["orders"]["zero_orders"] is None
     assert damaged["next_action"] == "RESOLVE_CONFLICTS" and not damaged["resume_pointers"]["missions"]
     assert "无法核验" in _handoff_text(damaged) and _snapshot_tree(isolated_profile) == before_profile
+
+    damaged_text = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard"])
+    assert damaged_text.exit_code == 1, damaged_text.output
+    damaged_report = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard", "--report"])
+    assert damaged_report.exit_code == 1 and "待确认项未知" in damaged_report.stdout
+    assert "零工单" not in damaged_report.stdout and "无法核验" in damaged_report.stdout
+    assert "交接：无法核验" in damaged_text.output
+    assert "阻断 项目连续性账本与工单" in damaged_text.output
+    assert "零工单" not in damaged_text.output and damaged_text.output.count("下一步：") == 1
+    assert _snapshot_tree(dir_b) == before_b and _snapshot_tree(isolated_profile) == before_profile
 
     identity_a = payload["project"]["binding_identity"]
     pid_a = payload["project"]["project_id"]
@@ -1344,6 +1515,12 @@ def test_same_name_dual_personal_projects_isolated_zero_writes_no_network(
     cross_data = json.loads(res_cross.output)
     assert cross_data["ok"] is False
     assert "绑定身份与交接时不一致" in cross_data["reason"]
+
+    wrong_binding = runner.invoke(cli, ["-w", str(dir_b), "agent", "onboard", "--expect-identity", identity_a])
+    assert wrong_binding.exit_code == 1
+    assert cross_data["reason"] in wrong_binding.stderr and "交接：无法核验" in wrong_binding.stderr
+    assert "零工单" not in wrong_binding.output and "项目：" not in wrong_binding.stdout
+    assert wrong_binding.output.count("下一步：") == 1
 
     # Explicit handoff identity mismatch when moving dir_a to another path must be refused.
     moved_a = tmp_path / "moved_group" / "同名工程"
@@ -2756,3 +2933,462 @@ def test_real_qml_gui_copy_project_onboard_button_and_cli_roundtrip(
 
     # The engineering folder itself remained completely untouched (no .git, no .auto-pm, zero writes).
     assert _snapshot_tree(folder) == before_folder
+
+
+def test_onboard_human_control_root_conflict_does_not_call_empty_ledger_no_orders(
+    tmp_path: Path, isolated_profile: Path, plain_synthetic_path: None,
+) -> None:
+    control = tmp_path / "control A"
+    execution = tmp_path / "execution B"
+    control.mkdir()
+    execution.mkdir()
+    _git(execution, "init", "-b", "main")
+    _git(execution, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "--allow-empty", "-m", "Synthetic execution baseline")
+    slot = register_personal_workspace(control)
+    assert not (slot / ".auto-pm" / "continuity.db").exists()
+    before = tuple(_snapshot_tree(path) for path in (control, execution, isolated_profile))
+    args = ["-w", str(execution), "--control-root", str(control), "agent", "onboard"]
+    runner = CliRunner()
+    machine = runner.invoke(cli, [*args, "--json"])
+    assert machine.exit_code == 0, machine.output
+    report = json.loads(machine.stdout)
+    assert report["ok"] is True and report["zero_orders"] is True
+    assert report["stage"] == "conflict" and report["next_action"] == "RESOLVE_CONFLICTS"
+    assert report["read_boundary"]["mode"] == "no_ledger_zero_io"
+    ledger_check = next(check for check in report["checks"] if check["id"] == "ledger_and_orders")
+    assert ledger_check["status"] == "pass" and "零工单" in ledger_check["summary"]
+
+    human = runner.invoke(cli, args)
+    assert human.exit_code == machine.exit_code, human.output
+    assert "交接：无法核验" in human.output
+    assert "阻断 控制根与运行身份" in human.output
+    formal = runner.invoke(cli, [*args, "--report"])
+    assert formal.exit_code == machine.exit_code and "§8 已知矛盾" in formal.stdout
+    assert "阻断 1 项" in formal.stdout and "无法核验" in formal.stdout
+    assert not any(word in formal.stdout for word in ("零工单", "无待办", "无交接", "停等负责人提出需求"))
+    assert all(reason in human.output for reason in report["conflicts"])
+    assert human.output.count("下一步：") == 1
+    assert all(text not in human.output for text in ("零工单", "无待办", "无交接", "停等负责人提出需求"))
+    assert tuple(_snapshot_tree(path) for path in (control, execution, isolated_profile)) == before
+
+
+def test_onboard_human_pending_note_without_run(
+    tmp_path: Path, isolated_profile: Path, plain_synthetic_path: None,
+) -> None:
+    folder = tmp_path / "pending project"
+    folder.mkdir()
+    slot = register_personal_workspace(folder)
+    pid = f"LOCAL-{slot.name[:16].upper()}"
+    DailyTriageService(folder).record(pid, "Synthetic request", request_id="REQ-ONBOARD-PENDING")
+    before = _snapshot_tree(folder), _snapshot_tree(isolated_profile)
+    runner = CliRunner()
+    args = ["-w", str(folder), "agent", "onboard"]
+    data = runner.invoke(cli, [*args, "--json"])
+    assert data.exit_code == 0, data.output
+    raw = json.loads(data.output)
+    note, = raw["resume_pointers"]["open_notes"]
+    formal = runner.invoke(cli, [*args, "--report"])
+    assert formal.exit_code == 0 and "暂无可接续 Run" in formal.stdout
+    assert note["request_id"] in formal.stdout and note["note_id"] in formal.stdout
+    assert note["request_id"] == "REQ-ONBOARD-PENDING"
+    assert not raw["resume_pointers"]["missions"] and raw["zero_orders"] is False
+
+    human = runner.invoke(cli, args)
+    assert human.exit_code == data.exit_code
+    assert "有待办，暂无可接续 Run（待澄清或分诊）" in human.output
+    assert f"待澄清原话 {note['note_id']} · 请求 {note['request_id']}" in human.output
+    assert "下一步：请确认原需求及可核验的验收条件。" in human.output
+    assert "无交接" not in human.output and human.output.count("下一步：") == 1
+    assert (_snapshot_tree(folder), _snapshot_tree(isolated_profile)) == before
+
+
+@pytest.mark.parametrize(
+    ("action", "stage", "state", "row_action", "has_run", "hint"),
+    [
+        ("AWAIT_SCOPE_APPROVAL", "scope_review", "", "", False, "等本人核对并批准原范围卡。"),
+        ("REVIEW_WAITING_MISSION", "mission_waiting", "BLOCKED", "REVIEW_BLOCKED", False, "核对原工单的等待原因。"),
+        ("RETRY_ORIGINAL_CLAIM", "active_execution", "ACTIVE", "RETRY_CLAIM", False, "核对原工单的领单条件。"),
+        ("RESUME_ACTIVE_MISSION", "active_execution", "ACTIVE", "CLAIM_ORDER", False, "只读核对原工单和领单条件。"),
+        ("RESUME_ACTIVE_MISSION", "active_execution", "ACTIVE", "RESUME_WORKSTATION", True, "核对原工单缺少的证据（工位）。"),
+        ("REVIEW_ORDER_SPECIFICATIONS", "active_execution", "ACTIVE", "REVIEW_ORDER_SPECIFICATIONS", True, "核对原范围卡绑定的规范和版本。"),
+        ("REVERIFY_SUBMISSION", "acceptance_pending", "ACCEPTANCE_PENDING", "REVERIFY_SUBMISSION", True, "对照原工单复核交件证据。"),
+        ("AWAIT_HUMAN_ACCEPTANCE", "acceptance_pending", "ACCEPTANCE_PENDING", "AWAIT_HUMAN_ACCEPTANCE", True, "等本人核对原交件并签收。"),
+        ("RESUME_OR_NEW_REQUIREMENT", "parked", "PARKED", "RESUME_PARKED", True, "请本人决定核对原断点还是另提需求。"),
+    ],
+)
+def test_onboard_human_known_action_hints(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+    plain_synthetic_path: None, action: str, stage: str, state: str, row_action: str,
+    has_run: bool, hint: str,
+) -> None:
+    folder = tmp_path / "presentation cases"
+    folder.mkdir()
+    register_personal_workspace(folder)
+    report = AgentOnboardService(folder).onboard()
+    report.update(stage=stage, next_action=action, zero_orders=False)
+    report["orders"]["zero_orders"] = False
+    report["read_boundary"].update(mode="ephemeral_temp_snapshot_cleaned", ledger_present=True)
+    if state:
+        report["resume_pointers"]["missions"] = [{
+            "mission_id": "MIS-SYN", "request_id": "REQ-SYN",
+            "state": state, "resume_action": row_action, "workstation_status": "合成工位状态",
+            "run_id": "RUN-SYN" if has_run else "", "checkpoint_id": "CHECK-SYN" if has_run else "",
+            "checkpoint_summary": "合成断点", "approved_specifications": [],
+            "workstation_path": "/synthetic/station" if state == "PARKED" else "",
+        }]
+    else:
+        report["resume_pointers"]["pending_scope_cards"] = [{"request_id": "REQ-SYN", "revision": 1}]
+    monkeypatch.setattr(AgentOnboardService, "onboard", lambda *args, **kwargs: report)
+    before = _snapshot_tree(folder), _snapshot_tree(isolated_profile)
+    human = CliRunner().invoke(cli, ["-w", str(folder), "agent", "onboard"])
+    assert human.exit_code == 0, human.output
+    assert f"阶段：{stage} · 动作：{action}" in human.output
+    assert f"下一步：{hint}" in human.output and human.output.count("下一步：") == 1
+    assert ("暂无可接续 Run" in human.output) is not has_run
+    assert ("交接可核验" in human.output) is (state == "PARKED")
+    assert "REQ-SYN" in human.output and "零工单" not in human.output.split("交接：")[1].splitlines()[0]
+    assert (_snapshot_tree(folder), _snapshot_tree(isolated_profile)) == before
+
+
+@pytest.mark.parametrize(
+    "invalid", ["schema", "source", "check", "action", "stage", "mission_state", "missing", "contradiction"],
+)
+def test_onboard_human_fails_closed_with_json_unchanged(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch, invalid: str,
+) -> None:
+    folder = tmp_path / "synthetic"
+    folder.mkdir()
+    register_personal_workspace(folder)
+    report = AgentOnboardService(folder).onboard()
+    if invalid == "schema":
+        report["schema_version"] = "agent-onboard.future"
+    elif invalid == "source":
+        report["project"]["source"] = "unrecognized"
+    elif invalid == "check":
+        report["checks"][1]["status"] = "unrecognized"
+    elif invalid == "action":
+        report["next_action"] = "UNRECOGNIZED"
+    elif invalid == "stage":
+        report["stage"] = "unrecognized"
+    elif invalid == "mission_state":
+        report["resume_pointers"]["missions"] = [
+            {"mission_id": "MIS-SYN", "state": "NEW_STATE", "resume_action": "RESUME_WORKSTATION"},
+        ]
+    elif invalid == "missing":
+        report["resume_pointers"].pop("open_notes")
+    else:
+        report["resume_pointers"]["open_notes"] = [
+            {"note_id": "NOTE-SYNTHETIC", "request_id": "REQ-SYNTHETIC"},
+        ]
+    calls = 0
+
+    def original_result(self: AgentOnboardService, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return report
+
+    monkeypatch.setattr(AgentOnboardService, "onboard", original_result)
+    expected_json = json.dumps({"ok": True, **report}, ensure_ascii=False, indent=2) + "\n"
+    before = _snapshot_tree(folder), _snapshot_tree(isolated_profile)
+    args = ["-w", str(folder), "agent", "onboard"]
+    runner = CliRunner()
+    human = runner.invoke(cli, args)
+    assert human.exit_code == 0, human.output
+    assert calls == 1 and "交接：无法判定" in human.output
+    assert "无交接" not in human.output and human.output.count("下一步：") == 1
+    machine = runner.invoke(cli, [*args, "--json"])
+    assert machine.exit_code == human.exit_code
+    assert calls == 2
+    formal = runner.invoke(cli, [*args, "--report"])
+    assert formal.exit_code == human.exit_code and "体检未完成" in formal.stdout
+    assert "检查计数未知" in formal.stdout and "无交接" not in formal.stdout
+    assert calls == 3 and machine.stdout == expected_json and not machine.stderr
+    assert (_snapshot_tree(folder), _snapshot_tree(isolated_profile)) == before
+
+
+def test_onboard_report_same_input_markdown_and_exclusive_format(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    folder = tmp_path / "fixture"
+    folder.mkdir()
+    register_personal_workspace(folder)
+    report = AgentOnboardService(folder).onboard()
+    report["project"]["name"] = "Demo`\n## 冒充结论\n![remote](https://example.invalid/a)"
+    report["suggested_docs"] = ["note.md\n下一步：伪造"]
+    calls = 0
+
+    def observe(self: AgentOnboardService, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return report
+
+    monkeypatch.setattr(AgentOnboardService, "onboard", observe)
+    runner = CliRunner()
+    args = ["-w", str(folder), "agent", "onboard"]
+    before = _snapshot_tree(tmp_path)
+    expected = json.dumps({"ok": True, **report}, ensure_ascii=False, indent=2) + "\n"
+    assert runner.invoke(cli, [*args, "--report", "--json"]).exit_code == 2
+    assert calls == 0
+    outputs = []
+    for actor in ("gemini", "codex"):
+        result = runner.invoke(cli, [*args, "--report"], env={"AUTO_PM_AGENT": actor})
+        assert result.exit_code == 0 and not result.stderr
+        outputs.append(result.stdout)
+    assert calls == 2 and outputs[0] == outputs[1]
+    lines = outputs[0].splitlines()
+    assert [line.split()[1] for line in lines if line.startswith("## ")] == [f"§{i}" for i in range(13)]
+    assert sum(line.startswith("下一步：") for line in lines) == 1
+    assert "当前工程零工单" in outputs[0] and "实际问题总数未知" in outputs[0]
+    assert "正文覆盖率未知" in outputs[0] and "未绑定" in outputs[0]
+    assert runner.invoke(cli, [*args, "--json"]).stdout == expected
+    assert calls == 3 and _snapshot_tree(tmp_path) == before
+    report["checks"].append(report["checks"][0])
+    assert "检查计数未知" in runner.invoke(cli, [*args, "--report"]).stdout
+    report["checks"].pop()
+    report["checks"].pop()
+    assert "检查计数未知" in runner.invoke(cli, [*args, "--report"]).stdout
+
+
+def test_center_baseline_requires_verified_commit(tmp_path: Path, isolated_profile: Path) -> None:
+    from auto_pm.application.core.project_center import (
+        HAS_COMMIT,
+        NO_COMMIT,
+        NO_GIT,
+        UNVERIFIED,
+        baseline_status,
+    )
+
+    folder = tmp_path / "baseline"
+    folder.mkdir()
+    assert baseline_status(folder) == NO_GIT and not any(folder.iterdir())
+    _git(folder, "init", "-q", "-b", "main")
+    before = _snapshot_tree(folder)
+    assert baseline_status(folder) == NO_COMMIT and before == _snapshot_tree(folder)
+    _git(folder, "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture",
+         "commit", "--allow-empty", "-qm", "synthetic")
+    before = _snapshot_tree(folder)
+    assert baseline_status(folder) == HAS_COMMIT and before == _snapshot_tree(folder)
+    (folder / ".git/refs/heads/main").write_text("a" * 40 + "\n", encoding="ascii")
+    before = _snapshot_tree(folder)
+    assert baseline_status(folder) == UNVERIFIED and before == _snapshot_tree(folder)
+
+
+def test_center_takeover_source_changes_require_preview(tmp_path: Path, isolated_profile: Path) -> None:
+    from auto_pm.application.core.project_center import preview_takeover
+
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    _bind_synthetic_spec_vault(tmp_path / "one")
+    first = preview_takeover(folder)
+    _bind_synthetic_spec_vault(tmp_path / "two")
+    second = preview_takeover(folder)
+    assert first.vault_status == second.vault_status == "ready" and first != second
+    assert personal_state_root(folder) is None and not any(folder.iterdir())
+
+
+_GUI_CENTER_REPORT_SCRIPT = r"""
+import hashlib
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from click.testing import CliRunner
+from PySide6.QtCore import QMetaObject, QObject, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QListView, QPlainTextEdit, QPushButton
+
+base = Path(sys.argv[1])
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
+from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.project_center import center_projects
+from auto_pm.infrastructure.personal_workspace import personal_state_root, register_personal_workspace
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+session = PersonalCockpit(base / "demo", lambda: None)
+left, right = [base / group / "同名工程" for group in ("北区", "南区")]
+for folder, number in ((left, "SIM-101"), (right, "SIM-204")):
+    folder.mkdir(parents=True)
+    (folder / ".copier-answers.yml").write_text(
+        f"project_id: {number}\nproject_name: 同名工程\nstack: python\n", encoding="utf-8")
+    (folder / "app.py").write_text("# synthetic\n", encoding="utf-8")
+
+def snapshot(*folders):
+    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
+            for root in folders for p in root.rglob("*")}
+
+def button(dlg, key):
+    return dlg.findChild(QPushButton, key)
+
+def center(action):
+    with expect_dialog(QDialog, "工程中心", action):
+        if session.engine is None:
+            session.choose_folder()
+        else:
+            window = session.engine.rootObjects()[0]
+            control = window.findChild(QObject, "projectCenterButton")
+            assert QMetaObject.invokeMethod(control, "clicked")
+            while session._choosing:
+                app.processEvents()
+
+def take(dlg, folder, choice):
+    dlg.findChild(QLineEdit, "projectDirectory").setText(str(folder))
+    answer_question("确认打开已有工程", choice, button(dlg, "takeOverExistingProject").click)
+    if choice == QMessageBox.StandardButton.Cancel:
+        dlg.reject()
+
+def inspect(reader, pid, state, note=None):
+    assert reader.isVisible()
+    assert state in reader.findChild(QLabel, "reportBaseline").text()
+    body = reader.findChild(QPlainTextEdit, "reportMarkdown")
+    text = body.toPlainText()
+    assert body.isReadOnly() and pid in text and text.count("## §") == 13, text
+    assert text.count("下一步：") == 1
+    if note:
+        assert note["request_id"] in text and note["note_id"] in text
+    else:
+        assert "零工单" in text and "REQ-SIM-204" not in text
+    reader.accept()
+    return text
+
+source = snapshot(left, right)
+center(lambda d: take(d, left, QMessageBox.StandardButton.Cancel))
+assert not center_projects() and session.workspace is None and source == snapshot(left, right)
+center(lambda d: take(d, left, QMessageBox.StandardButton.Yes))
+left_id = session.engine.rootObjects()[0].property("currentProjectId")
+inspect(session._report, left_id, "未创建本地 Git")
+slot_a = personal_state_root(left)
+assert slot_a and not (slot_a / ".auto-pm/continuity.db").exists()
+assert source == snapshot(left, right)
+subprocess.run(["git", "-C", str(right), "init", "-q", "-b", "main"], check=True)
+source = snapshot(left, right)
+window_a = session.engine.rootObjects()[0]
+before = snapshot(slot_a)
+center(lambda d: take(d, right, QMessageBox.StandardButton.Cancel))
+assert window_a == session.engine.rootObjects()[0] and personal_state_root(right) is None
+assert session.workspace == left and before == snapshot(slot_a)
+center(lambda d: take(d, right, QMessageBox.StandardButton.Yes))
+right_id = session.engine.rootObjects()[0].property("currentProjectId")
+assert right_id and right_id != left_id
+inspect(session._report, right_id, "尚无首次提交")
+assert source == snapshot(left, right)
+slot_b = personal_state_root(right)
+assert slot_b and not (slot_b / ".auto-pm/continuity.db").exists()
+note = DailyTriageService(right).record(right_id, "Synthetic B", request_id="REQ-SIM-204")
+team = base / "team"
+slot_team = register_personal_workspace(team)
+
+def pick(dlg, number):
+    search = dlg.findChild(QLineEdit, "projectSearch")
+    search.setText(number.lower())
+    view = dlg.findChild(QListView, "projectList")
+    model = view.model()
+    rows = [i for i in range(model.rowCount()) if not view.isRowHidden(i)]
+    assert len(rows) == 1, rows
+    item = model.index(rows[0], 0)
+    assert number in item.data()
+    app.processEvents()
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(item).center())
+    assert number in dlg.findChild(QLabel, "selectedProject").text()
+
+def go(dlg, number):
+    pick(dlg, number)
+    enter = button(dlg, "switchRegisteredProject")
+    assert enter.isEnabled() and enter.text() == "进入工程"
+    enter.click()
+
+def preview(dlg):
+    dlg.resize(760, 600)
+    assert "SIM-204" in dlg.findChild(QLabel, "currentProject").text()
+    category = dlg.findChild(QComboBox, "projectCategory")
+    assert category.findText("未分类") >= 0 and category.findText("工具") >= 0
+    category.setCurrentText("工具")
+    assert not button(dlg, "switchRegisteredProject").isEnabled()
+    assert dlg.findChild(QLabel, "projectCount").text().startswith("已显示 1 /")
+    assert session.workspace == right
+    category.setCurrentText("未分类")
+    dlg.findChild(QComboBox, "registrationStatus").setCurrentText("已接管")
+    pick(dlg, "SIM-101")
+    assert session.workspace == right and not button(dlg, "viewOnboardReport").isEnabled()
+    assert "SIM-204" in dlg.findChild(QLabel, "currentProject").text()
+    dlg.findChild(QLineEdit, "projectSearch").setText("missing")
+    assert not button(dlg, "switchRegisteredProject").isEnabled()
+    assert not button(dlg, "copyCenterOnboard").isEnabled()
+    assert not dlg.findChild(QLineEdit, "projectDirectory").text()
+    assert "SIM-101" not in dlg.findChild(QLabel, "selectedProject").text()
+    assert session.workspace == right
+    button(dlg, "resetProjectFilters").click()
+    assert not button(dlg, "switchRegisteredProject").isEnabled()
+    pick(dlg, "SIM-101")
+    prior = session.engine.rootObjects()[0]
+    moved = left.with_name("away")
+    left.rename(moved)
+    try:
+        last = app.clipboard().text()
+        button(dlg, "copyCenterOnboard").click()
+        assert app.clipboard().text() == last
+        assert "无法核验" in dlg.findChild(QLabel, "projectCenterStatus").text()
+        assert not button(dlg, "switchRegisteredProject").isEnabled()
+        assert not button(dlg, "copyCenterOnboard").isEnabled()
+        assert session.engine.rootObjects()[0] == prior and session.workspace == right
+    finally:
+        moved.rename(left)
+    dlg.reject()
+
+def verify(dlg, folder, pid, state, expected_note):
+    assert session.workspace == folder and session.engine.rootObjects()[0].property("currentProjectId") == pid
+    text = []
+    with expect_dialog(QDialog, "只读体检报告", lambda r: text.append(inspect(r, pid, state, expected_note))):
+        button(dlg, "viewOnboardReport").click()
+    button(dlg, "copyCenterOnboard").click()
+    argv = json.loads(app.clipboard().text().strip().splitlines()[-1])
+    assert argv[argv.index("--project-id") + 1] == pid and argv[-1] == "--json"
+    args = argv[argv.index("--workspace"):-1]
+    assert args[1] == str(folder)
+    actual = CliRunner().invoke(cli, [*args, "--report"])
+    assert actual.exit_code == 0, actual.output
+    def normalized(md):
+        result, count = re.subn(r"(?m)^观察时间 .*?$", "<time>", md.rstrip())
+        assert count == 1
+        return result
+    assert normalized(text[0]) == normalized(actual.output)
+    dlg.reject()
+
+prior = snapshot(left, right, slot_a, slot_b, team, slot_team)
+center(preview)
+assert prior == snapshot(left, right, slot_a, slot_b, team, slot_team), "preview mutated the original"
+for number, folder, pid, state, pending in (
+    ("SIM-101", left, left_id, "未创建本地 Git", None),
+    ("SIM-204", right, right_id, "尚无首次提交", note),
+):
+    center(lambda d: go(d, number))
+    before = snapshot(left, right, slot_a, slot_b)
+    center(lambda d: verify(d, folder, pid, state, pending))
+    assert before == snapshot(left, right, slot_a, slot_b)
+assert source == snapshot(left, right)
+assert shutdown_cockpit(session.engine, session.bridge)
+"""
+
+
+def test_project_center_current_report_and_preview_are_separate(tmp_path: Path, isolated_profile: Path) -> None:
+    team = tmp_path / "team"
+    _team_fixture_project(team, "SW-2099-881")
+    registry = team / REGISTRY
+    payload = json.loads(registry.read_text(encoding="utf-8"))
+    payload["projects"][0]["kind"] = "tool"
+    registry.write_text(json.dumps(payload), encoding="utf-8")
+    script = tmp_path / "center_report.py"
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_CENTER_REPORT_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source_args = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source_args],
+        env=env, capture_output=True, encoding="utf-8", timeout=90,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

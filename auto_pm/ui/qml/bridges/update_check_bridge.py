@@ -1,4 +1,4 @@
-"""Click-triggered read-only QObject bridge for checking official SW008-Cockpit releases."""
+"""Manual release checks and separately confirmed downloads for SW008-Cockpit."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from auto_pm.application.core.update_check_service import (
     check_for_updates,
     is_trusted_release_url,
 )
+from auto_pm.ui.qml.bridges.update_download import UpdateDownload
 
 
 class UpdateCheckBridge(QObject):
@@ -29,6 +30,7 @@ class UpdateCheckBridge(QObject):
         root: str,
         parent: QObject | None = None,
         *,
+        workspace: str = "",
         current_version: str = "",
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         endpoint_url: str = "",
@@ -36,6 +38,7 @@ class UpdateCheckBridge(QObject):
     ) -> None:
         super().__init__(parent)
         self._root = root
+        self._download = UpdateDownload(root, workspace, self)
         self._current_version = (current_version or __version__).strip()
         self._timeout_seconds = timeout_seconds
         self._endpoint_url = endpoint_url
@@ -55,6 +58,10 @@ class UpdateCheckBridge(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._poll)
+
+    @Property(QObject, constant=True)
+    def download(self) -> UpdateDownload:
+        return self._download
 
     @Property(str, notify=changed)
     def state(self) -> str:
@@ -110,8 +117,12 @@ class UpdateCheckBridge(QObject):
 
     @Slot()
     def checkForUpdates(self) -> None:
-        if self._closed or self._job is not None:
+        if self._closed or self._job is not None or self._download.retained:
             return
+        self._download.select(None)
+        self._release_url = ""
+        self._notes_summary = self._zip_sha256 = self._latest_version = ""
+        self._has_update = False
         self._state = "checking"
         self._checking = True
         self._copy_status = ""
@@ -173,7 +184,13 @@ class UpdateCheckBridge(QObject):
         self._has_update = result.has_update
         self._current_version = result.current_version or self._current_version
         self._latest_version = result.latest_version
+        self._download.select(result)
         self._message = result.message
+        if self._download.available:
+            self._message = (
+                f"发现官方新版本 v{result.latest_version}。可选择下载到本地或打开官方发布页。"
+            )
+
         self._release_url = result.release_url
         self._zip_sha256 = result.zip_sha256
         self._notes_summary = result.notes_summary
@@ -195,10 +212,18 @@ class UpdateCheckBridge(QObject):
         clipboard: Any = QGuiApplication.clipboard()
         if clipboard is None:
             return False
+        result = self._download.selected
+        if result and result.release_url == target and result.asset and result.direct_link_verified:
+            target = result.asset.url
+            self._copy_status = f"已复制官方固定版本下载地址：{target}"
+        else:
+            self._copy_status = f"已复制官方发布页地址：{target}"
         clipboard.setText(target)
-        self._copy_status = f"已复制官方发布页地址：{target}"
         self.changed.emit()
         return True
+
+    def stop_download(self) -> None:
+        self._download.stopForSwitch()
 
     def pending(self) -> bool:
         return self._job is not None and not self._job.done()
@@ -206,4 +231,5 @@ class UpdateCheckBridge(QObject):
     @Slot()
     def close(self) -> None:
         self._closed = True
+        self._download.close()
         self._timer.stop()

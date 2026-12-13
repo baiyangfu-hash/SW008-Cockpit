@@ -122,7 +122,8 @@ ApplicationWindow {
                 ToolTip.text: "仅只读查询官方 GitHub Release 最新正式版，不自动下载或覆盖本机程序。"
                 onClicked: {
                     updateCheckDialog.open()
-                    updateCheckBridge.checkForUpdates()
+                    if (!root.downloader || root.downloadInfo.stage === "idle")
+                        updateCheckBridge.checkForUpdates()
                 }
             }
         }
@@ -203,6 +204,48 @@ ApplicationWindow {
         root.refreshSnapshot()
     }
 
+    readonly property var downloader: typeof updateCheckBridge !== "undefined" ? updateCheckBridge.download : null
+    readonly property var downloadInfo: downloader ? downloader.info : ({stage: "idle"})
+    NativeDialogs.FolderDialog {
+        id: downloadFolder
+        objectName: "updateDownloadFolder"
+        title: "选择保存更新包的目录"
+        onAccepted: confirmDownload.open()
+    }
+    Dialog {
+        id: confirmDownload
+        objectName: "confirmDownload"
+        modal: true
+        anchors.centerIn: parent
+        width: 470
+        title: "确认下载到本地"
+        contentItem: Label {
+            text: "将保存 SW008-Cockpit-Windows-x64.zip 至\n" + downloadFolder.selectedFolder +
+                  "\n不会覆盖同名文件或自动安装。"
+            textFormat: Text.PlainText
+            wrapMode: Text.WrapAnywhere
+        }
+        footer: DialogButtonBox {
+            Button { text: "返回"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            Button { text: "确认下载"; objectName: "confirmDownloadButton"; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+        }
+        onAccepted: root.downloader.start(downloadFolder.selectedFolder)
+    }
+    Dialog {
+        id: cancelDownload
+        width: 410
+        objectName: "cancelDownload"
+        title: "取消下载"
+        modal: true
+        anchors.centerIn: parent
+        contentItem: Label { text: "停止下载并清理本次任务的临时文件？" }
+        footer: DialogButtonBox {
+            Button { text: "返回"; DialogButtonBox.buttonRole: DialogButtonBox.RejectRole }
+            Button { text: "确认取消"; objectName: "confirmCancelButton"; DialogButtonBox.buttonRole: DialogButtonBox.AcceptRole }
+        }
+        onAccepted: root.downloader.cancel()
+    }
+
     Dialog {
         id: updateCheckDialog
         objectName: "updateCheckDialog"
@@ -210,99 +253,162 @@ ApplicationWindow {
         closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
         anchors.centerIn: parent
         width: Math.min(root.width - 80, 560)
-        title: "检查更新（只读）"
+        title: "检查更新"
+        height: Math.min(root.height - 40, updateContent.implicitHeight + 150)
 
-        contentItem: ColumnLayout {
-            spacing: Theme.spacingSm
-            Label {
-                objectName: "updateCheckVersion"
-                text: typeof updateCheckBridge === "undefined"
-                    ? ""
-                    : ("当前版本：v" + updateCheckBridge.currentVersion
-                       + (updateCheckBridge.latestVersion ? "    官方最新：v" + updateCheckBridge.latestVersion : ""))
-                textFormat: Text.PlainText
-                font.bold: true
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckStatus"
-                text: typeof updateCheckBridge !== "undefined" ? updateCheckBridge.message : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckSha256"
-                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.zipSha256
-                text: visible ? "便携包 SHA-256（SW008-Cockpit-Windows-x64.zip）：" + updateCheckBridge.zipSha256 : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckNotes"
-                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.notesSummary
-                text: visible ? "发布说明摘要：\n" + updateCheckBridge.notesSummary : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WordWrap
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckTargetUrl"
-                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.actionUrl
-                text: visible ? "官方发布页地址：" + updateCheckBridge.actionUrl : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckCopyStatus"
-                visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.copyStatus
-                text: visible ? updateCheckBridge.copyStatus : ""
-                textFormat: Text.PlainText
-                wrapMode: Text.WrapAnywhere
-                Layout.fillWidth: true
-            }
-            Label {
-                objectName: "updateCheckBoundaryNotice"
-                text: "安全边界：仅只读核对官方 Release，绝不静默下载或原地覆盖当前程序目录。升级时请从官方发布页下载后解压到新目录，保留旧包以便必要时切回。"
-                textFormat: Text.PlainText
-                wrapMode: Text.WordWrap
-                opacity: 0.78
-                Layout.fillWidth: true
+        contentItem: ScrollView {
+            clip: true
+            contentWidth: availableWidth
+            ColumnLayout {
+                id: updateContent
+                width: parent.width
+                spacing: Theme.spacingSm
+                Label {
+                    objectName: "updateCheckVersion"
+                    text: typeof updateCheckBridge === "undefined"
+                        ? ""
+                        : ("当前版本：v" + updateCheckBridge.currentVersion
+                           + (updateCheckBridge.latestVersion ? "    官方最新：v" + updateCheckBridge.latestVersion : ""))
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckStatus"
+                    text: typeof updateCheckBridge !== "undefined" ? updateCheckBridge.message : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckSha256"
+                    visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.zipSha256
+                    text: visible ? "便携包 SHA-256（SW008-Cockpit-Windows-x64.zip）：" + updateCheckBridge.zipSha256 : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckNotes"
+                    visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.notesSummary
+                    text: visible ? "发布说明摘要：\n" + updateCheckBridge.notesSummary : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckTargetUrl"
+                    visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.actionUrl
+                    text: visible ? "官方发布页地址：" + updateCheckBridge.actionUrl : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckCopyStatus"
+                    visible: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.copyStatus
+                    text: visible ? updateCheckBridge.copyStatus : ""
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                    Layout.fillWidth: true
+                }
+                Label {
+                    objectName: "updateCheckBoundaryNotice"
+                    text: "选目录并确认后才下载。不覆盖、不安装。通过浏览器手动下载的包需自行校验。"
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WordWrap
+                    opacity: 0.78
+                    Layout.fillWidth: true
+                }
             }
         }
-        footer: RowLayout {
-            Button {
-                objectName: "recheckUpdateButton"
-                text: "重新检查"
-                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
-                onClicked: updateCheckBridge.checkForUpdates()
+        footer: ColumnLayout {
+            spacing: Theme.spacingSm
+            Label {
+                objectName: "downloadStatus"
+                Layout.fillWidth: true
+                Layout.maximumHeight: 88
+                Layout.leftMargin: 12
+                Layout.rightMargin: 12
+                text: root.downloadInfo.text || ""
+                visible: !!text
+                textFormat: Text.PlainText
+                wrapMode: Text.WrapAnywhere
+                elide: Text.ElideMiddle
             }
-            Button {
-                objectName: "copyReleaseUrlButton"
-                text: "复制地址"
-                Accessible.name: "复制官方发布页地址"
-                visible: typeof updateCheckBridge !== "undefined"
-                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
-                onClicked: updateCheckBridge.copyOfficialReleasesUrl()
+            ProgressBar {
+                objectName: "downloadProgress"
+                visible: root.downloadInfo.stage === "transfer"
+                value: Math.max(0, root.downloadInfo.fraction || 0)
+                Layout.fillWidth: true
             }
-            Item { Layout.fillWidth: true }
-            Button {
-                objectName: "openReleasePageButton"
-                text: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.releaseUrl
-                    ? "打开官方发布页"
-                    : "打开官方 Releases 页"
-                Accessible.name: text
-                visible: typeof updateCheckBridge !== "undefined"
-                enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
-                onClicked: updateCheckBridge.openReleasePage()
+            RowLayout {
+                Layout.fillWidth: true
+                visible: root.downloader && root.downloader.available
+                Button {
+                    objectName: "downloadLocalButton"
+                    visible: root.downloader && !root.downloader.retained
+                    text: "下载到本地…"
+                    onClicked: downloadFolder.open()
+                }
+                Button {
+                    objectName: "pauseDownloadButton"
+                    visible: ["metadata", "transfer", "verifying"].indexOf(root.downloadInfo.stage) >= 0
+                    text: "暂停"
+                    onClicked: root.downloader.pause()
+                }
+                Button {
+                    objectName: "resumeDownloadButton"
+                    visible: ["paused", "restart"].indexOf(root.downloadInfo.stage) >= 0
+                    text: root.downloadInfo.stage === "paused" ? "继续下载" : "重新开始"
+                    onClicked: root.downloader.continueTask()
+                }
+                Button {
+                    objectName: "cancelDownloadButton"
+                    visible: root.downloader && root.downloader.retained && root.downloadInfo.stage !== "cancelling"
+                    text: "取消下载"
+                    onClicked: cancelDownload.open()
+                }
+                Label {
+                    Layout.fillWidth: true
+                    text: "关闭弹窗继续下载。退出或切换工程暂停，重启不自动续传。"
+                    wrapMode: Text.WordWrap
+                    opacity: 0.78
+                }
             }
-            Button {
-                objectName: "closeUpdateDialogButton"
-                text: "关闭"
-                onClicked: updateCheckDialog.close()
+            RowLayout {
+                Layout.fillWidth: true
+                Button {
+                    objectName: "recheckUpdateButton"
+                    text: "重新检查"
+                    enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking && !root.downloader.retained
+                    onClicked: updateCheckBridge.checkForUpdates()
+                }
+                Button {
+                    objectName: "copyReleaseUrlButton"
+                    text: "复制地址"
+                    Accessible.name: "复制地址"
+                    visible: typeof updateCheckBridge !== "undefined"
+                    enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                    onClicked: updateCheckBridge.copyOfficialReleasesUrl()
+                }
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "openReleasePageButton"
+                    text: typeof updateCheckBridge !== "undefined" && !!updateCheckBridge.releaseUrl
+                        ? "打开官方发布页"
+                        : "打开官方 Releases 页"
+                    Accessible.name: text
+                    visible: typeof updateCheckBridge !== "undefined"
+                    enabled: typeof updateCheckBridge !== "undefined" && !updateCheckBridge.checking
+                    onClicked: updateCheckBridge.openReleasePage()
+                }
+                Button {
+                    objectName: "closeUpdateDialogButton"
+                    text: "关闭"
+                    onClicked: updateCheckDialog.close()
+                }
             }
         }
     }
@@ -561,6 +667,10 @@ ApplicationWindow {
 
     Views.BossCockpitView {
         id: cockpitView
+        onSwitchingProject: {
+            if (root.downloader)
+                root.downloader.stopForSwitch()
+        }
         anchors.fill: parent
         cards: root.snapshot.projects || []
         activities: root.snapshot.activities || []

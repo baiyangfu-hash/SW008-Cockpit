@@ -2750,27 +2750,35 @@ class ContinuityStore:
         except (TypeError, ValueError) as error:
             raise ContinuityStoreError("Work 目标状态非法") from error
         with self._transaction() as conn:
-            existing = self._event_by_key(conn, idempotency_key)
-            if existing is not None:
-                if self._work_transition_from_event(existing) != (
-                    work_id,
-                    destination,
-                    authorization_ref,
-                ):
-                    raise ContinuityStoreError("idempotency_key 已绑定不同 Work 状态迁移")
-                return self._get_work(conn, work_id)
-            if destination in {WorkState.VERIFYING, WorkState.ACCEPTED, WorkState.CLOSED}:
-                self._refuse_while_closure_prepared(conn, "work_id", work_id, "Work")
-            cursor = conn.execute(
-                """UPDATE work_items SET state=?, authorization_ref=?, version=version+1,
-                updated_at=? WHERE work_id=? AND version=?""",
-                (destination.value, authorization_ref, now, work_id, expected_version),
+            return self._transition_work_in_tx(
+                conn, work_id, expected_version, destination, authorization_ref, idempotency_key, now,
             )
-            if cursor.rowcount != 1:
-                raise ContinuityStoreError("Work 不存在或版本冲突")
-            payload = {"state": destination.value, "authorization_ref": authorization_ref}
-            self._append_event(conn, work_id, "WORK_TRANSITIONED", payload, idempotency_key, now)
+
+    def _transition_work_in_tx(
+        self, conn: sqlite3.Connection, work_id: str, expected_version: int, destination: WorkState,
+        authorization_ref: str, idempotency_key: str, now: str,
+    ) -> WorkItem:
+        existing = self._event_by_key(conn, idempotency_key)
+        if existing is not None:
+            if self._work_transition_from_event(existing) != (
+                work_id,
+                destination,
+                authorization_ref,
+            ):
+                raise ContinuityStoreError("idempotency_key 已绑定不同 Work 状态迁移")
             return self._get_work(conn, work_id)
+        if destination in {WorkState.VERIFYING, WorkState.ACCEPTED, WorkState.CLOSED}:
+            self._refuse_while_closure_prepared(conn, "work_id", work_id, "Work")
+        cursor = conn.execute(
+            """UPDATE work_items SET state=?, authorization_ref=?, version=version+1,
+            updated_at=? WHERE work_id=? AND version=?""",
+            (destination.value, authorization_ref, now, work_id, expected_version),
+        )
+        if cursor.rowcount != 1:
+            raise ContinuityStoreError("Work 不存在或版本冲突")
+        payload = {"state": destination.value, "authorization_ref": authorization_ref}
+        self._append_event(conn, work_id, "WORK_TRANSITIONED", payload, idempotency_key, now)
+        return self._get_work(conn, work_id)
 
     def work_adjudication_evidence(self, work_id: str) -> WorkAdjudicationEvidence:
         """Read the exact adjudication facts of one Work without opening a write transaction."""
