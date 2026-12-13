@@ -173,9 +173,8 @@ internal static class TrialDesktop
             throw new Exception("Picker is outside the foreground cockpit");
     }
 
-    static void OpenPicker(AutomationElement stack, uint pid)
+    static void MovePickerPointer(Point point, uint pid)
     {
-        var point = VisibleCenter(stack);
         RequirePickerTarget(point, pid);
         // Absolute mouse coordinates use the full virtual desktop.
         var mouse = new Input();
@@ -185,7 +184,12 @@ internal static class TrialDesktop
         SendDesktopInput(mouse);
         Thread.Sleep(60);
         RequirePickerTarget(point, pid);
-        mouse = new Input();
+    }
+
+    static void OpenPicker(AutomationElement stack, uint pid)
+    {
+        MovePickerPointer(VisibleCenter(stack), pid);
+        var mouse = new Input();
         mouse.data.mouse.flags = 2; // LEFTDOWN
         SendDesktopInput(mouse);
         mouse.data.mouse.flags = 4; // LEFTUP
@@ -349,27 +353,144 @@ internal static class TrialDesktop
         Click((IntPtr)dialog.Current.NativeWindowHandle, control);
     }
 
+    // The launcher appends to the isolated profile's log. Report the first observation,
+    // never its contents. A Windows exception and process exit are separate observations.
+    static bool sawRpc;
+    static void CheckStartup(string phase)
+    {
+        if (sawRpc) return;
+        var path = Path.Combine(Environment.GetEnvironmentVariable("LOCALAPPDATA"), "auto-pm", "launcher", "startup.log");
+        try
+        {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            using (var reader = new StreamReader(stream))
+            {
+                string line;
+                while ((line = reader.ReadLine()) != null)
+                    if (line.IndexOf("Windows fatal exception: code 0x8001010d", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        sawRpc = true;
+                        Console.Error.WriteLine("Desktop 0x8001010d firstObserved={0}", phase);
+                        return;
+                    }
+            }
+        }
+        catch (IOException) { Console.Error.WriteLine("Desktop startup=unreadable phase={0}", phase); }
+        catch (UnauthorizedAccessException) { Console.Error.WriteLine("Desktop startup=denied phase={0}", phase); }
+    }
+
+    [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+
+    // Qt's list consumes real viewport input. A successful PostMessage to the dialog
+    // does not establish that the pointer reached the row.
+    static void RegisteredClick(AutomationElement dialog, AutomationElement target, AutomationElement clip)
+    {
+        var hwnd = (IntPtr)dialog.Current.NativeWindowHandle;
+        var pid = (uint)dialog.Current.ProcessId;
+        var area = target.Current.BoundingRectangle;
+        area.Intersect(clip.Current.BoundingRectangle);
+        if (area.IsEmpty || area.Width < 1 || area.Height < 1 || clip.Current.ProcessId != pid ||
+            target.Current.ProcessId != pid ||
+            target.Current.IsOffscreen || !target.Current.IsEnabled || GetForegroundWindow() != hwnd)
+            throw new Exception("Target unavailable");
+        var point = new Point((int)(area.X + area.Width / 2), (int)(area.Y + area.Height / 2));
+        MovePickerPointer(point, pid);
+        var hit = AutomationElement.FromPoint(new System.Windows.Point(point.X, point.Y));
+        CheckStartup(stage + "-hit");
+        Point cursor;
+        if (hit == null || hit.Current.ProcessId != pid || !Automation.Compare(hit, target) ||
+            !target.Current.IsEnabled || !GetCursorPos(out cursor) || cursor != point ||
+            GetForegroundWindow() != hwnd || GetAncestor(WindowFromPoint(point), 2) != hwnd)
+            throw new Exception("Target changed");
+        RequirePickerTarget(point, pid);
+        var down = new Input();
+        var up = new Input();
+        down.data.mouse.flags = 2;
+        up.data.mouse.flags = 4;
+        if (SendInput(2, new[] { down, up }, Marshal.SizeOf(typeof(Input))) != 2)
+            throw new Exception("Incomplete foreground input");
+    }
+
+    static AutomationElement RegisteredRow(AutomationElement list, string id)
+    {
+        return Elements(list).Single(e => e.Current.ControlType == ControlType.ListItem &&
+            !e.Current.IsOffscreen && e.Current.Name.Split('·').Last().Trim() == id);
+    }
+
+    static void EnterRegistered(AutomationElement dialog, string folder, string id)
+    {
+        int pid = dialog.Current.ProcessId;
+        input = "foreground-list";
+        stage = "registered-row";
+        var list = Named(dialog, "已登记工程");
+        var row = RegisteredRow(list, id);
+        CheckStartup("row-found");
+        RegisteredClick(dialog, row, list);
+        stage = "registered-identity";
+        CheckStartup("row-sent");
+        const int timeoutMs = 12000;
+        var clock = Stopwatch.StartNew();
+        string last = null;
+        do
+        {
+            // No nested Named/Dialog waits, no second click. Re-read the same picker.
+            var controls = Elements(dialog);
+            var field = controls.Single(e => e.Current.ControlType == ControlType.Edit && e.Current.Name == "工程目录");
+            var enter = controls.Single(e => e.Current.ControlType == ControlType.Button && e.Current.Name == "进入工程");
+            list = controls.Single(e => e.Current.Name == "已登记工程");
+            row = RegisteredRow(list, id);
+            if (row.Current.ProcessId != pid || field.Current.ProcessId != pid || enter.Current.ProcessId != pid)
+                throw new Exception("Changed owner");
+            object pattern;
+            string selected = row.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pattern)
+                ? (((SelectionItemPattern)pattern).Current.IsSelected ? "yes" : "no") : "unavailable";
+            var labels = controls.Where(e => e.Current.ControlType == ControlType.Text && e.Current.ProcessId == pid && !e.Current.IsOffscreen)
+                .Select(e => e.Current.Name.Replace("\r", "")).ToArray();
+            var previews = labels.Where(s => s.StartsWith("已选 · ", StringComparison.Ordinal)).ToArray();
+            string preview = previews.Length == 0 ? "pending" :
+                previews.Length == 1 && previews[0].EndsWith("\n" + id, StringComparison.Ordinal) ? "yes" : "wrong";
+            string reason = labels.Contains("交接存在冲突，请先核对原记录。") ? "conflict" :
+                labels.Contains("原工程身份或账本未核验，请重新核对。") ? "unverified" : "none";
+            string directory = "unavailable";
+            if (field.TryGetCurrentPattern(ValuePattern.Pattern, out pattern))
+            {
+                var value = ((ValuePattern)pattern).Current.Value;
+                directory = String.IsNullOrEmpty(value) ? "empty" : value == folder ? "yes" :
+                    String.Equals(value.Replace('/', '\\'), folder.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase)
+                    ? "format-mismatch" : "mismatch";
+            }
+            bool enabled = enter.Current.IsEnabled;
+            CheckStartup("readback");
+            var state = String.Format("selected={0} previewId={1} directory={2} enabled={3} reason={4}",
+                selected, preview, directory, enabled, reason);
+            if (state != last) Console.Error.WriteLine("Desktop readback ms={0} {1}", clock.ElapsedMilliseconds, state);
+            last = state;
+            if (reason != "none" || preview == "wrong" || clock.ElapsedMilliseconds >= timeoutMs) break;
+            if (selected == "yes" && preview == "yes" && directory == "yes" && enabled)
+            {
+                stage = "registered-enter";
+                input = "foreground-enter";
+                RegisteredClick(dialog, enter, dialog);
+                CheckStartup("enter-sent");
+                Trace(pid);
+                return;
+            }
+            Thread.Sleep(100);
+        } while (clock.ElapsedMilliseconds < timeoutMs);
+        throw new Exception("Registered identity not confirmed");
+    }
+
     static void SelectClone(int pid, string folder, string registeredId)
     {
         var dialog = Owned(pid, "工程中心");
-        var field = Named(dialog, ControlType.Edit, "工程目录");
-        var enter = Named(dialog, ControlType.Button, "进入工程");
         if (registeredId != null)
         {
-            stage = "registered-row";
-            input = "list-click";
-            var list = Named(dialog, "已登记工程");
-            var row = Elements(list).Single(e => e.Current.ControlType == ControlType.ListItem &&
-                !e.Current.IsOffscreen && e.Current.Name.Split('·').Last().Trim() == registeredId);
-            ClickOwned(dialog, row);
-            stage = "registered-identity";
-            if (ValueMatches(field, folder) != "yes" || !enter.Current.IsEnabled)
-                throw new Exception("Registered directory or state mismatch");
-            Trace(pid);
-            ClickOwned(dialog, enter);
+            CheckStartup("attached");
+            EnterRegistered(dialog, folder, registeredId);
             return;
         }
-
+        var field = Named(dialog, ControlType.Edit, "工程目录");
+        var enter = Named(dialog, ControlType.Button, "进入工程");
         stage = "new-directory";
         if (ValueMatches(field, "") != "yes") throw new Exception("Expected a clean profile");
         input = "posted-chars";
@@ -467,7 +588,9 @@ internal static class TrialDesktop
             SetProcessDPIAware();
             IntPtr window = Process.GetProcessById(int.Parse(args[0])).MainWindowHandle;
             if (window == IntPtr.Zero) throw new Exception("Missing native GUI handle");
-            var root = AutomationElement.FromHandle(window);
+            bool registered = args[1] == "enter-registered";
+            if (registered) CheckStartup("before-uia");
+            var root = registered ? null : AutomationElement.FromHandle(window);
             SetForegroundWindow(window);
             if (args[1] == "enter-registered" || args[1] == "first-takeover")
             {
@@ -610,6 +733,12 @@ internal static class TrialDesktop
             if (args.Length > 1 && (args[1] == "enter-registered" || args[1] == "first-takeover" ||
                 args[1] == "verify-report" || args[1] == "invalid-project"))
             {
+                if (args[1] == "enter-registered")
+                {
+                    CheckStartup(stage);
+                    if (error.HResult == unchecked((int)0x8001010d))
+                        Console.Error.WriteLine("Desktop client 0x8001010d phase={0}", stage);
+                }
                 Trace(int.Parse(args[0]));
                 Console.Error.WriteLine("Desktop failure: " + error.GetType().Name);
             }
