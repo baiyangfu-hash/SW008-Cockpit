@@ -183,10 +183,10 @@ class Candidate:
         prev_commit, _, prev_version, _ = self.previous
         channel = "预发布试用版，正式版下载入口仍指向之前的稳定版本。" if "-rc." in self.tag else "正式稳定版。"
         return (f"{channel}\n\n" + self.notes + "\n\n" + f"本版已在干净 Windows x64 上，用合成工程验证从 {prev_version} 升级到 {product_version(self.tag)}。"
-                "验收包括打开原工程、续办既有任务、工作空间隔离及切回旧程序后的记录回读。\n\n"
+                "验收包括打开原工程、续办既有任务和工作空间隔离。"
+                "旧版回读记录仅在合成工程中验证，不构成业务回退承诺。实际操作以本版「回退范围」为准。\n\n"
                 f"需要升级时，下载 `{ZIP_NAME}`，与 `{CHECKSUM_NAME}` 核对校验值，完整解压到新目录。"
-                "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留旧程序目录和个人账本。"
-                "如需切回，关闭新程序后，从旧目录打开同一工作空间。也可继续使用现版，稍后再升级。\n\n"
+                "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留原程序目录和个人账本以备核查。\n\n"
                 f"[版本改动](https://github.com/{repo}/compare/{prev_commit}...{self.commit}) · "
                 f"[Windows 验收记录](https://github.com/{repo}/actions/runs/{self.run_id})\n\n"
                 f"产品提交 `{self.commit}`\n\n"
