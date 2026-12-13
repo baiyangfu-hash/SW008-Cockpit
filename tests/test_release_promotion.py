@@ -9,10 +9,9 @@ import json
 import sys
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
 from pathlib import Path
-
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("promotion", Path(__file__).resolve().parents[1] / "scripts/promote_release.py")
 promotion = importlib.util.module_from_spec(spec)
@@ -159,6 +158,25 @@ class TestPromotion(unittest.TestCase):
         for mode in ("verify", "prepare-draft", "publish-reviewed"):
             self.assertIn("Already published", promotion.promote(repo, candidate, mode))
         self.assertEqual(len(repo.mutations), len(writes) + 1)
+
+    def test_readback_evidence_respects_version_specific_rollback_scope(self):
+        for tag in (TAG, TAG + "-rc.1"):
+            with self.subTest(tag=tag):
+                repo = Repo()
+                candidate = self.candidate(repo, tag)
+                promotion.promote(repo, candidate, "prepare-draft")
+                body = repo.releases[7]["body"]
+                self.assertEqual(body.count(repo.notes.strip()), 1)
+                footer = body.split(repo.notes.strip(), 1)[1]
+                self.assertIn("旧版回读记录仅在合成工程中验证，不构成业务回退承诺", footer)
+                self.assertIn("以本版「回退范围」为准", footer)
+                self.assertNotIn("从旧目录打开同一工作空间", footer)
+                repo.releases[7]["body"] = body.replace("不构成业务回退承诺", "可回退")
+                writes = repo.mutations.copy()
+                for mode in ("verify", "prepare-draft", "publish-reviewed"):
+                    with self.assertRaisesRegex(promotion.Refused, "does not match"):
+                        promotion.promote(repo, candidate, mode)
+                self.assertEqual(repo.mutations, writes)
 
     def test_prerelease_and_stable_have_distinct_tags_and_unchanged_bytes(self):
         repo = Repo()

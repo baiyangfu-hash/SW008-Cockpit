@@ -18,7 +18,9 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from email.parser import BytesParser
+from http.client import HTTPResponse
 from pathlib import Path
+from typing import Any, BinaryIO, Literal, cast, overload
 
 ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
 CHECKSUM_NAME = "SHA256SUMS.txt"
@@ -37,16 +39,20 @@ COMMIT = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 
 
-class Refused(Exception):
+class RefusedError(Exception):
     """A release identity, source, or acceptance check failed."""
 
 
-def require(condition, message):
+Refused = RefusedError
+JsonObject = dict[str, Any]
+
+
+def require(condition: object, message: str) -> None:
     if not condition:
         raise Refused(message)
 
 
-def sha256(path):
+def sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
@@ -54,12 +60,25 @@ def sha256(path):
 class GitHub:
     """Repository REST API. The bearer token is never forwarded on storage redirects."""
 
-    def __init__(self, repo, token):
+    def __init__(self, repo: str, token: str) -> None:
         require(bool(re.fullmatch(r"[\w.-]+/[\w.-]+", repo)), "Invalid repository name")
         self.repo = repo
         self.token = token
 
-    def open(self, path, *, method="GET", body=None, headers=None, upload=False):
+    @overload
+    def open(self, path: str, *, method: Literal["GET"] = "GET") -> HTTPResponse | None: ...
+
+    @overload
+    def open(
+        self, path: str, *, method: Literal["POST", "PATCH", "DELETE"],
+        body: bytes | BinaryIO | None = None, headers: dict[str, str] | None = None,
+        upload: bool = False,
+    ) -> HTTPResponse: ...
+
+    def open(
+        self, path: str, *, method: str = "GET", body: bytes | BinaryIO | None = None,
+        headers: dict[str, str] | None = None, upload: bool = False,
+    ) -> HTTPResponse | None:
         host = "uploads.github.com" if upload else "api.github.com"
         req = urllib.request.Request(f"https://{host}/repos/{self.repo}" + ("/" + path if path else ""), method=method, data=body)
         req.add_unredirected_header("Authorization", f"Bearer {self.token}")
@@ -68,7 +87,7 @@ class GitHub:
         for key, value in (headers or {}).items():
             req.add_header(key, value)
         try:
-            return urllib.request.urlopen(req, timeout=120)
+            return cast(HTTPResponse, urllib.request.urlopen(req, timeout=120))
         except urllib.error.HTTPError as exc:
             # Return genuine absence only; permission, rate and network errors must block.
             if method == "GET" and exc.code == 404:
@@ -76,7 +95,7 @@ class GitHub:
                 return None
             raise Refused(f"GitHub refused {method} {path}: HTTP {exc.code}") from exc
 
-    def get(self, path, *, optional=False):
+    def get(self, path: str, *, optional: bool = False) -> Any:
         response = self.open(path)
         if response is None:
             require(optional, f"GitHub resource missing: {path}")
@@ -84,8 +103,8 @@ class GitHub:
         with response:
             return json.load(response)
 
-    def all(self, path, key=None):
-        rows = []
+    def all(self, path: str, key: str | None = None) -> list[JsonObject]:
+        rows: list[JsonObject] = []
         for page in range(1, 1001):
             data = self.get(f"{path}?per_page=100&page={page}")
             batch = data[key] if key else data
@@ -94,31 +113,32 @@ class GitHub:
                 return rows
         raise Refused(f"Unexpectedly large paginated result: {path}")
 
-    def change(self, method, path, data):
+    def change(self, method: Literal["POST", "PATCH"], path: str, data: JsonObject) -> JsonObject:
         with self.open(path, method=method, body=json.dumps(data).encode(), headers={"Content-Type": "application/json"}) as response:
-            return json.load(response)
+            return cast(JsonObject, json.load(response))
 
-    def download(self, artifact_id, path):
+    def download(self, artifact_id: int, path: Path) -> None:
         response = self.open(f"actions/artifacts/{artifact_id}/zip")
         require(response is not None, f"Artifact {artifact_id} is unavailable")
+        response = cast(HTTPResponse, response)
         with response, path.open("xb") as target:
             shutil.copyfileobj(response, target, 1024 * 1024)
 
-    def delete_empty_upload(self, asset_id):
+    def delete_empty_upload(self, asset_id: int) -> None:
         with self.open(f"releases/assets/{asset_id}", method="DELETE") as response:
             require(response.status == 204, "GitHub did not confirm removal of the empty upload placeholder")
 
-    def upload(self, release_id, path):
+    def upload(self, release_id: int, path: Path) -> JsonObject:
         endpoint = f"releases/{release_id}/assets?" + urllib.parse.urlencode({"name": path.name})
         mime = "application/zip" if path.name == ZIP_NAME else "text/plain"
         with path.open("rb") as source, self.open(
             endpoint, method="POST", body=source, upload=True,
             headers={"Content-Length": str(path.stat().st_size), "Content-Type": mime},
         ) as response:
-            return json.load(response)
+            return cast(JsonObject, json.load(response))
 
 
-def product_version(tag):
+def product_version(tag: str) -> str:
     version, separator, rc = tag.removeprefix("v").partition("-rc.")
     require(tag.startswith("v") and VERSION.fullmatch(version)
             and (not separator or re.fullmatch(r"[1-9][0-9]*", rc)),
@@ -126,13 +146,13 @@ def product_version(tag):
     return version
 
 
-def input_identity(tag, commit, run_id):
+def input_identity(tag: str, commit: str, run_id: int | str) -> None:
     product_version(tag)
     require(COMMIT.fullmatch(commit), "Expected full lower-case candidate commit SHA")
     require(re.fullmatch(r"[1-9][0-9]*", str(run_id)), "Expected a positive Actions run ID")
 
 
-def source_artifact(api, tag, commit, run_id, branch):
+def source_artifact(api: GitHub, tag: str, commit: str, run_id: int | str, branch: str) -> JsonObject:
     qbranch = urllib.parse.quote(branch, safe="")
     comparison = api.get(f"compare/{commit}...{qbranch}?per_page=1")
     require(comparison["status"] in {"ahead", "identical"} and comparison["merge_base_commit"]["sha"] == commit,
@@ -154,7 +174,7 @@ def source_artifact(api, tag, commit, run_id, branch):
     name = f"SW008-Cockpit-Windows-x64-{commit}-{attempt}"
     found = [a for a in api.all(f"actions/runs/{run_id}/artifacts", "artifacts") if a["name"] == name]
     require(len(found) == 1, "Expected exactly one matching Windows delivery artifact")
-    artifact = api.get(f"actions/artifacts/{found[0]['id']}")
+    artifact: JsonObject = api.get(f"actions/artifacts/{found[0]['id']}")
     require(artifact["id"] == found[0]["id"] and artifact["name"] == name and not artifact["expired"]
             and artifact["workflow_run"]["id"] == int(run_id) and artifact["workflow_run"]["head_sha"] == commit
             and re.fullmatch(r"sha256:[a-f0-9]{64}", artifact.get("digest") or ""),
@@ -162,10 +182,10 @@ def source_artifact(api, tag, commit, run_id, branch):
     return artifact
 
 
-def small_json(archive, name):
+def small_json(archive: zipfile.ZipFile, name: str) -> JsonObject:
     info = archive.getinfo(name)
     require(info.file_size <= 1024 * 1024, f"Oversized release record: {name}")
-    return json.loads(archive.read(info).decode("utf-8-sig"))
+    return cast(JsonObject, json.loads(archive.read(info).decode("utf-8-sig")))
 
 
 @dataclass
@@ -175,29 +195,29 @@ class Candidate:
     run_id: int
     artifact_id: int
     archive_digest: str
-    previous: tuple[str, str, str, dict]
+    previous: tuple[str, str, str, JsonObject]
     assets: dict[str, Path]
     notes: str
 
-    def identity(self, repo):
+    def identity(self, repo: str) -> str:
         prev_commit, _, prev_version, _ = self.previous
         channel = "预发布试用版，正式版下载入口仍指向之前的稳定版本。" if "-rc." in self.tag else "正式稳定版。"
         return (f"{channel}\n\n" + self.notes + "\n\n" + f"本版已在干净 Windows x64 上，用合成工程验证从 {prev_version} 升级到 {product_version(self.tag)}。"
-                "验收包括打开原工程、续办既有任务、工作空间隔离及切回旧程序后的记录回读。\n\n"
+                "验收包括打开原工程、续办既有任务和工作空间隔离。"
+                "旧版回读记录仅在合成工程中验证，不构成业务回退承诺。实际操作以本版「回退范围」为准。\n\n"
                 f"需要升级时，下载 `{ZIP_NAME}`，与 `{CHECKSUM_NAME}` 核对校验值，完整解压到新目录。"
-                "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留旧程序目录和个人账本。"
-                "如需切回，关闭新程序后，从旧目录打开同一工作空间。也可继续使用现版，稍后再升级。\n\n"
+                "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留原程序目录和个人账本以备核查。\n\n"
                 f"[版本改动](https://github.com/{repo}/compare/{prev_commit}...{self.commit}) · "
                 f"[Windows 验收记录](https://github.com/{repo}/actions/runs/{self.run_id})\n\n"
                 f"产品提交 `{self.commit}`\n\n"
                 f"Actions 工件 `{self.artifact_id}`，SHA-256 `{self.archive_digest}`\n\n"
                 f"Windows ZIP SHA-256 `{self.archive_digest_for_zip}`")
     @property
-    def archive_digest_for_zip(self):
+    def archive_digest_for_zip(self) -> str:
         return self.assets[CHECKSUM_NAME].read_text(encoding="ascii").split()[0]
 
 
-def release_notes(api, tag, commit):
+def release_notes(api: GitHub, tag: str, commit: str) -> str:
     data = api.get(f"contents/docs/release-notes/v{product_version(tag)}.md?ref={commit}")
     notes = base64.b64decode(data["content"]).decode("utf-8").strip()
     require(0 < len(notes) <= 16000, "Missing or oversized version-specific release notes")
@@ -207,7 +227,9 @@ def release_notes(api, tag, commit):
     return notes
 
 
-def prepare_candidate(api, tag, commit, run_id, artifact, directory):
+def prepare_candidate(
+    api: GitHub, tag: str, commit: str, run_id: int | str, artifact: JsonObject, directory: Path,
+) -> Candidate:
     notes = release_notes(api, tag, commit)
     outer = directory / "delivery.actions.zip"
     api.download(artifact["id"], outer)
@@ -256,20 +278,20 @@ def prepare_candidate(api, tag, commit, run_id, artifact, directory):
     return Candidate(tag, commit, int(run_id), artifact["id"], digest, previous, {p.name: p for p in (kit, checksums)}, notes)
 
 
-def tag_commit(api, tag):
+def tag_commit(api: GitHub, tag: str) -> str | None:
     ref = api.get("git/ref/tags/" + urllib.parse.quote(tag, safe=""), optional=True)
     if ref is None:
         return None
     obj = ref["object"]
     for _ in range(8):
         if obj["type"] == "commit":
-            return obj["sha"]
+            return cast(str, obj["sha"])
         require(obj["type"] == "tag", f"{tag} does not point to a commit")
         obj = api.get(f"git/tags/{obj['sha']}")["object"]
     raise Refused(f"Tag chain too deep: {tag}")
 
 
-def check_previous_release(api, candidate, releases):
+def check_previous_release(api: GitHub, candidate: Candidate, releases: list[JsonObject]) -> None:
     latest = api.get("releases/latest", optional=True)
     prev_commit, prev_hash, prev_ver, source = candidate.previous
     if latest is None:
@@ -289,15 +311,17 @@ def check_previous_release(api, candidate, releases):
             "Rehearsal baseline digest does not match the latest public Windows asset")
 
 
-def empty_actions_upload(asset):
+def empty_actions_upload(asset: JsonObject) -> bool:
     return (asset["state"] == "starter" and asset["size"] == 0 and not asset.get("digest")
             and asset.get("uploader", {}).get("login") == "github-actions[bot]")
 
 
-def inspect_assets(api, release, candidate):
+def inspect_assets(
+    api: GitHub, release: JsonObject, candidate: Candidate,
+) -> tuple[list[str], dict[str, int]]:
     """Missing files may be uploaded. Only an empty Actions-created starter on our draft may be reclaimed."""
-    existing = set()
-    starters = {}
+    existing: set[str] = set()
+    starters: dict[str, int] = {}
     for asset in api.all(f"releases/{release['id']}/assets"):
         name = asset["name"]
         require(name in candidate.assets and name not in existing, f"Unexpected release asset: {name}")
@@ -312,11 +336,11 @@ def inspect_assets(api, release, candidate):
     return sorted((candidate.assets.keys() - existing) | starters.keys()), starters
 
 
-def matches_release(release, desired):
+def matches_release(release: JsonObject, desired: JsonObject) -> bool:
     return all(release.get(k) == value for k, value in desired.items())
 
 
-def promote(api, candidate, mode):
+def promote(api: GitHub, candidate: Candidate, mode: str) -> str:
     require(mode in {"verify", "prepare-draft", "publish-reviewed"}, "Unknown release operation")
     tags_to_commit = tag_commit(api, candidate.tag)
     require(tags_to_commit in {None, candidate.commit}, "Existing tag belongs to a different commit")
@@ -356,6 +380,7 @@ def promote(api, candidate, mode):
         require(not inspect_assets(api, release, candidate)[0], "Draft asset upload is incomplete")
         return f"Ready for human review: {release['html_url']}"
     require(release is not None and release["draft"] and not missing, "Prepare and review the complete matching draft first")
+    release = cast(JsonObject, release)
     # Refresh immediately before publishing so a manually edited draft is not silently promoted.
     current = api.get(f"releases/{release['id']}")
     require(current["draft"] and matches_release(current, desired), "Draft changed after inspection")
@@ -369,7 +394,7 @@ def promote(api, candidate, mode):
     return f"Published and verified: {result['html_url']}"
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["verify", "prepare-draft", "publish-reviewed"])
     parser.add_argument("tag")
