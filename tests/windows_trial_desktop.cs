@@ -18,6 +18,8 @@ internal static class TrialDesktop
     [DllImport("user32.dll")] static extern bool ScreenToClient(IntPtr window, ref Point location);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", EntryPoint="PostMessageW", ExactSpelling=true)]
+    static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
@@ -496,9 +498,13 @@ internal static class TrialDesktop
         input = "posted-chars";
         ClickOwned(dialog, field);
         var handle = (IntPtr)dialog.Current.NativeWindowHandle;
-        foreach (char c in folder) Post(handle, 0x102, c, 1);
+        foreach (char c in folder)
+            if (!PostMessageW(handle, 0x102, (IntPtr)(int)c, (IntPtr)1))
+                throw new Exception("Posting directory input failed");
         var end = DateTime.UtcNow.AddSeconds(12);
         while (ValueMatches(field, folder) != "yes" && DateTime.UtcNow < end) Thread.Sleep(100);
+        if (!field.Current.HasKeyboardFocus || GetForegroundWindow() != handle)
+            throw new Exception("Directory focus not confirmed");
         if (ValueMatches(field, folder) != "yes" || enter.Current.IsEnabled)
             throw new Exception("New directory or state mismatch");
         ClickOwned(dialog, Named(dialog, ControlType.Button, "打开已有工程／接管…", "接管本地目录…"));
