@@ -3190,7 +3190,9 @@ def test_center_takeover_source_changes_require_preview(tmp_path: Path, isolated
 _GUI_CENTER_REPORT_SCRIPT = r"""
 import hashlib
 import json
+import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -3205,6 +3207,7 @@ if len(sys.argv) > 2:
 from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.project_center import center_projects
 from auto_pm.infrastructure.personal_workspace import personal_state_root, register_personal_workspace
+from auto_pm.infrastructure.studio_window import StudioWindowSession, window_session_alive
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.ui.cli.__main__ import cli
 from auto_pm.ui.personal_cockpit import PersonalCockpit
@@ -3219,9 +3222,52 @@ for folder, number in ((left, "SIM-101"), (right, "SIM-204")):
         f"project_id: {number}\nproject_name: 同名工程\nstack: python\n", encoding="utf-8")
     (folder / "app.py").write_text("# synthetic\n", encoding="utf-8")
 
+def lock_stamp(owner, path, root):
+    # A second handle cannot read the exclusively locked byte on Windows.
+    slot = root / ".auto-pm"
+    assert isinstance(owner, StudioWindowSession)
+    assert path == slot / "studio-windows" / (owner.token + ".lock")
+    assert not owner._handle.closed
+    held = os.fstat(owner._handle.fileno())
+    named = path.lstat()
+    assert held.st_ino and os.path.samestat(held, named)
+    assert stat.S_ISREG(named.st_mode) and named.st_nlink == held.st_nlink == 1
+    assert named.st_size == held.st_size == 1 and window_session_alive(slot, owner.token)
+    return (owner._handle, held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns, owner.token)
+
 def snapshot(*folders):
-    return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
-            for root in folders for p in root.rglob("*")}
+    owner = getattr(session.bridge, "_window_session", None)
+    result = {}
+    for root in folders:
+        category = "<root>"
+        try:
+            active = owner._path if owner and owner._path.is_relative_to(root) else None
+            if active is not None:
+                category = ".auto-pm/studio-windows/<active>"
+                stamp = lock_stamp(owner, active, root)
+            def walk_error(error):
+                raise error
+            for directory, dirs, files in os.walk(root, onerror=walk_error):
+                for name in dirs + files:
+                    p = Path(directory) / name
+                    rel = p.relative_to(root)
+                    category = "<other>"
+                    if rel.parts[0] in (".git", ".auto-pm"):
+                        category = rel.parts[0] + "/<entry>"
+                    if rel.parts[:2] == (".auto-pm", "studio-windows"):
+                        category = ".auto-pm/studio-windows/<entry>"
+                    if p == active:
+                        result[p] = stamp
+                    else:
+                        result[p] = None if stat.S_ISDIR(p.stat().st_mode) else hashlib.sha256(p.read_bytes()).digest()
+                category = "<directory>"
+            if active is not None:
+                category = ".auto-pm/studio-windows/<active>"
+                assert active in result and session.bridge._window_session is owner
+                assert stamp == lock_stamp(owner, active, root)
+        except OSError as error:
+            raise AssertionError(f"snapshot {category} errno={error.errno} winerror={getattr(error, 'winerror', None)}") from None
+    return result
 
 def button(dlg, key):
     return dlg.findChild(QPushButton, key)

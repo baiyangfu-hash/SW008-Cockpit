@@ -6,6 +6,7 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -58,32 +59,46 @@ os._exit(83)
 _WINDOW = """
 import json, os, sys
 from pathlib import Path
+def mark(stage):
+    with Path(sys.argv[5]).open("ab", buffering=0) as receipt:
+        receipt.write(stage.encode("ascii") + b"\\n")
+mark("boot")
 sys.path.insert(0, sys.argv[1])
 from PySide6.QtCore import QObject
 from PySide6.QtWidgets import QApplication
 from auto_pm.ui.personal_cockpit import PersonalCockpit
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 
+mark("imports_done")
 root, project_id, scenario = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
 pin = sys.stdin.readline().rstrip("\\n")
+mark("input_done")
 app = QApplication([])
+mark("app_ready")
 def open_window():
+    mark("construct")
     session = PersonalCockpit(root.parent / "unused demo", lambda: None)
+    mark("open_folder")
     session.open_folder(root)
+    mark("events")
     app.processEvents()
+    mark("events_done")
     window, = session.engine.rootObjects()
     assert window.findChild(QObject, "studioModeButton") is not None
     return session
 session = open_window()
+mark("studio_info")
 seen = [session.bridge.studioInfo()["mode"]]
 if scenario == "reopen":
     assert seen == ["PAUSED"], seen
     assert not session.bridge.setStudioMode(project_id, "resume", "")["success"]
     assert session.bridge.studioInfo()["mode"] == "PAUSED"
 if seen[0] == "PAUSED":
+    mark("resume")
     response = session.bridge.setStudioMode(project_id, "resume", pin)
     assert response["success"], response
 assert session.bridge.studioInfo()["mode"] == "ACTIVE"
+mark("active")
 if scenario == "close":
     other = open_window()
     assert other.bridge.studioInfo()["mode"] == "ACTIVE"
@@ -92,21 +107,61 @@ if scenario == "close":
     assert other.bridge.studioInfo()["mode"] == "ACTIVE"
     session = other
 if scenario == "crash":
+    mark("crash_flush")
     print(json.dumps(seen), flush=True)
+    mark("crash_exit")
     os._exit(83)
+mark("shutdown")
 session.engine.rootObjects()[0].close()
 assert shutdown_cockpit(session.engine, session.bridge)
+mark("shutdown_done")
 print(json.dumps(seen), flush=True)
 """
 
 
+def _reader_state(child, name):
+    # CPython on Windows uses a separate reader thread per pipe.
+    thread = getattr(child, name + "_thread", None)
+    if thread is None:
+        return "unknown"
+    return "waiting" if thread.is_alive() else "done"
+
+
+def _stages(receipt):
+    try:
+        lines = receipt.read_bytes().decode("ascii").splitlines()
+    except (OSError, UnicodeError):
+        return "unavailable"
+    return ",".join(s for s in lines if s.isidentifier() and f'mark("{s}")' in _WINDOW) or "none"
+
+
 def run_window(project, project_id, scenario, pin):
-    return subprocess.run(
-        [sys.executable, "-I", "-X", "utf8", "-c", _WINDOW, str(Path(auto_pm.__file__).resolve().parent.parent),
-         str(project), project_id, scenario],
-        input=pin + "\n", capture_output=True, encoding="utf-8", timeout=60,
-        env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
-    )
+    with tempfile.TemporaryDirectory() as temp:
+        receipt = Path(temp) / "stages"
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-X", "utf8", "-c", _WINDOW, str(Path(auto_pm.__file__).resolve().parent.parent),
+             str(project), project_id, scenario, str(receipt)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+        )
+        try:
+            out, _ = child.communicate(input=pin + "\n", timeout=60)
+        except subprocess.TimeoutExpired:
+            # Capture before killing. Do not wait again for possibly inherited pipes.
+            code = child.poll()
+            state = "alive" if code is None else f"exited({code})"
+            pipes = f"stdout={_reader_state(child, 'stdout')} stderr={_reader_state(child, 'stderr')}"
+            stages = _stages(receipt)
+            if code is None:
+                child.kill()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    state += "/kill_pending"
+            pytest.fail(f"{scenario} timeout=60 direct={state} {pipes} stages={stages}", pytrace=False)
+        summary = f"{scenario} direct={child.returncode} stages={_stages(receipt)}"
+        print(summary)
+        return subprocess.CompletedProcess([scenario], child.returncode, out if child.returncode == 0 else "", summary)
 
 
 @pytest.mark.parametrize("scenario", ["close", "crash"])
