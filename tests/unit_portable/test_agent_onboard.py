@@ -2669,13 +2669,38 @@ pid = "LOCAL-" + slot.name[:16].upper()
 other_id = "LOCAL-" + other.name[:16].upper()
 note = DailyTriageService(left).record(pid, "Synthetic A", request_id="REQ-SIM-101")
 
+def local_process(executable, command):
+    # Windows sends (None, list2cmdline(argv), cwd, env) to the Popen audit hook.
+    # Accept only a complete program token. Never look for "gh" in Git arguments.
+    import ntpath
+    import re
+
+    if executable is None:
+        if isinstance(command, (tuple, list)) and command:
+            executable = command[0]
+        elif isinstance(command, str):
+            match = re.match(r'(?:"([^"\x00\r\n]+)"|([^"\s\x00]+))(?=[ \t]|\Z)', command)
+            if match:
+                executable = match[1] or match[2]
+    if not isinstance(executable, (str, bytes, os.PathLike)):
+        return False
+    path = os.fsdecode(executable)
+    return ntpath.basename(path).casefold() in ("git", "git.exe") or path == "/usr/bin/stat"
+
 outbound = []
 def guard(event, args):
     if (event in ("socket.getaddrinfo", "urllib.Request")
             or event == "socket.connect" and args[0].family in (socket.AF_INET, socket.AF_INET6)
-            or event == "subprocess.Popen" and Path(os.fsdecode(args[0])).stem.lower() == "gh"):
+            or event == "subprocess.Popen" and not local_process(args[0], args[1])):
         outbound.append(event)
-        raise AssertionError("offline")
+        raise AssertionError("offline or unidentified process")
+
+# Exercise the Windows audit shape on every platform, without starting a process.
+git_command = [r"C:\Program Files\Git\cmd\Git.exe", "-C", r"C:\sim 目录", "rev-list"]
+assert local_process(None, subprocess.list2cmdline(git_command)) and local_process(None, git_command)
+assert not local_process(None, subprocess.list2cmdline([r"C:\Program Files\GitHub CLI\Gh.ExE", "api"]))
+assert not local_process(None, ["gh.exe"]) and not local_process(None, None)
+assert not local_process(None, '"unclosed path') and not local_process(None, [])
 sys.addaudithook(guard)
 
 def snapshot(bound=slot):
