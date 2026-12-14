@@ -159,7 +159,7 @@ class _SnapshotWorker(QRunnable):
 
     def run(self) -> None:
         try:
-            self.result = self._service.snapshot()
+            self.result = self._service.snapshot(detailed_approval=False)
             if self.project_id:
                 try:
                     self.daily_queue = self._daily.queue(self.project_id)

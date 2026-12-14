@@ -2,10 +2,14 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
+from test_agent_onboard import _child_env
+from test_agent_onboard import isolated_profile as isolated_profile
+from test_agent_onboard import plain_synthetic_path as plain_synthetic_path
 from test_m1_studio_cli import make_project
 from test_studio_enrollment import ONE, TWO, fixture_head, snapshot
 from test_studio_enrollment import project as project
@@ -191,7 +195,9 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
     if case == "ambiguous":
         with pytest.raises(ApprovalProofError):
             policy.committed_studio_owner()
-    gui = PmCockpitService(root).snapshot()
+    cockpit = PmCockpitService(root)
+    assert info in cockpit.snapshot().notices
+    gui = cockpit.snapshot(detailed_approval=False)
     if state == "suspended":
         assert any("审批暂不可用" in notice and "工单批准" in notice for notice in gui.notices)
         if case == "parent":
@@ -224,14 +230,11 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
 
 
 def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_detailed(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, isolated_profile, plain_synthetic_path
 ):
     """Background snapshot reads lightweight policy without history/index probes; on-demand views stay detailed."""
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    monkeypatch.setenv("AUTO_PM_PROFILE_ROOT", str(profile))
-    monkeypatch.setenv("LOCALAPPDATA", str(profile / "localappdata"))
-    monkeypatch.setenv("APPDATA", str(profile / "appdata"))
+    from auto_pm.application.core.daily_triage_service import DailyTriageService
+    from auto_pm.ui.qml.bridges.pm_cockpit_bridge import _SnapshotWorker
 
     root = tmp_path / "unborn_git_project"
     root.mkdir()
@@ -251,7 +254,11 @@ def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_
 
     monkeypatch.setattr(ApprovalProofService, "_git", record_git)
 
-    gui = PmCockpitService(root).snapshot()
+    cockpit = PmCockpitService(root)
+    worker = _SnapshotWorker(cockpit, DailyTriageService(root), pid, 1)
+    worker.run()
+    assert worker.done and worker.result is not None and not worker.error
+    gui = worker.result
     assert not any("审批暂不可用" in notice for notice in gui.notices)
     # Lightweight readiness only checks toplevel + HEAD^{commit} + for-each-ref (3 calls),
     # never detailed history/index probes (symbolic-ref, --is-shallow-repository, ls-files, etc.).
@@ -270,6 +277,7 @@ def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_
     assert status["state"] == "not_enabled"
     assert "本地未见生效" in status["guidance"] and "个人工程已登记" in status["guidance"]
     assert len(seen_git) > 3
+    assert status["guidance"] in cockpit.snapshot().notices
 
     onboard = json.loads(
         CliRunner().invoke(cli, ["-w", str(root), "agent", "onboard", "--project-id", pid, "--json"]).stdout
@@ -280,26 +288,51 @@ def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_
     assert dialog["kind"] == "first" and dialog["canEnroll"] and not dialog["ready"]
 
 
-def test_open_folder_refuses_switch_when_background_task_pending(tmp_path):
-    """Real switch entry still refuses opening another workspace while pending_tasks() is non-empty."""
-    from unittest.mock import Mock
+def test_open_folder_refuses_switch_when_background_task_pending(tmp_path, isolated_profile):
+    """Keep a real read in flight in its own Qt process without opening a window."""
+    env, _ = _child_env(isolated_profile)
+    script = r"""
+import sys
+from pathlib import Path
+from threading import Event
+from PySide6.QtCore import QCoreApplication
+from auto_pm.infrastructure.personal_workspace import personal_state_root, register_personal_workspace
+from auto_pm.ui.boss_qml_window import build_cockpit_bridge
+from auto_pm.ui.personal_cockpit import PersonalCockpit
 
-    from PySide6.QtWidgets import QApplication
+app = QCoreApplication([])
+base = Path(sys.argv[1])
+current, target = base / "current", base / "target"
+current.mkdir()
+target.mkdir()
+register_personal_workspace(current)
+cockpit = PersonalCockpit(base / "demo", lambda: None)
+cockpit.workspace = current
+cockpit.bridge = bridge = build_cockpit_bridge(str(current))
+started, release = Event(), Event()
+read = bridge._service.snapshot
 
-    from auto_pm.ui.personal_cockpit import PersonalCockpit
+def hold_read(**kwargs):
+    started.set()
+    assert release.wait(5)
+    return read(**kwargs)
 
-    QApplication.instance() or QApplication([])
-    current = tmp_path / "current_project"
-    target = tmp_path / "target_project"
-    current.mkdir()
-    target.mkdir()
-    cockpit = PersonalCockpit(tmp_path / "demo", lambda: None)
-    bridge = Mock()
-    bridge.pending_tasks.return_value = ("_SnapshotWorker",)
-    cockpit.workspace = current
-    cockpit.bridge = bridge
-    with pytest.raises(RuntimeError, match="当前工程正在处理任务"):
+bridge._service.snapshot = hold_read
+try:
+    assert bridge.requestSnapshot()["accepted"] and started.wait(5)
+    worker = bridge._snapshot_worker
+    assert bridge.pending_tasks() == ("_SnapshotWorker",)
+    try:
         cockpit.open_folder(target)
+    except RuntimeError as exc:
+        assert "当前工程正在处理任务" in str(exc)
+    else:
+        raise AssertionError("switch accepted during an active read")
     assert cockpit.workspace == current and cockpit.bridge is bridge
-
-
+    assert personal_state_root(target) is None and QCoreApplication.instance() is app
+finally:
+    release.set()
+    assert bridge.shutdown()
+assert worker.done and worker.result is not None and not worker.error
+"""
+    subprocess.run([sys.executable, "-X", "utf8", "-c", script, str(tmp_path)], env=env, check=True, timeout=90)
