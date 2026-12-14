@@ -168,3 +168,307 @@ def test_preexisting_detached_ledger_remains_read_only(studio, tmp_path):
            "--title", "Second", "--original-words", "Synthetic", refusal="仅可读取")
     assert before == hashlib.sha256(detached.read_bytes()).digest()
     assert not local.exists()
+
+
+def _review_snapshot(*roots):
+    return {
+        (n, path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+        for n, root in enumerate(roots) for path in root.rglob("*")
+    }
+
+
+@pytest.fixture
+def review_studio(studio):
+    from auto_pm.application.core.pm_facade_service import PmFacadeService
+    from auto_pm.contracts.intake import IntakeClassification
+    from auto_pm.contracts.plan_checklist import PlanChecklist, parse_acceptance_check
+    from auto_pm.contracts.pm_facade import PlanningExecutionGrant, PmIntent
+    from auto_pm.infrastructure.continuity_store import ContinuityStore
+
+    root, slot = studio
+    specs = root / "00_Obsidian_Base全局规范文件仓库"
+    specs.mkdir()
+    doc = specs / "sample.md"
+    doc.write_text("---\nspec_id: SIM-01\nversion: V1.0.0\n---\n合成规范\n", encoding="utf-8")
+    (specs / "spec_registry.json").write_text(json.dumps({"specs": {"SIM-01": {
+        "domain": "python", "lifecycle": "stable", "version": "V1.0.0",
+        "canonical_path": specs.name + "/" + doc.name,
+    }}}), encoding="utf-8")
+    ContinuityStore(root).initialize("2099-01-01T00:00:00+00:00", "synthetic")
+    objective = "说明交接日期的填写要求"
+    card = PmFacadeService(root).create_planning_scope_card(
+        PmIntent(subject_project_id=A, request_id="REQ-EXAMPLE-A", objective=objective,
+                 acceptance_criteria=("仅增加一条说明",)),
+        scope_paths=("report.txt",), risks=("示例可能造成误解",), non_goals=("不改日期格式",),
+        execution_grant=PlanningExecutionGrant(
+            adapter="manual", approved_model="manual", declared_dirty_paths=("report.txt",),
+            plan_checklist=PlanChecklist(
+                original_request=objective, safety_circuit="否", rollback="保留原文",
+                acceptance_checks=(parse_acceptance_check("git diff --check => 0"),),
+            ),
+        ),
+        classification=IntakeClassification(kind="BUG", domain="SCPT", impact_scope=("MODULE",)),
+    )
+    private = planning_changes(root)
+    for service, project, title in ((private, B, "Only B"), (ChangeService(str(root)), A, "Only shared")):
+        service.create_change_request(project, "SCPT", "DEF", ["MODULE"], "fixture", title,
+                                      "synthetic", change_number=card.change_id)
+    return root, slot, card.change_id, doc
+
+
+def _review_reader(root):
+    from auto_pm.application.core.change_review import review_change
+    from auto_pm.application.core.pm_cockpit_service import PmCockpitService
+    from auto_pm.application.core.pm_facade_service import PmFacadeService
+
+    service, facade = PmCockpitService(root), PmFacadeService(root)
+    service.snapshot()
+
+    def handoff(pid):
+        return service.build_agent_handoff(pid, cli_argv=("auto-pm",))
+
+    def read(pid, number="", selection="", *, current=handoff):
+        return review_change(pid, number, selection, current, facade)
+    return read, handoff
+
+
+def test_change_review_shared_and_private_have_distinct_sources(review_studio, tmp_path):
+    from auto_pm.application.core.change_review import ChangeReviewError
+    from auto_pm.infrastructure.continuity_store import ContinuityStore
+
+    root, slot, number, _ = review_studio
+    team = tmp_path / "team"
+    git(root, "clone", str(root), str(team))
+    ContinuityStore(team).initialize("2099-01-01T00:00:00+00:00", "synthetic")
+    for pid in (A, B):
+        ChangeService(str(team)).create_change_request(
+            pid, "SCPT", "DEF", ["MODULE"], "fixture", f"Team {pid}", "test", change_number=number
+        )
+    second = planning_changes(root).create_change_request(
+        A, "SCPT", "DEF", ["MODULE"], "fixture", "Another A", "same project without a scope card"
+    )
+    before = _review_snapshot(root, slot, team)
+    private, handoff = _review_reader(root)
+    shared, _ = _review_reader(team)
+    for pid in (A, B):
+        assert shared(pid)["source"] == "工程共享目录"
+        assert private(pid)["source"] == "个人变更柜"
+        row, = shared(pid)["rows"]
+        assert shared(pid, **row)["background"] == f"Team {pid}"
+        with pytest.raises(ChangeReviewError, match="失效"):
+            private(pid, **row)
+    rows = {item["number"]: item for item in private(A)["rows"]}
+    a = rows[number]
+    other = private(A, **rows[second.change_number])
+    assert other["background"] == "Another A" and set(other["scope"]) == {"problem"}
+    with pytest.raises(ChangeReviewError, match="失效"):
+        private(B, **a)
+    with pytest.raises(ChangeReviewError, match="未核验"):
+        private(A, **a, current=lambda pid: {**handoff(pid), "binding_identity": ""})
+    with pytest.raises(ChangeReviewError, match="未核验"):
+        private(A, **a, current=lambda pid: handoff(B))
+    missing = {**handoff(A), "control_root": ""}
+    with pytest.raises(ChangeReviewError, match="来源未核验"):
+        private(A, current=lambda pid: missing)
+    assert _review_snapshot(root, slot, team) == before
+
+
+def test_change_review_rejects_stale_ambiguous_and_unproven_rows(review_studio):
+    from pathlib import Path
+
+    from auto_pm.application.core.change_review import ChangeReviewError
+
+    root, slot, number, doc = review_studio
+    read, _ = _review_reader(root)
+    service = planning_changes(root)
+    file = Path(service.get_change_request(number, project_id=A).file_path)
+    text = file.read_text(encoding="utf-8")
+    row, = read(A)["rows"]
+    doc.unlink()
+    before = _review_snapshot(root, slot)
+    assert "规范原文未核验" in read(A, **row)["scope"]["specNote"]
+    assert _review_snapshot(root, slot) == before
+    file.write_text(text.replace("REQ-EXAMPLE-A", "REQ-OTHER"), encoding="utf-8")
+    before = _review_snapshot(root, slot)
+    with pytest.raises(ChangeReviewError, match="失效"):
+        read(A, **row)
+    fresh, = read(A)["rows"]
+    assert "未核验" in read(A, **fresh)["scope"]["problem"]
+    assert _review_snapshot(root, slot) == before
+    for old, replacement in ((A, B), (f"| 变更编号 | {number} |", ""),
+                             ("| 项目编号 |", f"| 项目编号 | {B} |\n| 项目编号 |")):
+        assert old in text
+        file.write_text(text.replace(old, replacement), encoding="utf-8")
+        before = _review_snapshot(root, slot)
+        with pytest.raises(ChangeReviewError, match="未核验"):
+            read(A, **read(A)["rows"][0])
+        assert _review_snapshot(root, slot) == before
+    file.write_text(text.replace("| 变更状态 | draft |", ""), encoding="utf-8")
+    missing = read(A, **read(A)["rows"][0])
+    assert missing["status"] == "未核验" and "stage" not in missing["scope"]
+    file.write_text(text, encoding="utf-8")
+    duplicate = file.parents[4] / "11_监控" / file.name
+    duplicate.parent.mkdir()
+    duplicate.write_text(text, encoding="utf-8")
+    before = _review_snapshot(root, slot)
+    with pytest.raises(ChangeReviewError, match="歧义"):
+        read(A, **read(A)["rows"][0])
+    assert _review_snapshot(root, slot) == before
+
+
+def test_change_review_unique_sections_and_explicit_status(review_studio):
+    from pathlib import Path
+
+    from auto_pm.application.core.change_review import ChangeReviewError
+
+    root, slot, number, _ = review_studio
+    read, _ = _review_reader(root)
+    file = Path(planning_changes(root).get_change_request(number, project_id=A).file_path)
+    original = file.read_text(encoding="utf-8")
+    main, ids, domain, application, end = (
+        original.index(title) for title in ("## 3.", "### 3.0 ", "### 3.1 ", "### 3.4 ", "## 4.")
+    )
+    pid = f"| 项目编号 | {A} |"
+    other = f"| 项目编号 | {B} |"
+    assert main < ids < domain < application < end and original.count(pid) == 1
+    approved = "| 变更状态 | approved |\n"
+    draft = "| 变更状态 | draft |\n"
+    assert original.count(draft) == 1
+
+    def read_body(body):
+        file.write_text(body, encoding="utf-8")
+        before = _review_snapshot(root, slot)
+        try:
+            row, = read(A)["rows"]
+            return read(A, **row)
+        finally:
+            assert _review_snapshot(root, slot) == before
+
+    good = read_body(original)
+    assert good["status"] == "草稿" and good["scope"]["request"] == "REQ-EXAMPLE-A"
+    assert good["scope"]["paths"] == ["report.txt"] and good["scope"]["stage"] == "待本人审批"
+    for ambiguous in (
+        original.replace(pid, other + "\n" + pid),
+        original[:domain] + original[ids:domain].replace(pid, other) + original[domain:],
+        original[:main] + original[main:end].replace(pid, other) + original[main:],
+        original.replace(pid, pid + "\n" + pid),
+        original.replace(f"| 变更编号 | {number} |", f"| 变更编号 | {number} |\n| 变更编号 | {number} |"),
+    ):
+        with pytest.raises(ChangeReviewError, match="未核验"):
+            read_body(ambiguous)
+    for unverified in (
+        original[:domain] + approved + original[domain:application] + original[end:],
+        original[:domain] + approved + original[domain:],
+        original[:end] + "### 3.4 申请信息\n" + original[end:],
+        original.replace(draft, approved + draft),
+        original.replace(draft, "| 变更状态 | unknown |\n"),
+    ):
+        result = read_body(unverified)
+        assert result["status"] == "未核验" and set(result["scope"]) == {"problem"}
+
+
+_REVIEW_WINDOW = r"""
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QPointF, Qt, QUrl
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuick import QQuickItem
+from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+import auto_pm
+from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
+
+root, a, b, number = sys.argv[1:]
+app = QApplication([])
+QQuickStyle.setStyle("Basic")
+bridge = build_cockpit_bridge(root, control_root=root)
+engine = QQmlApplicationEngine()
+engine.rootContext().setContextProperty("pmCockpitBridge", bridge)
+try:
+    engine.load(QUrl.fromLocalFile(str(Path(auto_pm.__file__).parent / "ui/qml/boss_main.qml")))
+    window, = engine.rootObjects()
+    window.setProperty("snapshot", bridge.loadSnapshot()["snapshot"])
+
+    def get(name):
+        return window.findChild(QObject, name)
+
+    def content(item):
+        if item.isVisible():
+            if item.property("text"):
+                yield item.property("text")
+            for child in item.childItems():
+                yield from content(child)
+
+    def open_review(project):
+        window.selectRegisteredProject(project)
+        QTest.qWait(50)
+        button = get("changeReviewButton")
+        assert isinstance(button, QQuickItem) and button.isEnabled()
+        center = button.mapToScene(QPointF(button.width()/2, button.height()/2)).toPoint()
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, center)
+        QTest.qWait(50)
+        assert dialog.property("visible") and selector.property("currentIndex") == -1
+        assert project in get("reviewSource").property("text")
+        assert "个人变更柜" in get("reviewSource").property("text")
+        assert not sheet.isVisible() and "选择变更编号" in get("reviewMessage").property("text")
+        selector.forceActiveFocus()
+        QTest.keyClick(window, Qt.Key_Down)
+        QTest.qWait(50)
+        assert selector.property("currentText") == number and sheet.isVisible()
+        assert sheet.property("reviewOnly")
+        timeline = sheet.property("timeline")
+        assert (timeline.toVariant() if hasattr(timeline, "toVariant") else timeline) == []
+        return "\n".join(content(sheet))
+
+    dialog, selector, sheet = get("changeReviewDialog"), get("reviewChangeNumber"), get("reviewSheet")
+    app.clipboard().setText("unchanged")
+    a_text = open_review(a)
+    assert all(s in a_text for s in ("说明交接日期", "report.txt", "不改日期格式", "仅增加一条说明"))
+    assert not any(s in a_text for s in ("Only B", "Only shared", "编辑", "→", "全部通过"))
+    assert "业务理由待核对" in a_text
+    assert "待本人审批" in get("reviewStatus").property("text")
+    assert "REQ-EXAMPLE-A" in get("reviewTimeline").property("bodyText")
+    specs = get("reviewSpecifications").property("bodyText")
+    assert "SIM-01" in specs and "V1.0.0" in specs and "未核验" in specs
+    assert "problem" in bridge.readChangeReview(b, "", "")
+    window.selectRegisteredProject(b)
+    QTest.qWait(50)
+    assert not dialog.property("visible") and not sheet.property("changeNumber")
+    window.resize(900, 600)
+    b_text = open_review(b)
+    assert "Only B" in b_text and "report.txt" not in b_text and "说明交接日期" not in b_text
+    assert "未核验" in get("reviewStatus").property("text")
+    assert "REQ-EXAMPLE-A" not in get("reviewTimeline").property("bodyText")
+    stop = get("reviewStop")
+    assert stop.isVisible() and "Agent 不得开工" in stop.property("text")
+    assert 0 < stop.mapToScene(QPointF(0, stop.height())).y() < window.height()
+    get("reviewReload").click()
+    assert selector.property("currentIndex") == -1 and not sheet.isVisible()
+    get("reviewClose").click()
+    assert get("copyProjectOnboardButton").isEnabled() and app.clipboard().text() == "unchanged"
+finally:
+    assert shutdown_cockpit(engine, bridge)
+"""
+
+
+def test_change_review_qml_explicit_selection_and_switch(review_studio):
+    import os
+    import sys
+    from pathlib import Path
+
+    import auto_pm
+
+    pytest.importorskip("PySide6")
+    root, slot, number, _ = review_studio
+    before = _review_snapshot(root, slot)
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", QT_QUICK_BACKEND="software",
+               QML_DISABLE_DISK_CACHE="1", PYTHONPATH=str(Path(auto_pm.__file__).resolve().parents[1]))
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", _REVIEW_WINDOW, str(root), A, B, number],
+        cwd=root.parent, env=env, capture_output=True, timeout=40,
+    )
+    assert result.returncode == 0, result.stderr.decode("utf-8", "replace")
+    assert _review_snapshot(root, slot) == before

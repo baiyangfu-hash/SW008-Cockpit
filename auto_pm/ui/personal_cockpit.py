@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QSignalBlocker, Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import QResizeEvent
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtWidgets import (
@@ -82,6 +83,7 @@ from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
 from auto_pm.ui.cli.onboard_report import render_report, unavailable_report
 from auto_pm.ui.cli.onboard_summary import checked_guidance
+from auto_pm.ui.connection_recovery import ConnectionRecoveryDialog
 from auto_pm.ui.factories import make_template_service
 from auto_pm.ui.local_workspace_registration import LocalWorkspaceRegistration
 from auto_pm.ui.portable_examples import is_archived_example, previous_examples, validate_example
@@ -165,6 +167,87 @@ def _handoff_text(report: dict[str, Any]) -> str:
     lines.append(_specification_text(report["handoff_specifications"]))
     lines.append("当前任务与断点来自原账本。遗留会话记录供人工参考。")
     return "\n".join(lines)
+
+
+class _Lobby(QWidget):
+    """Keep the project picker and its desktop shortcuts on one surface."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("lobby")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet("""
+            #lobby { background: #101823; color: #e6effb; }
+            QLabel { color: #bbcce0; background: transparent; }
+            QLabel#lobbyTitle, QLabel#brand { color: #f1f6ff; font-weight: bold; font-size: 16px; }
+            QLabel#currentProject { color: #78e3cf; font-weight: bold; }
+            QLabel#selectedProject { color: #edf5ff; font-weight: bold; }
+            QLabel#selectionHint, QLabel#lobbyCaption { color: #aec1d9; }
+            QLabel#projectCenterStatus { color: #ffcf86; }
+            QLabel#currentBaseline { background: #2b2822; color: #f5d499; border: 1px solid #514330;
+                                     border-radius: 6px; padding: 7px; }
+            QWidget#lobbyRail { background: #0c131d; border-right: 1px solid #23354a; }
+            QLabel#lobbyLocation { background: #173936; color: #74e2cf; border-radius: 6px;
+                                   font-weight: bold; padding: 9px; }
+            QWidget#selectionCard { background: #182331; border: 1px solid #2a3b51; border-radius: 9px; }
+            QLineEdit, QListView, QPlainTextEdit, QComboBox, QPushButton {
+                color: #e6effb; background: #162230; border: 1px solid #354862;
+                border-radius: 5px; padding: 5px;
+                selection-color: white; selection-background-color: #315889;
+            }
+            QComboBox QAbstractItemView { background: #182331; color: #eef5ff;
+                                          selection-background-color: #315889; }
+            QPushButton { background: #203145; padding: 6px 9px; }
+            QPushButton:hover { background: #2b4160; }
+            QPushButton#createTypedProject:enabled { color: #09332d; background: #76e2ce; font-weight: bold; }
+            QPushButton#switchRegisteredProject:enabled { color: #11243a; background: #99c6ff; font-weight: bold; }
+            QPushButton:disabled { background: #192534; color: #8494aa; border-color: #2b3a4c; }
+            QPushButton:focus, QLineEdit:focus, QComboBox:focus, QListView:focus { border: 1px solid #86bafb; }
+        """)
+        shell = QHBoxLayout(self)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        self.rail = QWidget()
+        self.rail.setObjectName("lobbyRail")
+        self.nav = QVBoxLayout(self.rail)
+        self.nav.setContentsMargins(12, 16, 12, 16)
+        brand = QLabel("驾驶舱")
+        brand.setObjectName("brand")
+        self.nav.addWidget(brand)
+        self.nav.addSpacing(20)
+        self.nav.addWidget(QLabel("工作空间"))
+        location = QLabel("项目大厅")
+        location.setObjectName("lobbyLocation")
+        self.nav.addWidget(location)
+        self.connections = QPushButton("连接与恢复")
+        self.connections.setObjectName("openConnections")
+        self.connections.setAutoDefault(False)
+        self.nav.addWidget(self.connections)
+        self.top = QHBoxLayout()
+        self.nav.addStretch()
+        shell.addWidget(self.rail)
+        self.content = QVBoxLayout()
+        self.content.setContentsMargins(16, 12, 16, 12)
+        self.content.setSpacing(8)
+        shell.addLayout(self.content, 1)
+        self.footer = QHBoxLayout()
+        self.demo = QPushButton("体验示例")
+        self.nav.addWidget(self.demo)
+        self.caption = QLabel("仅显示本机已登记的工程")
+        self.caption.setObjectName("lobbyCaption")
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        narrow = self.width() < max(1030, self.fontMetrics().height() * 58)
+        self.caption.setVisible(self.width() >= 820)
+        if self.rail.isHidden() != narrow:
+            if narrow:
+                self.footer.insertWidget(0, self.demo)
+                self.top.insertWidget(1, self.connections)
+            else:
+                self.nav.insertWidget(self.nav.count() - 1, self.connections)
+                self.nav.addWidget(self.demo)
+            self.rail.setVisible(not narrow)
 
 
 class PersonalCockpit(QObject):
@@ -256,6 +339,8 @@ class PersonalCockpit(QObject):
             notice.setText(f"原控制根 · {state}。{guidance}  查看报告不授权 Agent 开工。")
             body.setPlainText(render_report(report))
         except (OSError, RuntimeError, ValueError):
+            if isinstance(parent, ConnectionRecoveryDialog):
+                parent.show_unknown("当前工程身份或原账本未核验。请返回项目大厅重新核对。")
             notice.setText("请在原工程重新核验。")
             body.setPlainText(unavailable_report("当前工程身份或原账本无法核验"))
         close = QPushButton("关闭")
@@ -483,47 +568,64 @@ class PersonalCockpit(QObject):
             dialog = QDialog()
             dialog.setWindowTitle("工程中心")
             dialog.setObjectName("projectCenter")
-            dialog.resize(960, 670)
+            screen = dialog.screen().availableGeometry()
+            dialog.resize(min(1120, screen.width() - 40), min(690, screen.height() - 64))
             dialog.setMinimumWidth(725)
-            dialog.setStyleSheet("""
-                QDialog#projectCenter { background: #f0f4f3; color: #17363c; }
-                #projectCenter QLabel { color: #23434a; }
-                #projectCenter QLabel#currentProject { color: #08665f; font-weight: bold; }
-                #projectCenter QLabel#selectedProject { font-weight: bold; color: #155b58; }
-                #projectCenter QWidget#selectionCard { background: white; border: 1px solid #c9dbd8;
-                                                        border-radius: 8px; }
-                #projectCenter QLabel#selectionHint { color: #49646b; }
-                #projectCenter QLineEdit, #projectCenter QListView, #projectCenter QPlainTextEdit,
-                #projectCenter QComboBox, #projectCenter QPushButton {
-                    color: #17363c; background: white; border: 1px solid #b9cfcb;
-                    border-radius: 5px; padding: 5px;
-                }
-                #projectCenter QListView::item { padding: 7px; border-bottom: 1px solid #dce5e3; }
-                #projectCenter QListView::item:selected { color: #104d46; background: #d9f2e9; }
-                #projectCenter QPushButton:hover { background: #e2efed; }
-                #projectCenter QPushButton#switchRegisteredProject:enabled { background: #11625f; color: white; }
-                #projectCenter QPushButton:disabled { background: #e7edec; color: #657676; }
-                #projectCenter QPushButton:focus, #projectCenter QLineEdit:focus { border: 1px solid #bf7219; }
-            """)
-            layout = QVBoxLayout(dialog)
-            layout.setContentsMargins(18, 14, 18, 14)
-            entry = QLineEdit(dialog)
+            shell = QVBoxLayout(dialog)
+            shell.setContentsMargins(0, 0, 0, 0)
+            lobby = _Lobby()
+            shell.addWidget(lobby)
+            layout = lobby.content
+            entry = QLineEdit(lobby)
             entry.setObjectName("projectDirectory")
+
+            top = lobby.top
             current_label = QLabel()
             current_label.setObjectName("currentProject")
             current_label.setTextFormat(Qt.TextFormat.PlainText)
             current_label.setWordWrap(True)
-            layout.addWidget(current_label)
+            top.addWidget(current_label, 1)
+            read_report = QPushButton("查看当前工程体检报告")
+            read_report.setObjectName("viewOnboardReport")
+            top.addWidget(read_report)
+            layout.addLayout(top)
+
+            heading = QHBoxLayout()
+            title_label = QLabel("项目大厅")
+            title_label.setObjectName("lobbyTitle")
+            heading.addWidget(title_label)
+            heading.addSpacing(6)
+            heading.addWidget(lobby.caption)
+            heading.addStretch()
+            submit = QPushButton("接管本地目录…")
+            submit.setObjectName("takeOverExistingProject")
+            submit.setAccessibleName("打开已有工程／接管…")
+            create = QPushButton("新建工程…")
+            create.setObjectName("createTypedProject")
+            heading.addWidget(submit)
+            heading.addWidget(create)
+            layout.addLayout(heading)
+
             columns = QHBoxLayout()
+            columns.setSpacing(12)
             layout.addLayout(columns, 1)
+            registry = QVBoxLayout()
             browser = ProjectBrowser()
             picker = browser.picker
-            columns.addWidget(browser, 5)
+            registry.addWidget(browser, 1)
+            baseline = QLabel()
+            baseline.setObjectName("currentBaseline")
+            baseline.setTextFormat(Qt.TextFormat.PlainText)
+            baseline.setWordWrap(True)
+            registry.addWidget(baseline)
+            columns.addLayout(registry, 3)
             card = QWidget()
             card.setObjectName("selectionCard")
             preview_panel = QVBoxLayout(card)
-            preview_panel.setContentsMargins(14, 12, 14, 12)
-            columns.addWidget(card, 4)
+            preview_panel.setContentsMargins(12, 10, 12, 10)
+            preview_panel.setSpacing(6)
+            columns.addWidget(card, 2)
+            preview_panel.addWidget(QLabel("工程预览"))
             selected_label = QLabel()
             selected_label.setObjectName("selectedProject")
             selected_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -538,65 +640,42 @@ class PersonalCockpit(QObject):
             hint.setObjectName("selectionHint")
             hint.setWordWrap(True)
             preview_panel.addWidget(hint)
-            preview_panel.addStretch()
-            project_actions = QHBoxLayout()
-            switch = QPushButton("进入工程")
-            switch.setObjectName("switchRegisteredProject")
-            detach = QPushButton("解除接管…")
-            detach.setObjectName("detachRegisteredProject")
-            project_actions.addWidget(switch)
-            project_actions.addWidget(detach)
-            project_actions.addStretch()
-            preview_panel.addLayout(project_actions)
-            panels = QHBoxLayout()
-            spec_panel = QVBoxLayout()
-            spec_panel.addWidget(QLabel("规范来源与核验"))
+
+            preview_panel.addWidget(QLabel("规范来源与核验"))
             spec_detail = QPlainTextEdit()
             spec_detail.setObjectName("projectCenterSpecifications")
             spec_detail.setAccessibleName("规范来源与核验")
             spec_detail.setReadOnly(True)
-            spec_detail.setMaximumHeight(185)
-            spec_panel.addWidget(spec_detail)
-            spec_actions = QHBoxLayout()
-            bind_vault = QPushButton("绑定只读规范库…")
-            bind_vault.setObjectName("bindProjectSpecVault")
-            refresh_checks = QPushButton("重新核验")
-            refresh_checks.setObjectName("refreshProjectChecks")
-            spec_actions.addWidget(bind_vault)
-            spec_actions.addWidget(refresh_checks)
-            spec_actions.addStretch()
-            spec_panel.addLayout(spec_actions)
-            spec_panel.addStretch()
-            handoff_panel = QVBoxLayout()
-            handoff_panel.addWidget(QLabel("交接状态与下一步"))
+            spec_detail.setMinimumHeight(46)
+            preview_panel.addWidget(spec_detail, 2)
+            preview_panel.addWidget(QLabel("交接状态与下一步"))
             handoff_detail = QPlainTextEdit()
             handoff_detail.setObjectName("projectCenterHandoff")
             handoff_detail.setAccessibleName("交接状态与下一步")
             handoff_detail.setReadOnly(True)
-            handoff_detail.setMaximumHeight(185)
-            handoff_panel.addWidget(handoff_detail)
+            handoff_detail.setMinimumHeight(52)
+            preview_panel.addWidget(handoff_detail, 3)
+            switch = QPushButton("进入工程")
+            switch.setObjectName("switchRegisteredProject")
+            preview_panel.addWidget(switch)
+            project_actions = QHBoxLayout()
             copy_entry = QPushButton("复制 Agent 入门入口")
             copy_entry.setObjectName("copyCenterOnboard")
-            read_report = QPushButton("查看当前工程体检报告")
-            read_report.setObjectName("viewOnboardReport")
-            reading = QHBoxLayout()
-            reading.addWidget(read_report)
-            reading.addWidget(copy_entry)
-            handoff_panel.addLayout(reading)
-            handoff_panel.addStretch()
-            panels.addLayout(spec_panel, 1)
-            panels.addLayout(handoff_panel, 1)
-            layout.addLayout(panels)
+            detach = QPushButton("解除接管…")
+            detach.setObjectName("detachRegisteredProject")
+            project_actions.addWidget(copy_entry, 1)
+            project_actions.addWidget(detach)
+            preview_panel.addLayout(project_actions)
             path_label = QLabel("工程目录")
-            layout.addWidget(path_label)
             row = QHBoxLayout()
+            row.addWidget(path_label)
             entry.setAccessibleName("工程目录")
             path_label.setBuddy(entry)
             initial = previous or self.workspace
             if initial is not None:
                 entry.setText(str(initial))
                 entry.selectAll()
-            row.addWidget(entry)
+            row.addWidget(entry, 1)
             browse = QPushButton("选择目录…")
             row.addWidget(browse)
             layout.addLayout(row)
@@ -620,23 +699,21 @@ class PersonalCockpit(QObject):
             status.setTextFormat(Qt.TextFormat.PlainText)
             status.setWordWrap(True)
             layout.addWidget(status)
-            actions = QHBoxLayout()
-            demo = QPushButton("体验示例")
-            actions.addWidget(demo)
-            create = QPushButton("新建工程…")
-            create.setObjectName("createTypedProject")
-            actions.addWidget(create)
+            actions = lobby.footer
+            demo = lobby.demo
+            bind_vault = QPushButton("绑定只读规范库…")
+            bind_vault.setObjectName("bindProjectSpecVault")
+            refresh_checks = QPushButton("重新核验")
+            refresh_checks.setObjectName("refreshProjectChecks")
+            actions.addWidget(bind_vault)
+            actions.addWidget(refresh_checks)
             recover = QPushButton("转为受管 Git 工程…")
             recover.setObjectName("recoverGitBinding")
             actions.addWidget(recover)
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
-            submit = QPushButton("接管本地目录…")
-            submit.setObjectName("takeOverExistingProject")
-            submit.setAccessibleName("打开已有工程／接管…")
             cancel.setDefault(True)
-            actions.addWidget(submit)
             layout.addLayout(actions)
 
             def selected() -> CenterProject | None:
@@ -644,12 +721,34 @@ class PersonalCockpit(QObject):
 
             preview_report: dict[str, Any] | None = None
 
-            def refresh_projects() -> None:
+            def can_read(project: CenterProject) -> bool:
+                # A registered team root is a container. Only its mapped projects have reports.
+                return project.status == "已接管" and not (
+                    project.project_id.startswith("LOCAL-") and (project.root / REGISTRY).is_file()
+                )
+
+            def refresh_projects(*, select_default: bool = True) -> None:
                 projects = center_projects()
-                current = next((item for item in projects if self._current(item)), None)
-                browser.populate(projects, current, initial)
-                title = next((row.title for row in browser.rows if row.project == current), "未打开")
+                matches = [item for item in projects if self._current(item)]
+                current = matches[0] if len(matches) == 1 else None
+                browser.populate(projects, current, initial, select_default=select_default)
+                missing = "身份未核验" if self.workspace else "未打开"
+                title = next((row.title for row in browser.rows if row.project == current), missing)
                 current_label.setText(f"当前工程    {title}" + (f"    {current.project_id}" if current else ""))
+                readable = current is not None and can_read(current)
+                read_report.setEnabled(readable)
+                message = ""
+                if current and readable and not current.team_project and current.root == current.folder:
+                    state = baseline_status(current.root)
+                    if state == NO_GIT:
+                        message = ("当前工程尚无本地 Git。可先只读体检、保存本地草稿。建 Git 须本人另行确认。"
+                                   "如需建立基线，请用 Git 工具首次提交后回来体检。")
+                    elif state == NO_COMMIT:
+                        message = "当前工程尚无首次提交。请本人在 Git 工具核对范围并决定是否提交，再回来体检。"
+                    elif state != HAS_COMMIT:
+                        message = "当前工程的 Git 或基线未核验，请先核对原目录。"
+                baseline.setText(message)
+                baseline.setVisible(bool(message))
                 project_selected()
 
             def project_selected() -> None:
@@ -673,8 +772,7 @@ class PersonalCockpit(QObject):
             def show_project(project: CenterProject | None) -> None:
                 nonlocal preview_report
                 preview_report = None
-                read_report.setEnabled(False)
-                selected_label.setText("预览所选工程" if project is None else
+                selected_label.setText("尚未选择工程" if project is None else
                                        f"已选 · {browser.rows[picker.currentIndex() - 1].title}\n{project.project_id}")
                 active = project is not None and project.status == "已接管"
                 current = project is not None and self._current(project)
@@ -703,7 +801,7 @@ class PersonalCockpit(QObject):
                     recover.setText("转为受管 Git 工程…")
                 if project is None:
                     recover.setEnabled(bool(entry.text().strip()))
-                    detail.setText("选择只更新预览。核对编号和目录后，点「进入工程」切换。")
+                    detail.setText("请在左侧选择要预览的登记，点击「进入工程」才会切换。")
                     spec_detail.setPlainText("选择工程后核验适用规范。")
                     handoff_detail.setPlainText("选择工程后读取原账本。")
                     return
@@ -727,7 +825,7 @@ class PersonalCockpit(QObject):
                     detail.setText(f"{project.status}  ·  {git_status}")
                 except (OSError, RuntimeError, ValueError):
                     detail.setText("Git 状态未核验。")
-                if not active or project.project_id.startswith("LOCAL-") and (project.root / REGISTRY).is_file():
+                if not can_read(project):
                     spec_detail.setPlainText("规范未核验。请选择可用的原工程。")
                     handoff_detail.setPlainText("交接状态未核验。请选择可用的原工程。")
                     copy_entry.setEnabled(False)
@@ -742,7 +840,6 @@ class PersonalCockpit(QObject):
                     }.get(report["project"]["approval_readiness"], "工单审批设置未核验")
                     detail.setText(f"{detail.text()}\n{approval_status}")
                     preview_report = report
-                    read_report.setEnabled(self._current(project))
                     if report["conflicts"]:
                         hint.setText("交接存在冲突，请先核对原记录。")
                         switch.setEnabled(False)
@@ -758,9 +855,38 @@ class PersonalCockpit(QObject):
                 handoff_detail.setPlainText(_handoff_text(report))
 
             def open_report() -> None:
-                project = selected()
-                if project and self._current(project) and preview_report:
-                    self._show_report(dialog, project, preview_report)
+                # The header follows the open window, even when the list previews a different project.
+                project = browser.current_project
+                if project is None or not self._current(project) or not can_read(project):
+                    status.setText("当前工程已改变，请重新打开工程中心核对。")
+                    return
+                self._show_report(dialog, project)
+
+            def open_connections() -> None:
+                # Never consult the preview, directory edit or the first row as a fallback.
+                page = ConnectionRecoveryDialog(lobby)
+                try:
+                    projects = center_projects()
+                    if self.workspace is None and self.engine is None:
+                        page.show_unknown("尚未进入工程。当前连接、营业与审批状态均未核验。")
+                    else:
+                        project, = [p for p in projects if self._current(p)]
+                        if project != browser.current_project or not can_read(project) or self.bridge is None:
+                            raise ValueError("当前工程未核验")
+                        report = self._read_project(project)
+                        github = self.bridge.property("githubIntegration")
+                        connection = str(github.property("state")) if isinstance(github, QObject) else ""
+                        if (report["read_only"] is not True or report["conflicts"] or not self._current(project)
+                                or self._handoff(project)["binding_identity"] != report["project"]["binding_identity"]):
+                            raise ValueError("原登记已改变")
+                        page.show_current(project, report, connection)
+                        page.report.clicked.connect(lambda: self._show_report(page, project))
+                    page.show_detached(projects)
+                except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+                    page.deleteLater()
+                    page = ConnectionRecoveryDialog(lobby)
+                    page.show_unknown("当前工程身份或原账本未核验。请返回项目大厅重新核对。")
+                _exec_picker(page)
 
             def select_spec_vault() -> None:
                 directory = QFileDialog.getExistingDirectory(dialog, "选择现有只读规范库")
@@ -1031,7 +1157,8 @@ class PersonalCockpit(QObject):
                 except (OSError, RuntimeError, ValueError) as error:
                     status.setText(f"解除接管未能全部确认：{error}")
                     return
-                refresh_projects()
+                # Keep the current marker, but never preview another project after detaching.
+                refresh_projects(select_default=False)
                 status.setText("已解除接管，工程和历史已保留。")
 
             picker.currentIndexChanged.connect(project_selected)
@@ -1039,6 +1166,7 @@ class PersonalCockpit(QObject):
             bind_vault.clicked.connect(select_spec_vault)
             refresh_checks.clicked.connect(project_selected)
             read_report.clicked.connect(open_report)
+            lobby.connections.clicked.connect(open_connections)
             copy_entry.clicked.connect(copy_onboard)
             switch.clicked.connect(switch_project)
             detach.clicked.connect(detach_selected)

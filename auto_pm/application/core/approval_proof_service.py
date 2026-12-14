@@ -291,17 +291,19 @@ class ApprovalProofService:
 
     def cockpit_readiness(self) -> HumanProofReadiness:
         """Disclose where the user can act, never a verifier, PIN or approval reference."""
+        from auto_pm.application.core.approval_registry_diagnostics import policy_guidance
+
         keys, problem, enclosing = self._read_policy()
+        reason = policy_guidance(self, keys, problem, enclosing)
         if problem:
-            source = "上级工程的审批规则" if enclosing else "本工程已提交的审批登记"
             return HumanProofReadiness(
                 status="BLOCKED",
-                reason=f"审批暂不可用。请环境维护者核查{source}，恢复后可在原卡重新检查。",
+                reason=reason,
                 issue="ENCLOSING_POLICY" if enclosing else "LOCAL_POLICY",
             )
         if keys is not None:
-            return HumanProofReadiness(status="PIN_REQUIRED", reason="已启用批准口令，须由本人输入。")
-        return HumanProofReadiness(status="LEGACY_CONFIRMATION")
+            return HumanProofReadiness(status="PIN_REQUIRED", reason=reason)
+        return HumanProofReadiness(status="LEGACY_CONFIRMATION", reason=reason)
 
     def enforced(self) -> bool:
         return self.committed_keys() is not None

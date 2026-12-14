@@ -2375,7 +2375,9 @@ from pathlib import Path
 base = Path(sys.argv[1])
 if len(sys.argv) > 2:
     sys.path.insert(0, sys.argv[2])
-from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QPushButton
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QComboBox, QLabel, QLineEdit, QListView, QPlainTextEdit, QPushButton
 from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.ui.personal_cockpit import PersonalCockpit
@@ -2384,8 +2386,10 @@ app = QApplication([])
 app.setQuitOnLastWindowClosed(False)
 session = PersonalCockpit(base / "demo", lambda: None)
 left, right = [base / letter / "同名工程" for letter in ("a", "b")]
-for folder in (left, right):
+for folder, number in ((left, "SIM-101"), (right, "SIM-204")):
     folder.mkdir(parents=True)
+    (folder / ".copier-answers.yml").write_text(
+        f"project_id: {number}\nproject_name: 同名工程\nstack: python\n", encoding="utf-8")
     (folder / "note.txt").write_bytes(b"synthetic note")
 subprocess.run(["git", "-C", str(right), "init", "-q"], check=True)
 config = (right / ".git" / "config").read_bytes()
@@ -2418,11 +2422,151 @@ def switch(dialog, folder, *, replace=False):
         if replace:
             moved.rename(folder)
 
+def check_current(dialog):
+    assert session.workspace == left and session.engine.rootObjects()[0] == original_window
+    assert original_window.property("currentProjectId") == left_id
+    assert "SIM-101" in dialog.findChild(QLabel, "currentProject").text()
+    assert app.clipboard().text() == original_clipboard
+
+def report_for_a(dialog):
+    button = dialog.findChild(QPushButton, "viewOnboardReport")
+    assert button.isEnabled() and button.text() == "查看当前工程体检报告"
+    assert "尚无本地 Git" in dialog.findChild(QLabel, "currentBaseline").text()
+    def inspect(reader):
+        body = reader.findChild(QPlainTextEdit, "reportMarkdown")
+        assert body.isReadOnly() and left_id in body.toPlainText() and right_id not in body.toPlainText()
+        assert "未创建本地 Git" in reader.findChild(QLabel, "reportBaseline").text()
+        reader.accept()
+    with expect_dialog(QDialog, "只读体检报告", inspect):
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+    check_current(dialog)
+
+def browse(dialog):
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    view = dialog.findChild(QListView, "projectList")
+    search = dialog.findChild(QLineEdit, "projectSearch")
+    model = picker.model()
+    assert view.accessibleName() == "已登记工程"
+    assert dialog.findChild(QLineEdit, "projectDirectory").accessibleName() == "工程目录"
+    assert dialog.findChild(QPushButton, "switchRegisteredProject").text() == "进入工程"
+    assert picker.currentData().folder == left
+    left_row, right_row = [next(i for i in range(1, picker.count()) if picker.itemData(i).folder == path)
+                           for path in (left, right)]
+    assert right_id == picker.itemData(right_row).project_id
+    assert left_id != right_id and right_id.startswith("LOCAL-")
+    assert picker.itemText(right_row).split("·")[-1].strip() == right_id
+    dialog.resize(max(1200, 60 * view.fontMetrics().height()), 700)
+    selection_changes = []
+    picker.currentIndexChanged.connect(selection_changes.append)
+
+    def check_rows(expected, selected):
+        assert view.model() == model
+        assert [i for i in range(picker.count()) if not view.isRowHidden(i)] == expected
+        assert picker.currentIndex() == selected and view.currentIndex().row() == (selected or -1)
+        assert [i.row() for i in view.selectionModel().selectedIndexes()] == ([selected] if selected else [])
+        assert dialog.findChild(QLineEdit, "projectDirectory").text() == (
+            str(picker.currentData().folder) if selected else "")
+        if selected:
+            assert dialog.findChild(QLabel, "selectedProject").text().endswith("\n" + picker.currentData().project_id)
+        else:
+            assert not dialog.findChild(QPushButton, "switchRegisteredProject").isEnabled()
+            assert not dialog.findChild(QPushButton, "copyCenterOnboard").isEnabled()
+        check_current(dialog)
+
+    def mode(key, expected, selected):
+        button = dialog.findChild(QPushButton, key)
+        selection_changes.clear()
+        QTest.mouseClick(button, Qt.MouseButton.LeftButton)
+        app.processEvents()
+        assert button.isChecked() and not selection_changes
+        check_rows(expected, selected)
+        if expected == both:
+            a, b = (view.visualRect(model.index(i, 0)) for i in both)
+            if key == "projectCards":
+                assert a.top() == b.top() and a.right() < b.left()
+            else:
+                assert a.left() == b.left() and a.bottom() < b.top()
+
+    both = [left_row, right_row]
+    for first, second, start in (("projectCards", "projectTable", left_row), ("projectTable", "projectCards", 0)):
+        search.setText("同名工程")
+        mode(first, both, start)
+        item = model.index(right_row, 0)
+        view.scrollTo(item)
+        app.processEvents()
+        position = view.visualRect(item).center()
+        assert view.indexAt(position) == item
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        check_rows(both, right_row)
+        report_for_a(dialog)
+        check_rows(both, right_row)
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier.ControlModifier, position)
+        check_rows(both, 0)
+        app.processEvents()
+        check_rows(both, 0)
+        assert not dialog.findChild(QPushButton, "detachRegisteredProject").isEnabled()
+        assert "尚未选择" in dialog.findChild(QLabel, "selectedProject").text()
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=position)
+        check_rows(both, right_row)
+        mode(second, both, right_row)
+        for query in ("sim-204", right_id.lower()):
+            search.setText(query)
+            check_rows([right_row], right_row)
+            mode(first, [right_row], right_row)
+            mode(second, [right_row], right_row)
+        search.setText("SIM-101")
+        check_rows([left_row], 0)
+        assert selection_changes == [0]
+        mode(first, [left_row], 0)
+        search.setText("no-match")
+        mode(second, [], 0)
+        empty = dialog.findChild(QLabel, "emptyProjectList")
+        assert empty.isVisible() and "没有匹配的登记" in empty.text()
+        report_for_a(dialog)
+        check_rows([], 0)
+        dialog.findChild(QPushButton, "resetProjectFilters").click()
+        assert not empty.isVisible()
+        check_rows(both, 0)
+    dialog.reject()
+
 def detach(dialog, choice):
+    picker = dialog.findChild(QComboBox, "registeredProjects")
+    assert picker.currentData().folder == left
     pick(dialog, right)
+    view = dialog.findChild(QListView, "projectList")
+    dialog.findChild(QPushButton, "projectTable").click()
+    assert view.currentIndex().row() == picker.currentIndex()
+    handoff = dialog.findChild(QPlainTextEdit, "projectCenterHandoff")
+    seen = []
+    # Observe synchronous previews too: selecting the current project and then clearing it is unsafe.
+    handoff.textChanged.connect(lambda: seen.append(picker.currentData()))
     answer_question("确认解除接管", choice, dialog.findChild(QPushButton, "detachRegisteredProject").click)
     if choice == QMessageBox.StandardButton.Yes:
         assert "已解除接管" in dialog.findChild(QLabel, "projectCenterStatus").text()
+        def check_empty():
+            assert picker.currentData() is None
+            assert not view.currentIndex().isValid() and not view.selectionModel().selectedIndexes()
+            check_current(dialog)
+            assert not dialog.findChild(QLineEdit, "projectDirectory").text()
+            assert handoff.toPlainText() == "选择工程后读取原账本。"
+            assert dialog.findChild(QPlainTextEdit, "projectCenterSpecifications").toPlainText() == "选择工程后核验适用规范。"
+            for key in ("switchRegisteredProject", "copyCenterOnboard", "detachRegisteredProject"):
+                assert not dialog.findChild(QPushButton, key).isEnabled()
+        check_empty()
+        app.processEvents()
+        check_empty()
+        dialog.findChild(QPushButton, "projectCards").click()
+        app.processEvents()
+        check_empty()
+        report_for_a(dialog)
+        check_empty()
+        assert seen and all(item is None for item in seen)
+    else:
+        dialog.findChild(QPushButton, "projectCards").click()
+        app.processEvents()
+        assert picker.currentData().folder == right
+        assert view.currentIndex().row() == picker.currentIndex()
+        check_current(dialog)
     dialog.reject()
 
 def center(action):
@@ -2434,9 +2578,16 @@ assert session.workspace == left
 assert center(lambda dlg: take_over(dlg, QMessageBox.StandardButton.Yes))
 assert session.workspace == right
 right_slot = personal_state_root(right)
+right_id = session.engine.rootObjects()[0].property("currentProjectId")
 assert left_slot != right_slot
 assert center(lambda dlg: switch(dlg, left))
 assert not center(lambda dlg: switch(dlg, right, replace=True))
+original_window = session.engine.rootObjects()[0]
+left_id = original_window.property("currentProjectId")
+original_clipboard = app.clipboard().text()
+before = [(path, path.read_bytes()) for root in (left, right) for path in root.iterdir() if path.is_file()]
+assert not center(browse)
+assert all(path.read_bytes() == content for path, content in before)
 assert not center(lambda dlg: detach(dlg, QMessageBox.StandardButton.Cancel))
 assert personal_state_root(right) == right_slot
 assert not center(lambda dlg: detach(dlg, QMessageBox.StandardButton.Yes))
@@ -2452,6 +2603,17 @@ assert personal_state_root(right) == right_slot
 assert (right / ".git" / "config").read_bytes() == config
 assert (right / "note.txt").read_bytes() == b"synthetic note"
 assert shutdown_cockpit(session.engine, session.bridge)
+
+session = PersonalCockpit(base / "demo", lambda: None)
+def preview_without_current(dialog):
+    pick(dialog, right)
+    assert right_id in dialog.findChild(QLabel, "selectedProject").text()
+    assert dialog.findChild(QPushButton, "switchRegisteredProject").isEnabled()
+    report_button = dialog.findChild(QPushButton, "viewOnboardReport")
+    assert not report_button.isEnabled()
+    assert session.workspace is None and session.engine is None
+    dialog.reject()
+assert not center(preview_without_current)
 """
 
 
@@ -2467,6 +2629,187 @@ def test_portable_project_center_switch_takeover_and_detach_same_name_projects(
         env=env, capture_output=True, encoding="utf-8", timeout=45,
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+_GUI_CONNECTION_SCRIPT = r"""
+import hashlib
+import os
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+base = Path(sys.argv[1])
+if len(sys.argv) > 2:
+    sys.path.insert(0, sys.argv[2])
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QComboBox, QLabel, QListView, QPlainTextEdit, QPushButton
+from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.github_integration import save_github_enabled
+from auto_pm.application.core.paths import read_workspace_preference
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace
+from auto_pm.infrastructure.studio_window import window_session_alive
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+app = QApplication([])
+app.setQuitOnLastWindowClosed(False)
+left, right = [base / letter / "同名工程" for letter in ("a", "b")]
+for folder, number in ((left, "SIM-101"), (right, "SIM-204")):
+    folder.mkdir(parents=True)
+    (folder / ".copier-answers.yml").write_text(
+        f"project_id: {number}\nproject_name: 同名工程\nstack: python\n", encoding="utf-8")
+    save_github_enabled(folder, False)
+subprocess.run(["git", "-C", str(left), "init", "-q"], check=True)
+slot = register_personal_workspace(left)
+other = register_personal_workspace(right)
+pid = "LOCAL-" + slot.name[:16].upper()
+other_id = "LOCAL-" + other.name[:16].upper()
+note = DailyTriageService(left).record(pid, "Synthetic A", request_id="REQ-SIM-101")
+
+outbound = []
+def guard(event, args):
+    if (event in ("socket.getaddrinfo", "urllib.Request")
+            or event == "socket.connect" and args[0].family in (socket.AF_INET, socket.AF_INET6)
+            or event == "subprocess.Popen" and Path(os.fsdecode(args[0])).stem.lower() == "gh"):
+        outbound.append(event)
+        raise AssertionError("offline")
+sys.addaudithook(guard)
+
+def snapshot(bound=slot):
+    # The Windows session holds a byte-range lock. Verify it via the owner's open handle.
+    owner = session.bridge._window_session
+    assert owner is not None and window_session_alive(bound / ".auto-pm", owner.token)
+    result = {}
+    for root in (left, right, base / "profile"):
+        for path in root.rglob("*"):
+            stat = path.stat()
+            if path == owner._path:
+                assert os.path.samestat(stat, os.fstat(owner._handle.fileno())) and stat.st_size == 1
+                value = owner.token
+            else:
+                value = None if path.is_dir() else hashlib.sha256(path.read_bytes()).digest()
+            result[path] = (stat.st_ino, stat.st_mtime_ns, value)
+    assert owner._path in result
+    return result
+
+def button(widget, name):
+    control = widget.findChild(QPushButton, name)
+    assert control and control.isVisible()
+    return control
+
+def check_body(reader):
+    body = reader.findChild(QPlainTextEdit, "reportMarkdown")
+    text = body.toPlainText()
+    assert body.isReadOnly() and pid in text and other_id not in text
+    assert note["request_id"] in text and note["note_id"] in text
+    reader.reject()
+
+def check_page(page):
+    text = "\n".join(label.text() for label in page.findChildren(QLabel))
+    assert "SIM-101" in text and pid in text and other_id not in text and "SIM-204" not in text
+    assert "离线" in text and "远端门禁    未核验" in text and "来源" in text
+    assert "未绑定规范库" in text and "原单核对" in text and "零工单" not in text
+    assert "恢复营业不代表工单获批" in text and "本页不联网" in text
+    assert ("已暂停" if reopened else "营业中") in page.findChild(QLabel,"connectionStudio").text()
+    assert {b.objectName() for b in page.findChildren(QPushButton)} == {"backToLobby", "connectionReport"}
+    report = button(page, "connectionReport")
+    assert report.isEnabled()
+    with expect_dialog(QDialog, "只读体检报告", check_body):
+        QTest.mouseClick(report, Qt.MouseButton.LeftButton)
+    QTest.mouseClick(button(page, "backToLobby"), Qt.MouseButton.LeftButton)
+
+def refused(page):
+    assert "未核验" in page.findChild(QLabel, "connectionUnknown").text()
+    assert not page.findChild(QLabel, "connectionProject")
+    assert not button(page, "connectionReport").isEnabled()
+    QTest.keyClick(page, Qt.Key.Key_Escape)
+
+def browse(dlg):
+    picker = dlg.findChild(QComboBox, "registeredProjects")
+    view = dlg.findChild(QListView, "projectList")
+    idx = next(i for i in range(1,picker.count()) if picker.itemData(i).folder == right)
+    index = view.model().index(idx,0)
+    view.scrollTo(index)
+    app.processEvents()
+    QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(index).center())
+    prior = snapshot()
+    clipboard = app.clipboard().text()
+    for width in (1120,760):
+        dlg.resize(width,600)
+        app.processEvents()
+        link = button(dlg, "openConnections")
+        assert link.text() == "连接与恢复" and link.visibleRegion().contains(link.rect().center())
+        assert picker.currentData().folder == right
+        with expect_dialog(QDialog, "连接与恢复", check_page):
+            QTest.mouseClick(link, Qt.MouseButton.LeftButton)
+        assert picker.currentData().folder == right and session.workspace == left
+        assert session.engine.rootObjects()[0].property("currentProjectId") == pid
+        assert read_workspace_preference() == left and app.clipboard().text() == clipboard
+        assert prior == snapshot()
+    if not reopened:
+        moved = base / "original"
+        left.rename(moved)
+        try:
+            left.mkdir()
+            with expect_dialog(QDialog, "连接与恢复", refused):
+                QTest.mouseClick(link, Qt.MouseButton.LeftButton)
+            assert not list(left.iterdir()) and picker.currentData().folder == right
+        finally:
+            left.rmdir()
+            moved.rename(left)
+    dlg.reject()
+
+for reopened in (False, True):
+    session = PersonalCockpit(base / "demo", lambda: None)
+    session.open_folder(read_workspace_preference() if reopened else left, restore=True)
+    try:
+        with expect_dialog(QDialog, "工程中心", browse):
+            assert not session.choose_folder()
+        assert session.workspace == left and not outbound
+    finally:
+        assert shutdown_cockpit(session.engine, session.bridge)
+
+def other_current(dlg):
+    picker = dlg.findChild(QComboBox, "registeredProjects")
+    picker.setCurrentIndex(next(i for i in range(1, picker.count()) if picker.itemData(i).folder == left))
+    def inspect(page):
+        text = "\n".join(label.text() for label in page.findChildren(QLabel))
+        assert other_id in text and pid not in text and "SIM-204" in text
+        assert "本地草稿" in text and "体检为零工单" in text and "营业中" not in text
+        page.reject()
+    prior = snapshot(other)
+    with expect_dialog(QDialog, "连接与恢复", inspect):
+        QTest.mouseClick(button(dlg, "openConnections"), Qt.MouseButton.LeftButton)
+    assert snapshot(other) == prior and picker.currentData().folder == left
+    assert session.workspace == right and not (right / ".git").exists()
+    dlg.reject()
+
+session = PersonalCockpit(base / "demo", lambda: None)
+session.open_folder(right, restore=True)
+try:
+    with expect_dialog(QDialog, "工程中心", other_current):
+        assert not session.choose_folder()
+finally:
+    assert shutdown_cockpit(session.engine, session.bridge)
+assert not outbound
+"""
+
+
+def test_connection_page_tracks_open_project_without_writes_or_network(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    script = tmp_path / "connections.py"
+    script.write_text(_GUI_DIALOG_DRIVER + _GUI_CONNECTION_SCRIPT, encoding="utf-8")
+    env, installed = _child_env(isolated_profile)
+    source = [] if installed else [str(Path(auto_pm.__file__).resolve().parents[1])]
+    proc = subprocess.run(
+        [sys.executable, "-X", "utf8", str(script), str(tmp_path), *source],
+        env=env, capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 _GUI_DETACHED_REBIND_SCRIPT = r"""
@@ -2555,8 +2898,22 @@ def target(dialog):
         QFileDialog.getExistingDirectory = lambda *args: str(project)
         next(button for button in dialog.findChildren(QPushButton) if button.text() == "选择目录…").click()
 
+def check_detached_row(dialog, expected):
+    if route != "selected" or kind != "root":
+        return
+    def inspect(page):
+        assert "尚未进入工程" in page.findChild(QLabel, "connectionUnknown").text()
+        assert not page.findChild(QPushButton, "connectionReport").isEnabled()
+        row, = page.findChildren(QLabel, "detachedRegistration")
+        assert expected in row.text() and pid in row.text()
+        page.reject()
+    with expect_dialog(QDialog, "连接与恢复", inspect):
+        dialog.findChild(QPushButton, "openConnections").click()
+    assert session.workspace is None and store.db_path.read_bytes() == before
+
 def pending(dialog):
     target(dialog)
+    check_detached_row(dialog, "原绑定待恢复")
     picker = dialog.findChild(QComboBox, "registeredProjects")
     assert picker.currentData().folder == project
     assert "原登记待恢复" in picker.currentText()
@@ -2611,6 +2968,7 @@ title = "重新接管此工程？" if kind == "root" else "重新接管此子工
 
 def second_confirmation(dialog):
     target(dialog)
+    check_detached_row(dialog, "绑定已恢复，仍未接管")
     picker = dialog.findChild(QComboBox, "registeredProjects")
     assert picker.currentData().folder == project and "绑定已恢复，仍未接管" in picker.currentText()
     recover = dialog.findChild(QPushButton, "recoverGitBinding")
@@ -2633,6 +2991,7 @@ assert not center(bound)
 
 def unavailable(dialog):
     target(dialog)
+    check_detached_row(dialog, "原绑定未核验")
     picker = dialog.findChild(QComboBox, "registeredProjects")
     assert "原绑定不可用" in picker.currentText()
     assert "无法核验" in dialog.findChild(QLabel, "projectCenterDetail").text()
@@ -3354,6 +3713,9 @@ def wait_for_snapshot():
     assert time.monotonic() < deadline, "snapshot preparation exceeded its budget"
 
 def take(dlg, folder, choice):
+    if session.engine is None:
+        assert not button(dlg, "viewOnboardReport").isEnabled()
+        assert "尚无已登记" in dlg.findChild(QLabel, "emptyProjectList").text()
     dlg.findChild(QLineEdit, "projectDirectory").setText(str(folder))
     def answer(question):
         if choice == QMessageBox.StandardButton.Yes:
@@ -3404,6 +3766,13 @@ def go(dlg, number):
 
 def preview(dlg):
     dlg.resize(760, 600)
+    app.processEvents()
+    for key in ("createTypedProject", "takeOverExistingProject", "viewOnboardReport",
+                "switchRegisteredProject", "copyCenterOnboard", "detachRegisteredProject", "recoverGitBinding"):
+        control = button(dlg, key)
+        bounds = control.rect().translated(control.mapTo(dlg, control.rect().topLeft()))
+        assert control.isVisible() and dlg.rect().contains(bounds)
+    assert "尚无首次提交" in dlg.findChild(QLabel, "currentBaseline").text()
     assert "SIM-204" in dlg.findChild(QLabel, "currentProject").text()
     category = dlg.findChild(QComboBox, "projectCategory")
     assert category.findText("未分类") >= 0 and category.findText("工具") >= 0
@@ -3414,7 +3783,12 @@ def preview(dlg):
     category.setCurrentText("未分类")
     dlg.findChild(QComboBox, "registrationStatus").setCurrentText("已接管")
     pick(dlg, "SIM-101")
-    assert session.workspace == right and not button(dlg, "viewOnboardReport").isEnabled()
+    assert session.workspace == right and button(dlg, "viewOnboardReport").isEnabled()
+    def check_report(reader):
+        assert left_id not in inspect(reader, right_id, "尚无首次提交", note)
+    with expect_dialog(QDialog, "只读体检报告", check_report):
+        button(dlg, "viewOnboardReport").click()
+    assert "SIM-101" in dlg.findChild(QLabel, "selectedProject").text()
     assert "SIM-204" in dlg.findChild(QLabel, "currentProject").text()
     dlg.findChild(QLineEdit, "projectSearch").setText("missing")
     assert not button(dlg, "switchRegisteredProject").isEnabled()
@@ -3424,6 +3798,11 @@ def preview(dlg):
     assert session.workspace == right
     button(dlg, "resetProjectFilters").click()
     assert not button(dlg, "switchRegisteredProject").isEnabled()
+    pick(dlg, f"LOCAL-{slot_team.name[:16].upper()}")
+    assert not button(dlg, "switchRegisteredProject").isEnabled()
+    assert not button(dlg, "copyCenterOnboard").isEnabled()
+    with expect_dialog(QDialog, "只读体检报告", check_report):
+        button(dlg, "viewOnboardReport").click()
     pick(dlg, "SIM-101")
     prior = session.engine.rootObjects()[0]
     moved = left.with_name("away")

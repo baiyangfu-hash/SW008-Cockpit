@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QSignalBlocker, Qt
+from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QSignalBlocker, QSize, Qt
+from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -13,6 +14,9 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListView,
     QPushButton,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
     QVBoxLayout,
     QWidget,
 )
@@ -61,12 +65,84 @@ class Listing:
                    kind_label(project.kind), project.display_status)
 
 
+_COLUMNS = (("工程 / 目录", 42), ("工程编号", 21), ("分类", 14), ("登记状态", 23))
+
+
+class _ProjectRows(QStyledItemDelegate):
+    """Change the presentation only. Keep the original list items and accessible names."""
+
+    def __init__(self, browser: ProjectBrowser) -> None:
+        super().__init__(browser.view)
+        self.browser = browser
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
+        view = self.browser.view
+        line = option.fontMetrics.height() + 3
+        if self.browser.cards.isChecked():
+            # Reserve the scrollbar before wrapping so its appearance cannot change the column count.
+            width = view.maximumViewportSize().width() - view.verticalScrollBar().sizeHint().width() - 2
+            return QSize(width // 2 if width >= max(420, 20 * line) else width, 4 * line + 22)
+        return QSize(view.viewport().width(), 2 * line + 10)
+
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem,
+              index: QModelIndex | QPersistentModelIndex) -> None:
+        if not 1 <= index.row() <= len(self.browser.rows):
+            return
+        row = self.browser.rows[index.row() - 1]
+        current = row.project == self.browser.current_project
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        cards = self.browser.cards.isChecked()
+        area = option.rect.adjusted(3, 3, -3, -3) if cards else option.rect.adjusted(0, 0, -1, -1)
+        line = option.fontMetrics.height() + 3
+        painter.save()
+        painter.setClipRect(option.rect)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(QColor("#1d3451" if selected else "#182331"))
+        painter.setPen(QColor("#88baff" if selected else "#2e625f" if current else "#2a394c"))
+        painter.drawRoundedRect(area, 7 if cards else 0, 7 if cards else 0)
+
+        def label(box: QRect, text: str, color: str = "#b2c4da", bold: bool = False) -> None:
+            font = option.font
+            font.setBold(bold)
+            painter.setFont(font)
+            painter.setPen(QColor(color))
+            visible = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideMiddle, box.width())
+            painter.drawText(box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, visible)
+
+        number = row.number or "无业务编号"
+        path = str(row.project.folder)
+        accent = "#6ee1c9" if current else "#a9ceff"
+        if cards:
+            box = QRect(area.left() + 10, area.top() + 6, area.width() - 20, line)
+            marker = "当前工程" if current else "正在预览" if selected else ""
+            marker = marker or ("工程编号" if row.number else "登记编号")
+            label(box, f"{marker}   ·   {row.number or row.project.project_id}", accent)
+            label(box.translated(0, line), row.name, "#f2f6ff", True)
+            label(box.translated(0, 2 * line), path)
+            label(box.translated(0, 3 * line + 4), f"{row.category}   ·   {row.status}", accent)
+        else:
+            x = area.left()
+            title = ("当前  " if current else "") + row.name
+            fields = (title, number, row.category, row.status)
+            for column, ((_, portion), value) in enumerate(zip(_COLUMNS, fields, strict=True)):
+                width = area.width() * portion // 100
+                cell = QRect(x + 5, area.top() + 4, width - 8, line)
+                if column == 0:
+                    label(cell, value, accent if current else "#f2f6ff", True)
+                    label(cell.translated(0, line), path)
+                else:
+                    label(cell.translated(0, line // 2), value)
+                x += width
+        painter.restore()
+
+
 class ProjectBrowser(QWidget):
     """Keep the original picker as the single item model and selection controller."""
 
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[Listing] = []
+        self.current_project: CenterProject | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         bar = QHBoxLayout()
@@ -90,6 +166,29 @@ class ProjectBrowser(QWidget):
             filters.addWidget(combo, 1)
             combo.currentIndexChanged.connect(self.filter)
         layout.addLayout(filters)
+        modes = QHBoxLayout()
+        self.count = QLabel()
+        self.count.setObjectName("projectCount")
+        modes.addWidget(self.count, 1)
+        self.cards = QPushButton("卡片")
+        table = QPushButton("表格")
+        for button, key in ((self.cards, "projectCards"), (table, "projectTable")):
+            button.setObjectName(key)
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setAutoDefault(False)
+            button.setStyleSheet("QPushButton:checked { background: #274867; color: white; }")
+            modes.addWidget(button)
+        self.cards.setChecked(True)
+        layout.addLayout(modes)
+        self.header = QWidget()
+        header = QHBoxLayout(self.header)
+        header.setContentsMargins(10, 0, 4, 0)
+        header.setSpacing(0)
+        for title, portion in _COLUMNS:
+            header.addWidget(QLabel(title), portion)
+        self.header.hide()
+        layout.addWidget(self.header)
         self.picker = QComboBox(self)
         self.picker.setObjectName("registeredProjects")
         self.picker.hide()
@@ -97,29 +196,51 @@ class ProjectBrowser(QWidget):
         self.view.setModel(self.picker.model())
         self.view.setAccessibleName("已登记工程")
         self.view.setObjectName("projectList")
+        self.view.setStyleSheet("QListView#projectList { background: #101923; padding: 3px; }")
+        self.view.setItemDelegate(_ProjectRows(self))
+        self.view.setFlow(QListView.Flow.LeftToRight)
+        self.view.setWrapping(True)
+        self.view.setResizeMode(QListView.ResizeMode.Adjust)
         self.view.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
         self.view.setMinimumHeight(128)
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.view.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
         self.view.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        self.view.selectionModel().currentChanged.connect(self._choose)
+        self.view.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self.view.selectionModel().selectionChanged.connect(self._choose)
         self.picker.currentIndexChanged.connect(self.highlight)
+        self.empty = QLabel(self.view.viewport())
+        self.empty.setObjectName("emptyProjectList")
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setWordWrap(True)
+        self.empty.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        QVBoxLayout(self.view.viewport()).addWidget(self.empty)
         layout.addWidget(self.view, 1)
-        self.count = QLabel()
-        self.count.setObjectName("projectCount")
-        layout.addWidget(self.count)
+        self.cards.toggled.connect(self._change_layout)
         self.search.textChanged.connect(self.filter)
         reset.clicked.connect(self.reset)
 
-    def _choose(self, index: QModelIndex) -> None:
-        if index.row() > 0 and not self.view.isRowHidden(index.row()):
-            self.picker.setCurrentIndex(index.row())
+    def _change_layout(self, cards: bool) -> None:
+        self.header.setVisible(not cards)
+        if (layout := self.layout()) is not None:
+            layout.activate()
+        self.view.doItemsLayout()
+        if self.picker.currentIndex() > 0:
+            self.view.scrollTo(self.picker.model().index(self.picker.currentIndex(), 0))
+
+    def _choose(self) -> None:
+        # Ctrl-click can deselect the current index without moving keyboard focus.
+        indexes = self.view.selectionModel().selectedIndexes()
+        row = indexes[0].row() if len(indexes) == 1 else 0
+        self.picker.setCurrentIndex(row if row > 0 and not self.view.isRowHidden(row) else 0)
 
     def highlight(self, index: int) -> None:
         with QSignalBlocker(self.view.selectionModel()):
             self.view.setCurrentIndex(self.picker.model().index(index, 0) if index > 0 else QModelIndex())
 
     def populate(self, projects: tuple[CenterProject, ...], current: CenterProject | None,
-                 initial: Path | None) -> None:
+                 initial: Path | None, *, select_default: bool = True) -> None:
+        self.current_project = current
         self.rows = [Listing.read(project) for project in projects]
         for combo, title, values in (
             (self.category, "全部分类", {row.category for row in self.rows}),
@@ -143,7 +264,7 @@ class ProjectBrowser(QWidget):
                 self.picker.setItemData(self.picker.count() - 1, str(project.folder), Qt.ItemDataRole.ToolTipRole)
         self.filter()
         matches = [i for i, row in enumerate(self.rows, 1)
-                   if (row.project == current if current else row.project.folder == initial)]
+                   if select_default and (row.project == current if current else row.project.folder == initial)]
         with QSignalBlocker(self.picker):
             self.picker.setCurrentIndex(matches[0] if len(matches) == 1 else 0)
         self.highlight(self.picker.currentIndex())
@@ -167,4 +288,7 @@ class ProjectBrowser(QWidget):
                 visible += int(match)
         if selected > 0 and self.view.isRowHidden(selected):
             self.picker.setCurrentIndex(0)
-        self.count.setText(f"已显示 {visible} / {len(self.rows)} 个工程" if visible else "未找到工程")
+        self.count.setText(f"已显示 {visible} / {len(self.rows)} 个工程")
+        self.empty.setText("没有匹配的登记\n可清除筛选，再选择工程。" if self.rows else
+                           "尚无已登记的工程\n可接管本地目录，或新建工程。")
+        self.empty.setVisible(not visible)

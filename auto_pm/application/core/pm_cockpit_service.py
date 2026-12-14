@@ -212,7 +212,7 @@ class PmCockpitService:
         if store_note:
             notices.append(store_note)
         proof = ApprovalProofService(self._control_root).cockpit_readiness()
-        if proof.status == "BLOCKED":
+        if proof.reason:
             notices.append(proof.reason)
         for mapping in mappings:
             if store_note:

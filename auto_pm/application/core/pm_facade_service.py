@@ -90,6 +90,7 @@ from auto_pm.contracts.plan_checklist import (
     plan_checklist_problems,
     plan_checklist_refusal,
 )
+from auto_pm.contracts.planning_workflow import ScopeApprovalStage
 from auto_pm.contracts.pm_facade import (
     PlanningApprovalResult,
     PlanningDraft,
@@ -1056,6 +1057,50 @@ class PmFacadeService:
             return self._store.list_planning_drafts(subject_project_id)
         except ContinuityStoreError as error:
             raise PmFacadeError(str(error)) from error
+
+    def review_change_scope(
+        self, change: ChangeRequest, *, control_root: Path,
+    ) -> SubmittedPlanningScopeCard | None:
+        """Read only the card bound to this CHG. Never substitute the project's focused Mission."""
+        if self._workspace_root != control_root or self._store.workspace_root != control_root:
+            raise PmFacadeError("范围卡及原工程来源不符")
+        pid, number = change.project_id, change.change_number
+        drafts = [d for d in self.list_planning_drafts(pid) if d.change_id == number]
+        if not drafts:
+            return None
+        if len(drafts) != 1:
+            raise PmFacadeError("变更关联的原请求有歧义")
+        entry = drafts[0]
+        request = entry.draft.request_id
+        filing, item = self._planning_classification(request, pid, None, "")
+        self._validate_planning_change(entry.draft, number, change, filing, item)
+        if not entry.card_revision:
+            return None
+        pending = [s for s in self.list_pending_planning_scope_cards(pid)
+                   if s.card.change_id == number or s.card.request_id == request]
+        if not pending and entry.approval_stage == ScopeApprovalStage.HANDED_OFF:
+            missions = [m for m in self._store.list_missions(pid, include_terminal=True)
+                        if m.authority.change_id == number]
+            if len(missions) != 1:
+                raise PmFacadeError("无法唯一定位原工单")
+            mission = missions[0]
+            binding = self._store.planning_request_for_mission(mission)
+            if not binding or binding[0] != request:
+                raise PmFacadeError("原工单与请求绑定不符")
+            saved = self._store.get_submitted_planning_scope_card(*binding)
+            if self.recover_planning_scope_card(mission.mission_id) != saved.card:
+                raise PmFacadeError("原工单与范围卡不符")
+        elif len(pending) == 1:
+            saved = pending[0]
+        else:
+            raise PmFacadeError("无法唯一定位原范围卡")
+        card = saved.card
+        if (saved.superseded or saved.revision != entry.card_revision
+                or saved.approval_stage != entry.approval_stage
+                or (card.subject_project_id, card.change_id, card.request_id) != (pid, number, request)
+                or card.recompute_plan_hash() != card.plan_hash):
+            raise PmFacadeError("范围卡版本或身份不符")
+        return saved
 
     def list_pending_planning_scope_cards(
         self, subject_project_id: str

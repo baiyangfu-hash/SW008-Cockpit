@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import json
-import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
-from auto_pm.application.core.approval_proof_service import (
-    REGISTRY_RELATIVE_PATH,
-    ApprovalProofError,
-    ApprovalProofService,
-    parse_registry,
-)
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.approval_registry_diagnostics import inspect_registration
 from auto_pm.application.core.studio_state_service import (
     _authority_root,
     _committed_roster,
@@ -21,10 +15,7 @@ from auto_pm.application.core.studio_state_service import (
     studio_operating_status,
 )
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
-from auto_pm.infrastructure.control_root_guard import (
-    require_control_root,
-    require_safe_workspace_path,
-)
+from auto_pm.infrastructure.control_root_guard import require_control_root
 from auto_pm.ui.agent_handoff import installed_cli_argv
 
 MANUAL = (
@@ -42,126 +33,10 @@ def _status(kind: str, message: str) -> dict[str, Any]:
     }
 
 
-_INDEX_WARNING = "暂存登记与工作区不一致或无法核验，请先核对将提交的负责人和编号。"
-
-
-def _initial_branch(service: ApprovalProofService) -> bool:
-    """Only an absent local branch with no other refs can be a first commit."""
-    symbolic = service._git("symbolic-ref", "-q", "HEAD")
-    ref = symbolic.stdout.decode("utf-8").removesuffix("\n")
-    if symbolic.returncode or symbolic.stderr or not ref.startswith("refs/heads/"):
-        return False
-    valid = service._git("check-ref-format", ref)
-    if valid.returncode or valid.stderr:
-        return False
-    exists = service._git("show-ref", "--verify", "--quiet", ref)
-    refs = service._git("for-each-ref", "--count=1")
-    return (
-        exists.returncode == 1
-        and not exists.stderr
-        and not refs.returncode
-        and not refs.stderr
-        and not refs.stdout
-    )
-
-
-def _index_agrees(service: ApprovalProofService, content: bytes | None, *, committed: bool) -> bool:
-    """Read only the exact stage-zero blob. Missing is OK before the first add."""
-    try:
-        staged = service._git("ls-files", "--stage", "-z", "--", REGISTRY_RELATIVE_PATH)
-        if staged.returncode or staged.stderr:
-            return False
-        if not staged.stdout:
-            return not committed
-        header, _, name = staged.stdout.partition(b"\t")
-        if content is None or name != REGISTRY_RELATIVE_PATH.encode() + b"\0":
-            return False
-        mode, oid, stage = header.split()
-        if stage != b"0" or mode not in (b"100644", b"100755"):
-            return False
-        blob = service._git("cat-file", "blob", oid.decode("ascii"))
-        return (
-            not blob.returncode
-            and not blob.stderr
-            and blob.stdout.replace(b"\r\n", b"\n") == content.replace(b"\r\n", b"\n")
-        )
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        return False
-
-
 def _registry(root: Path) -> dict[str, Any]:
     service = ApprovalProofService(root)
-    keys, problem, enclosing = service._read_policy()
-    if enclosing:
-        return _status("blocked", "上级工作空间管理批准登记，请回原控制根核对。")
-    if keys:
-        try:
-            owner = service.committed_studio_owner()
-        except ApprovalProofError:
-            return _status(
-                "ambiguous", "无法唯一核实负责人。请核对原登记中的 studio_owner_key_id。"
-            )
-        active = f"已生效负责人 {owner.approver} · key ID {owner.key_id}"
-        try:
-            path = require_safe_workspace_path(root, service.registry_path, label="批准登记")
-            raw = path.read_bytes() if path.is_file() and path.stat().st_nlink == 1 else None
-            if not _index_agrees(service, raw, committed=True):
-                return _status(
-                    "changed", active + "。仍按原登记核验，新口令尚未生效。" + _INDEX_WARNING
-                )
-            if raw is not None and parse_registry(raw.decode("utf-8")) == keys:
-                head = service._git("show", f"HEAD:{REGISTRY_RELATIVE_PATH}")
-                if (
-                    not head.returncode
-                    and not head.stderr
-                    and json.loads(head.stdout) == json.loads(raw)
-                ):
-                    return _status("ready", active)
-        except (OSError, RuntimeError, ValueError):
-            pass
-        return _status(
-            "changed",
-            active
-            + "。工作区登记有变化或不可读，仍按原登记核验。新口令尚未生效，请核对负责人编号。",
-        )
-
-    path = require_safe_workspace_path(root, service.registry_path, label="批准登记")
-    head = service._git("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    if head.returncode or head.stderr:
-        if head.returncode != 1 or head.stderr or not _initial_branch(service):
-            return _status("damaged", "无法核验原 Git 提交，请核对原登记，勿覆盖。")
-    else:
-        listed = service._git("ls-tree", "--name-only", "HEAD", "--", REGISTRY_RELATIVE_PATH)
-        if listed.returncode or listed.stderr or listed.stdout.strip():
-            return _status("damaged", "已提交登记损坏或不可读，请按原治理流程核对，勿覆盖登记。")
-    history = service._git("rev-list", "-n", "1", "--all", "--reflog", "--", REGISTRY_RELATIVE_PATH)
-    if history.returncode or history.stderr or history.stdout.strip():
-        return _status("blocked", "原登记曾启用或历史无法核验，请按原治理流程核对，勿重新登记。")
-    if os.path.lexists(path):
-        if not path.is_file() or path.stat().st_nlink != 1:
-            return _status("blocked", "登记路径异常，请核对原登记。")
-        try:
-            raw = path.read_bytes()
-            if not _index_agrees(service, raw, committed=False):
-                return _status("blocked", _INDEX_WARNING)
-            content = raw.decode("utf-8")
-            working = parse_registry(content)
-            data = json.loads(content)
-        except (ApprovalProofError, ValueError, OSError):
-            return _status("damaged", "工作区登记损坏或不可读，请核对原登记，勿覆盖。")
-        if (
-            len(working) != 1
-            or data.get("studio_owner_key_id", working[0].key_id) != working[0].key_id
-        ):
-            return _status("ambiguous", "登记尚未提交，须先核对负责人归属和 studio_owner_key_id。")
-        return _status(
-            "pending", f"待本人提交 · {working[0].approver} · key ID {working[0].key_id}"
-        )
-    if not _index_agrees(service, None, committed=False):
-        return _status("blocked", _INDEX_WARNING)
-    if problem:
-        return _status("blocked", "无法核实原登记或暂存区，请按原治理流程核对。")
-    return _status("first", "尚未登记本人口令。首次登记只写工作区文件，提交后才生效。")
+    result = inspect_registration(service, *service._read_policy())
+    return _status(result.kind, result.message)
 
 
 def enrollment_status(root: Path, project_id: str) -> dict[str, Any]:

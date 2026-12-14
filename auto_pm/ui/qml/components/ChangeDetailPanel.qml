@@ -21,6 +21,8 @@ GlassPanel {
     property var changeDetail: ({})
     property string changeNumber: ""
     property string projectId: ""
+    property bool reviewOnly: false
+    readonly property var scope: (reviewOnly && changeDetail.scope) || ({})
 
     // ── 信号 ────────────────────────────────────────────
     signal statusChanged()
@@ -57,7 +59,7 @@ GlassPanel {
     }
 
     function _doTransition(targetStatus) {
-        if (typeof changeBridge === "undefined" || changeBridge === null) return
+        if (root.reviewOnly || typeof changeBridge === "undefined" || changeBridge === null) return
         var cmd = {
             "change_id": root.changeNumber,
             "target_status": targetStatus,
@@ -78,7 +80,7 @@ GlassPanel {
     property var timeline: []
 
     function _loadTimeline() {
-        if (typeof changeBridge === "undefined" || changeBridge === null) return
+        if (root.reviewOnly || typeof changeBridge === "undefined" || changeBridge === null) return
         if (root.changeNumber === "") return
         root.timeline = changeBridge.getChangeTimeline(root.changeNumber, root.projectId)
     }
@@ -98,17 +100,20 @@ GlassPanel {
 
     // ── 详情内容 ────────────────────────────────────────
     ScrollView {
+        id: sheet
         anchors.fill: parent
-        anchors.margins: Theme.spacingLg
+        anchors.margins: root.reviewOnly ? Theme.spacingMd : Theme.spacingLg
         visible: root.changeNumber !== ""
         clip: true
 
         ColumnLayout {
-            width: parent.width
+            width: root.reviewOnly ? sheet.availableWidth : parent.width
             spacing: Theme.spacingMd
 
             // ── 标题 + 状态流转按钮 ─────────────────────
             RowLayout {
+                visible: !root.reviewOnly
+                enabled: !root.reviewOnly
                 Layout.fillWidth: true
                 spacing: Theme.spacingSm
 
@@ -139,7 +144,7 @@ GlassPanel {
 
                 // 状态流转按钮（根据当前状态动态显示）
                 Repeater {
-                    model: root.changeDetail.status ? root._getNextStatuses(root.changeDetail.status) : []
+                    model: !root.reviewOnly && root.changeDetail.status ? root._getNextStatuses(root.changeDetail.status) : []
 
                     PrimaryButton {
                         text: "→" + root._statusLabel(modelData)
@@ -153,6 +158,8 @@ GlassPanel {
 
             // ── 状态 + 领域 + 紧急程度 badges ────────────
             RowLayout {
+                visible: !root.reviewOnly
+                enabled: !root.reviewOnly
                 Layout.fillWidth: true
                 spacing: Theme.spacingSm
 
@@ -178,6 +185,7 @@ GlassPanel {
             // ── 基本信息 ──────────────────────────────────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "基本信息"
                 bodyText: "变更编号: " + (root.changeDetail.change_number || "") + "\n" +
                           "项目编号: " + (root.changeDetail.project_id || "") + "\n" +
@@ -193,20 +201,37 @@ GlassPanel {
             // ── 变更背景 ──────────────────────────────────
             Card {
                 Layout.fillWidth: true
-                title: "§4 变更背景"
+                plainBody: root.reviewOnly
+                title: root.reviewOnly ? "变更背景" : "§4 变更背景"
                 bodyText: root.changeDetail.background || "（未填写）"
             }
 
             // ── 变更必要性 ────────────────────────────────
             Card {
                 Layout.fillWidth: true
-                title: "§4 变更必要性"
+                plainBody: root.reviewOnly
+                title: root.reviewOnly ? "为什么变更" : "§4 变更必要性"
                 bodyText: root.changeDetail.necessity || "（未填写）"
+            }
+
+            Repeater {
+                model: !root.reviewOnly ? [] : [
+                    ["改动范围", root.scope.paths],
+                    ["不做什么", root.scope.nonGoals],
+                    ["验收条目", root.scope.criteria]
+                ]
+                delegate: Card {
+                    Layout.fillWidth: true
+                    plainBody: true
+                    title: modelData[0]
+                    bodyText: modelData[1] && modelData[1].length ? modelData[1].join("\n") : "未核验"
+                }
             }
 
             // ── 风险评估 ──────────────────────────────────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "§6 风险评估"
                 bodyText: "风险等级: " + (root.changeDetail.risk_level || "未评估") + "\n" +
                           "缓解措施: " + (root.changeDetail.mitigation || "未填写") + "\n" +
@@ -216,6 +241,7 @@ GlassPanel {
             // ── 参考依据 ──────────────────────────────────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "§4 参考依据"
                 bodyText: root.changeDetail.references || "（无）"
             }
@@ -223,6 +249,7 @@ GlassPanel {
             // ── §9 实施记录（从 sections dict 取文本）────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "§9 实施记录"
                 bodyText: ((root.changeDetail.sections || {})["9"]) || "（未填写）"
             }
@@ -230,6 +257,7 @@ GlassPanel {
             // ── §10 验证项（从 sections dict 取文本）─────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "§10 变更验证"
                 bodyText: ((root.changeDetail.sections || {})["10"]) || "（未填写）"
             }
@@ -237,6 +265,7 @@ GlassPanel {
             // ── 审批时间线 ────────────────────────────────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "审批时间线"
 
                 ColumnLayout {
@@ -294,6 +323,7 @@ GlassPanel {
             // ── 文件路径 ──────────────────────────────────
             Card {
                 Layout.fillWidth: true
+                visible: !root.reviewOnly
                 title: "变更单文件"
                 bodyText: root.changeDetail.file_path || "（未关联文件）"
             }

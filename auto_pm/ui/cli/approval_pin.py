@@ -15,15 +15,16 @@ import click
 
 from auto_pm.app_context import AppContext
 from auto_pm.application.core.approval_proof_service import (
-    REGISTRY_RELATIVE_PATH,
     ApprovalProof,
     ApprovalProofError,
     ApprovalProofService,
     make_key,
     pin_problem,
 )
+from auto_pm.application.core.approval_registry_diagnostics import policy_guidance
 from auto_pm.application.core.lease_handover_service import agent_markers
 from auto_pm.contracts.user_evidence import user_evidence_problem
+from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 
 NO_TERMINAL = (
     "已启用批准口令：这一步必须由用户本人在自己的终端运行这条命令并输入口令（当前不是交互终端）。"
@@ -144,7 +145,7 @@ def approver_pin_group() -> None:
     """用户本人的批准口令：设置后，批准范围和最终验收都要在终端输入口令，agent 造不出来。"""
 
 
-def _echo_status_json(state: str, problem: str, approvers: list[dict[str, str]], mismatch: bool) -> None:
+def _echo_status_json(state: str, problem: str, approvers: list[dict[str, str]], mismatch: bool, guidance: str) -> None:
     """enforced＝已生效；not_enabled＝未生效（批准只做格式检查）；suspended＝读不到可信的已提交登记，所有批准暂停。"""
 
     click.echo(
@@ -155,6 +156,7 @@ def _echo_status_json(state: str, problem: str, approvers: list[dict[str, str]],
                 "problem": problem,
                 "approvers": approvers,
                 "working_tree_differs_from_committed": mismatch,
+                "guidance": guidance,
             },
             ensure_ascii=False,
             indent=2,
@@ -170,34 +172,42 @@ def approver_pin_status(ctx: click.Context, as_json: bool) -> None:
 
     service = ApprovalProofService(control_root(ctx))
     try:
-        committed, problem = service.committed_state()
+        committed, problem, enclosing = service._read_policy()
     except ApprovalProofError as error:
+        message = "无法核验审批登记，请本人核对原控制根，勿覆盖。"
         if not as_json:
-            raise click.ClickException(str(error)) from error
-        # 已提交的登记读不出批准人：所有批准一律拒绝。给界面一个明确的 suspended，而不是一个读不懂的失败。
-        _echo_status_json("suspended", str(error), [], False)
+            raise click.ClickException(message) from error
+        _echo_status_json("suspended", message, [], False, message)
         return
-    # 状态只以已提交的为准；工作区那份读不出来只说明“和已提交的不一致”，不能把已生效说成暂停。
+    guidance = policy_guidance(service, committed, problem, enclosing)
+    # Only HEAD determines enforcement. Working data can flag a difference, never grant approval.
     working_problem = ""
     try:
+        path = require_safe_workspace_path(service._root, service.registry_path, label="批准登记")
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ApprovalProofError("登记路径异常")
         working = service.working_keys()
-    except ApprovalProofError as error:
-        if not as_json:
-            raise click.ClickException(str(error)) from error
-        working, working_problem = None, str(error)
+    except (OSError, RuntimeError, ValueError):
+        working, working_problem = None, "工作区登记文件无法核验。"
     committed_ids = {key.key_id for key in committed or []}
     mismatch = working is None or {key.key_id for key in working} != committed_ids
     if as_json:
         state = "suspended" if problem else "not_enabled" if committed is None else "enforced"
-        note = "；".join(part for part in (problem, ("工作区登记文件读不出：" + working_problem) if working_problem else "") if part)
-        _echo_status_json(state, note, [{"approver": key.approver, "key_id": key.key_id} for key in committed or []], mismatch)
+        note = guidance if problem else working_problem
+        _echo_status_json(
+            state, note, [{"approver": key.approver, "key_id": key.key_id} for key in committed or []],
+            mismatch, guidance,
+        )
         return
+    if working_problem:
+        raise click.ClickException(guidance + working_problem)
     if problem:
-        click.echo("批准口令：所有批准暂停。" + problem)
+        click.echo("批准口令：所有批准暂停。")
     elif committed is None:
-        click.echo("批准口令：未生效（Git HEAD 里没有 " + REGISTRY_RELATIVE_PATH + "），批准只做格式检查")
+        click.echo("批准口令：未生效。")
     else:
         click.echo("批准口令：已生效；批准人 " + "、".join(f"{key.approver}（{key.key_id}）" for key in committed))
+    click.echo(guidance)
     if mismatch:
         click.echo("注意：工作区里的登记文件与已提交的不一致；只有提交后的内容算数")
 
