@@ -211,7 +211,7 @@ class PmCockpitService:
         boards: list[PmCockpitMissionBoard] = []
         if store_note:
             notices.append(store_note)
-        proof = ApprovalProofService(self._control_root).cockpit_readiness()
+        proof = ApprovalProofService(self._control_root).cockpit_readiness(detailed=False)
         if proof.reason:
             notices.append(proof.reason)
         for mapping in mappings:
@@ -669,7 +669,8 @@ class PmCockpitService:
         if not request_id or not plan_hash:
             raise PmCockpitError("未找到要批准的范围卡。")
         if not self._approver and (
-            not approval_pin or ApprovalProofService(self._control_root).cockpit_readiness().status != "PIN_REQUIRED"
+            not approval_pin
+            or ApprovalProofService(self._control_root).cockpit_readiness(detailed=False).status != "PIN_REQUIRED"
         ):
             raise PmCockpitError(_APPROVER_MISSING_REASON)
         facade = self._facade_override or self._real_facade()
@@ -1218,7 +1219,7 @@ class PmCockpitService:
             return resume(state.NO_ACTIVE_WORK, action.NONE, "需求仍在准备阶段，尚无可执行内容。")
         if mission.state is MissionState.ACCEPTANCE_PENDING:
             if currency is PmCockpitEvidenceCurrency.CURRENT:
-                proof = ApprovalProofService(self._control_root).cockpit_readiness()
+                proof = ApprovalProofService(self._control_root).cockpit_readiness(detailed=False)
                 if proof.status == "BLOCKED":
                     return resume(state.NEEDS_REVIEW, action.NONE, proof.reason)
                 if proof.status == "PIN_REQUIRED":

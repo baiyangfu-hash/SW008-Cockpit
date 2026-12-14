@@ -289,12 +289,26 @@ class ApprovalProofService:
             env=environment,
         )
 
-    def cockpit_readiness(self) -> HumanProofReadiness:
+    def cockpit_readiness(self, *, detailed: bool = True) -> HumanProofReadiness:
         """Disclose where the user can act, never a verifier, PIN or approval reference."""
-        from auto_pm.application.core.approval_registry_diagnostics import policy_guidance
-
         keys, problem, enclosing = self._read_policy()
-        reason = policy_guidance(self, keys, problem, enclosing)
+        if detailed:
+            from auto_pm.application.core.approval_registry_diagnostics import policy_guidance
+
+            reason = policy_guidance(self, keys, problem, enclosing)
+        else:
+            boundary = "营业状态请另查，Agent 开工须另有本工程的明确工单批准。"
+            if enclosing:
+                reason = "审批暂不可用。请本人在原控制根核查上级工程的审批规则。" + boundary
+            elif problem:
+                reason = (
+                    "审批暂不可用。请本人在原控制根核查本工程已提交的审批登记，详细原因可在体检报告、"
+                    "登记窗口或 pm approver-pin status 查看。" + boundary
+                )
+            elif keys is not None:
+                reason = "已启用批准口令，须由本人输入。" + boundary
+            else:
+                reason = ""
         if problem:
             return HumanProofReadiness(
                 status="BLOCKED",

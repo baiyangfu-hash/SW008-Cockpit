@@ -3745,7 +3745,9 @@ def wait_for_snapshot():
     while tasks := bridge.pending_tasks():
         assert tasks == ("_SnapshotWorker",), "unexpected work before switching"
         assert time.monotonic() < deadline, "snapshot still pending before switching"
-        QTest.qWait(10)
+        # PySide6 QTest.qWait holds the Python GIL on Windows, starving _SnapshotWorker.
+        app.processEvents()
+        time.sleep(0.01)
         assert session.bridge is bridge, "current bridge changed during the read"
     assert time.monotonic() < deadline, "snapshot preparation exceeded its budget"
 

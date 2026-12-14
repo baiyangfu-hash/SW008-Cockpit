@@ -192,7 +192,14 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
         with pytest.raises(ApprovalProofError):
             policy.committed_studio_owner()
     gui = PmCockpitService(root).snapshot()
-    assert info in gui.notices
+    if state == "suspended":
+        assert any("审批暂不可用" in notice and "工单批准" in notice for notice in gui.notices)
+        if case == "parent":
+            assert info in gui.notices
+    elif state == "enforced":
+        assert any("已启用批准口令" in notice and "工单批准" in notice for notice in gui.notices)
+    else:
+        assert not any("审批暂不可用" in notice for notice in gui.notices)
     cmd = ("agent", "onboard", "--project-id", pid)
     report = invoke(*cmd, "--report")
     data = json.loads(invoke(*cmd, "--json"))
@@ -214,3 +221,85 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
     for secret in (ONE.salt, ONE.verifier, TWO.salt, TWO.verifier, "synthetic-private-error"):
         assert secret not in report + str(item) + str(data) + str(gui.notices)
     assert evidence() == before
+
+
+def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_detailed(
+    tmp_path, monkeypatch
+):
+    """Background snapshot reads lightweight policy without history/index probes; on-demand views stay detailed."""
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setenv("AUTO_PM_PROFILE_ROOT", str(profile))
+    monkeypatch.setenv("LOCALAPPDATA", str(profile / "localappdata"))
+    monkeypatch.setenv("APPDATA", str(profile / "appdata"))
+
+    root = tmp_path / "unborn_git_project"
+    root.mkdir()
+    (root / ".copier-answers.yml").write_text(
+        "project_id: SIM-204\nproject_name: Synthetic\nstack: python\n", encoding="utf-8"
+    )
+    _git(root, "init", "-q", "-b", "main")
+    register_personal_workspace(root)
+    (pid,) = WorkspaceContextService(str(root)).registered_project_ids()
+
+    seen_git: list[tuple[str, ...]] = []
+    real_git = ApprovalProofService._git
+
+    def record_git(service, *args):
+        seen_git.append(tuple(args))
+        return real_git(service, *args)
+
+    monkeypatch.setattr(ApprovalProofService, "_git", record_git)
+
+    gui = PmCockpitService(root).snapshot()
+    assert not any("审批暂不可用" in notice for notice in gui.notices)
+    # Lightweight readiness only checks toplevel + HEAD^{commit} + for-each-ref (3 calls),
+    # never detailed history/index probes (symbolic-ref, --is-shallow-repository, ls-files, etc.).
+    assert len(seen_git) == 3, seen_git
+    assert not any(
+        flag in args
+        for args in seen_git
+        for flag in ("symbolic-ref", "check-ref-format", "show-ref", "--is-shallow-repository", "ls-files")
+    ), seen_git
+
+    # Explicit on-demand diagnostics still produce the full detailed guidance.
+    seen_git.clear()
+    status = json.loads(
+        CliRunner().invoke(cli, ["-w", str(root), "pm", "approver-pin", "status", "--json"]).stdout
+    )
+    assert status["state"] == "not_enabled"
+    assert "本地未见生效" in status["guidance"] and "个人工程已登记" in status["guidance"]
+    assert len(seen_git) > 3
+
+    onboard = json.loads(
+        CliRunner().invoke(cli, ["-w", str(root), "agent", "onboard", "--project-id", pid, "--json"]).stdout
+    )
+    assert onboard["project"]["approval_readiness"] == "LEGACY_CONFIRMATION"
+    assert status["guidance"] == next(c["summary"] for c in onboard["checks"] if c["id"] == "approval_proof")
+    dialog = studio_enrollment._registry(root)
+    assert dialog["kind"] == "first" and dialog["canEnroll"] and not dialog["ready"]
+
+
+def test_open_folder_refuses_switch_when_background_task_pending(tmp_path):
+    """Real switch entry still refuses opening another workspace while pending_tasks() is non-empty."""
+    from unittest.mock import Mock
+
+    from PySide6.QtWidgets import QApplication
+
+    from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+    QApplication.instance() or QApplication([])
+    current = tmp_path / "current_project"
+    target = tmp_path / "target_project"
+    current.mkdir()
+    target.mkdir()
+    cockpit = PersonalCockpit(tmp_path / "demo", lambda: None)
+    bridge = Mock()
+    bridge.pending_tasks.return_value = ("_SnapshotWorker",)
+    cockpit.workspace = current
+    cockpit.bridge = bridge
+    with pytest.raises(RuntimeError, match="当前工程正在处理任务"):
+        cockpit.open_folder(target)
+    assert cockpit.workspace == current and cockpit.bridge is bridge
+
+
