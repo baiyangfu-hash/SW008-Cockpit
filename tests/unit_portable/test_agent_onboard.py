@@ -3682,6 +3682,7 @@ def center(action, step, *, opening=False):
         except BaseException as error:
             # Sample this click before the shared driver rejects the still-open picker.
             detail = "reason=unknown window=unknown"
+            suffix = ""
             try:
                 prefix = "切换失败：" if step.startswith("switch") else "打开失败："
                 current = label.text()
@@ -3701,10 +3702,21 @@ def center(action, step, *, opening=False):
                     "accepted" if finished == [1] else "rejected" if finished == [0] else "other"
                 )
                 detail = f"reason={reason} visible={int(dlg.isVisible())} window={result}"
+                if reason == "read-timeout":
+                    # Match the raising frame, not a lookalike assertion in another action.
+                    tb = error.__traceback__
+                    while tb.tb_next is not None:
+                        tb = tb.tb_next
+                    if tb.tb_frame.f_code is wait_for_snapshot.__code__:
+                        suffix = {
+                            ("snapshot still pending before switching",): "\ndetail62=pending_deadline",
+                            ("snapshot preparation exceeded its budget",): "\ndetail62=empty_deadline",
+                        }.get(error.args, "")
+                    del tb
             except Exception:
                 pass
             note = f"step={step} {detail}"
-            failure.append(note)
+            failure.append(note + suffix)
             error.add_note(note)
             raise
 
