@@ -31,6 +31,11 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   quality-hygiene-gate:
+    outputs:
+      acceptance_mode: >-
+        ${{ ((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') ||
+             (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+              startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) && 'luna-recheck' || 'fresh' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -83,7 +88,10 @@ jobs:
           python3 scripts/linux_dev_env.py setup --profile gui --venv "$RUNNER_TEMP/venv-gui" --base-ref "$BASE_REF"
 
   protection-input:
-    if: ${{ !((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) }}
+    needs: quality-hygiene-gate
+    if: >-
+      ${{ !cancelled() && needs.quality-hygiene-gate.result == 'success' &&
+          needs.quality-hygiene-gate.outputs.acceptance_mode == 'fresh' }}
     runs-on: windows-latest
     timeout-minutes: 12
     outputs:
@@ -151,6 +159,8 @@ jobs:
           if-no-files-found: error
   protection:
     needs: protection-input
+    if: >-
+      ${{ !cancelled() && needs.protection-input.result == 'success' && needs.protection-input.outputs.revision != '' }}
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
@@ -180,10 +190,16 @@ jobs:
           if-no-files-found: error
           overwrite: true
   windows-installed-wheel:
-    needs: [protection-input, protection]
-    if: ${{ always() && !cancelled() }}
-    # The same check must fail if a title asks to reuse artifacts after product changes.
-    runs-on: ${{ ((github.event_name == 'workflow_dispatch' && inputs.luna_recheck_run_id != '') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna-recheck '))) && 'ubuntu-latest' || 'windows-latest' }}
+    needs: [quality-hygiene-gate, protection-input, protection]
+    # Keep the check visible on rejected prerequisites. Only a ready fresh run gets Windows.
+    if: >-
+      ${{ !cancelled() || needs.quality-hygiene-gate.result != 'success' ||
+          needs.protection-input.result == 'cancelled' || needs.protection.result == 'cancelled' }}
+    runs-on: >-
+      ${{ needs.quality-hygiene-gate.result == 'success' &&
+          needs.quality-hygiene-gate.outputs.acceptance_mode == 'fresh' &&
+          needs.protection-input.result == 'success' && needs.protection-input.outputs.revision != '' &&
+          needs.protection.result == 'success' && 'windows-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       actions: read
@@ -192,11 +208,30 @@ jobs:
       artifact_id: ${{ steps.recheck.outputs.wheel_artifact_id || steps.accepted-wheel.outputs.artifact-id }}
       wheel_run_id: ${{ steps.recheck.outputs.wheel_run_id }}
       test_commit: ${{ steps.recheck.outputs.test_commit }}
+      # Keep the original action/verifier values together for both reusable calls.
+      # The next job compares this record with the individually published outputs.
+      accepted_identity: >-
+        ${{ runner.os == 'Windows' &&
+            format('{{"acceptance_mode":"fresh","product":"{0}","artifact":"{1}","run":"","test":""}}',
+                   steps.revision.outputs.sha, steps.accepted-wheel.outputs.artifact-id) ||
+            format('{{"acceptance_mode":"luna-recheck","product":"{0}","artifact":"{1}","run":"{2}","test":"{3}"}}',
+                   steps.recheck.outputs.product_commit,
+                   steps.recheck.outputs.wheel_artifact_id, steps.recheck.outputs.wheel_run_id, steps.recheck.outputs.test_commit) }}
     timeout-minutes: 25
     env:
       PYTHONUTF8: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     steps:
+      - name: Reject incomplete acceptance prerequisites
+        if: >-
+          ${{ always() && runner.os == 'Linux' &&
+              !(needs.quality-hygiene-gate.result == 'success' &&
+                needs.quality-hygiene-gate.outputs.acceptance_mode == 'luna-recheck' &&
+                needs.protection-input.result == 'skipped' && needs.protection.result == 'skipped') }}
+        shell: bash
+        run: |
+          echo "::error::Required quality or protection checks did not complete."
+          exit 1
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -204,7 +239,7 @@ jobs:
           # A [Windows] release candidate is packaged from the same revision as its accepted wheel.
           ref: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
       - name: Verify the previous Windows acceptance and the test-only diff
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && needs.quality-hygiene-gate.outputs.acceptance_mode == 'luna-recheck'
         id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
@@ -264,28 +299,85 @@ jobs:
             ${{ runner.temp }}/product-wheel
           if-no-files-found: warn
           retention-days: 14
+      - name: Require outputs for the accepted wheel
+        if: >-
+          ${{ (runner.os == 'Windows' && (!steps.revision.outputs.sha || !steps.accepted-wheel.outputs.artifact-id)) ||
+              (runner.os == 'Linux' && (!steps.recheck.outputs.product_commit || !steps.recheck.outputs.test_commit ||
+               !steps.recheck.outputs.wheel_run_id || !steps.recheck.outputs.wheel_artifact_id)) }}
+        shell: bash
+        run: |
+          echo "::error::Accepted wheel identity is incomplete."
+          exit 1
 
+  validate-wheel-handoff:
+    needs: [quality-hygiene-gate, windows-installed-wheel]
+    if: ${{ !cancelled() && needs.windows-installed-wheel.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Validate the received wheel identity against the accepted mode
+        shell: bash
+        env:
+          MODE: ${{ needs.quality-hygiene-gate.outputs.acceptance_mode }}
+          PRODUCT_SHA: ${{ needs.windows-installed-wheel.outputs.product_commit }}
+          ARTIFACT_ID: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
+          SOURCE_RUN: ${{ needs.windows-installed-wheel.outputs.wheel_run_id }}
+          TEST_SHA: ${{ needs.windows-installed-wheel.outputs.test_commit }}
+          ACCEPTED_IDENTITY: ${{ needs.windows-installed-wheel.outputs.accepted_identity }}
+          CHECKOUT_SHA: >-
+            ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+                 startsWith(github.event.pull_request.title, '[Windows] ') && github.event.pull_request.head.sha) || github.sha }}
+        run: |
+          reject() { echo "::error::Invalid wheel handoff ($1)."; exit 1; }
+          [[ "$PRODUCT_SHA" =~ ^[0-9a-f]{40}$ && "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]] || reject product-or-artifact
+          printf -v expected '{"acceptance_mode":"%s","product":"%s","artifact":"%s","run":"%s","test":"%s"}' \
+            "$MODE" "$PRODUCT_SHA" "$ARTIFACT_ID" "$SOURCE_RUN" "$TEST_SHA"
+          [[ "$ACCEPTED_IDENTITY" == "$expected" ]] || reject binding
+          case "$MODE" in
+            fresh)
+              [[ "$PRODUCT_SHA" == "$CHECKOUT_SHA" && -z "$SOURCE_RUN" && -z "$TEST_SHA" ]] || reject fresh
+              ;;
+            luna-recheck)
+              [[ "$SOURCE_RUN" =~ ^[1-9][0-9]*$ && "$SOURCE_RUN" != "$GITHUB_RUN_ID" &&
+                 "$TEST_SHA" =~ ^[0-9a-f]{40}$ && "$TEST_SHA" == "$CHECKOUT_SHA" ]] || reject recheck
+              ;;
+            *) reject mode ;;
+          esac
+
+  # Route and pass arguments from the same record validated against quality.acceptance_mode.
   personal-windows-delivery:
-    needs: windows-installed-wheel
-    if: needs.windows-installed-wheel.outputs.wheel_run_id == '' && ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] ')) || (github.event_name == 'workflow_dispatch' && (inputs.windows_delivery || inputs.windows_upgrade || inputs.luna_trial)))
+    needs: [windows-installed-wheel, validate-wheel-handoff]
+    if: >-
+      ${{ !cancelled() && needs.validate-wheel-handoff.result == 'success' &&
+          fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).acceptance_mode == 'fresh' &&
+          ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+            startsWith(github.event.pull_request.title, '[Windows] ')) ||
+           (github.event_name == 'workflow_dispatch' && (inputs.windows_delivery || inputs.windows_upgrade || inputs.luna_trial))) }}
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/personal-windows-delivery.yml
     with:
-      product_commit: ${{ needs.windows-installed-wheel.outputs.product_commit }}
-      wheel_artifact_id: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
+      product_commit: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).product }}
+      wheel_artifact_id: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).artifact }}
       verify_upgrade: ${{ (github.event_name == 'workflow_dispatch' && inputs.windows_upgrade) || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Upgrade] ')) }}
 
   luna-qualification:
-    needs: windows-installed-wheel
-    if: needs.windows-installed-wheel.outputs.wheel_run_id != '' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.title, '[Windows] [Luna] ')) || (github.event_name == 'workflow_dispatch' && inputs.luna_trial)
+    needs: [windows-installed-wheel, validate-wheel-handoff]
+    if: >-
+      ${{ !cancelled() && needs.validate-wheel-handoff.result == 'success' &&
+          (fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).acceptance_mode == 'luna-recheck' ||
+           (fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).acceptance_mode == 'fresh' &&
+            ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+              startsWith(github.event.pull_request.title, '[Windows] [Luna] ')) ||
+             (github.event_name == 'workflow_dispatch' && inputs.luna_trial)))) }}
     permissions:
       contents: read
       actions: read
     uses: ./.github/workflows/luna-qualification.yml
     with:
-      product_commit: ${{ needs.windows-installed-wheel.outputs.product_commit }}
-      wheel_artifact_id: ${{ needs.windows-installed-wheel.outputs.artifact_id }}
-      wheel_run_id: ${{ needs.windows-installed-wheel.outputs.wheel_run_id }}
-      test_commit: ${{ needs.windows-installed-wheel.outputs.test_commit }}
+      product_commit: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).product }}
+      wheel_artifact_id: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).artifact }}
+      wheel_run_id: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).run }}
+      test_commit: ${{ fromJSON(needs.windows-installed-wheel.outputs.accepted_identity).test }}

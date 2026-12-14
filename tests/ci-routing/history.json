@@ -1,0 +1,47 @@
+[
+  {
+    "id": 49173039881,
+    "scenario": "failed PR",
+    "quality": "failure",
+    "windows": [
+      "protection (workflow)",
+      "protection (workspace)",
+      "protection-input",
+      "windows-installed-wheel"
+    ]
+  },
+  {
+    "id": 49176887064,
+    "scenario": "ordinary PR",
+    "quality": "success",
+    "windows": [
+      "protection (workflow)",
+      "protection (workspace)",
+      "protection-input",
+      "windows-installed-wheel"
+    ]
+  },
+  {
+    "id": 49178682630,
+    "scenario": "main push",
+    "quality": "success",
+    "windows": [
+      "protection (workflow)",
+      "protection (workspace)",
+      "protection-input",
+      "windows-installed-wheel"
+    ]
+  },
+  {
+    "id": 49115373130,
+    "scenario": "formal dispatch",
+    "quality": "success",
+    "windows": [
+      "personal-windows-delivery / windows-desktop",
+      "protection (workflow)",
+      "protection (workspace)",
+      "protection-input",
+      "windows-installed-wheel"
+    ]
+  }
+]
