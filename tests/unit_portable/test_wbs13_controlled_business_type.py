@@ -10,6 +10,8 @@ from pathlib import Path
 import pytest
 from click.testing import CliRunner
 
+import auto_pm.application.core.role_pack_service as role_pack_module
+import auto_pm.ui.cli.studio as studio_cli
 from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.agent_registry import AgentRegistryService
@@ -34,9 +36,11 @@ from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 from auto_pm.infrastructure.desk_store import DeskStore
 from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
     business_type_registration_path,
     personal_state_root,
     register_personal_business_type,
+    register_personal_workspace,
 )
 from auto_pm.ui.cli.__main__ import cli
 
@@ -374,9 +378,19 @@ def test_spec_center_authorization_scoped_delivery_and_onboard_readback(
     # Approved agent claims and delivers inside isolated workstation.
     monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
     monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(cred_file))
+    source_roles = Path(__file__).resolve().parents[2] / "roles"
+    if not role_pack_module.bundled_roles_dir().is_dir() and source_roles.is_dir():
+        monkeypatch.setattr(role_pack_module, "bundled_roles_dir", lambda: source_roles)
     desk = AgentDeskService(repo)
     oriented = desk.act("orient", project_id=pid, request_id=request_id)
-    assert oriented["role"]["role_id"] == ExecutionRole.SPEC_GOVERNANCE.value
+    role_info = oriented["role"]
+    assert role_info["role_id"] == ExecutionRole.SPEC_GOVERNANCE.value
+    assert role_info["status"] == "resolved"
+    assert Path(role_info["skill_path"]).is_file()
+    assert "spec-governance" in Path(role_info["skill_path"]).read_text(encoding="utf-8")
+    assert Path(role_info["manifest_path"]).is_file()
+    assert role_info["allowed_commands"]
+    assert role_info["gates"]
     assert oriented["scope_paths"] == ("docs/LSP-001.md",)
     assert [s["spec_id"] for s in oriented["specifications"]] == ["SPEC-001"]
     assert oriented["specifications"][0]["text"] == expected_spec_text
@@ -474,3 +488,36 @@ def test_tampered_business_type_registration_fails_closed(isolated_env: Path) ->
         WorkspaceContextService(str(repo)).resolve(project_id=pid, start_path=repo)
     with pytest.raises(Exception, match="受控业务类型登记无效"):
         register_personal_business_type(repo, "spec_center")
+
+
+def test_failed_business_type_registration_leaves_no_half_registered_slot(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+
+    # 1. Invalid --business-type must fail before creating a personal slot.
+    repo_invalid = isolated_env / "invalid_btype_repo"
+    _init_doc_repo(repo_invalid)
+    bad_choice = runner.invoke(
+        cli, ["-w", str(repo_invalid), "studio", "open", "--business-type", "unknown_type"]
+    )
+    assert bad_choice.exit_code != 0
+    assert personal_state_root(repo_invalid) is None
+
+    with pytest.raises(PersonalWorkspaceError):
+        register_personal_workspace(repo_invalid, business_type="unknown_type")
+    assert personal_state_root(repo_invalid) is None
+
+    # 2. Failure inside register_personal_business_type on a newly opened repo rolls back slot completely.
+    repo_fail = isolated_env / "rollback_btype_repo"
+    _init_doc_repo(repo_fail)
+
+    def _boom(_root: object, _btype: str) -> str:
+        raise PersonalWorkspaceError("模拟写入受控业务类型失败")
+
+    monkeypatch.setattr(studio_cli, "register_personal_business_type", _boom)
+    res_fail = runner.invoke(
+        cli, ["-w", str(repo_fail), "studio", "open", "--business-type", "spec_center"]
+    )
+    assert res_fail.exit_code != 0 and "模拟写入受控业务类型失败" in res_fail.output
+    assert personal_state_root(repo_fail) is None

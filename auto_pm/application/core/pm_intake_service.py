@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.project_scanner import ProjectScanner
-from auto_pm.application.core.studio_state_service import StudioStateError, require_owner_session
+from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -51,6 +52,7 @@ from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_planning import personal_project_cabinet
 from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_journal import StudioStateError
 
 _STACK_DOMAINS = {"plc": "PLC", "python": "SCPT"}
 
@@ -467,7 +469,7 @@ class PmIntakeService:
             raise PmIntakeError(f"登记工程内没有相符的变更单: {number}")
 
     def _require_commit(self, name: str, project: Path) -> None:
-        def git(*args: str):
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
             return run_git_bounded_text(
                 ["git", "-C", str(project), *args], default_timeout=30.0, error_cls=PmIntakeError,
                 where=project, env=clean_git_environment(), capture_output=True, check=False,

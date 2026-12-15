@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -109,8 +110,10 @@ def _linux_birth(path: Path, device: int, inode: int, ctime_ns: int) -> str:
 def _file_identity(path: Path) -> str:
     metadata = path.stat()
     birth = getattr(metadata, "st_birthtime_ns", None)
-    if birth is None and hasattr(metadata, "st_birthtime"):
-        birth = str(metadata.st_birthtime)
+    if birth is None:
+        birthtime = getattr(metadata, "st_birthtime", None)
+        if birthtime is not None:
+            birth = str(birthtime)
     if birth is None and os.name == "nt":  # On supported Python 3.11, ctime is NTFS creation time.
         birth = metadata.st_ctime_ns
     if birth is None and sys.platform.startswith("linux"):
@@ -277,8 +280,47 @@ def enclosing_personal_workspace(folder: Path) -> Path | None:
     return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
 
 
-def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = False) -> Path:
+def _check_business_type_stack_compatibility(root: Path, normalized: str) -> None:
+    from auto_pm.application.core.project_scanner import ProjectScanner
+
+    known = ProjectScanner(str(root)).try_identify_project(str(root))
+    if known is not None and known.stack not in ("", "unknown", normalized):
+        raise PersonalWorkspaceError(
+            f"此工程已声明技术栈 {known.stack}，不能登记为受控业务类型 {normalized}。"
+        )
+
+
+def unregister_personal_workspace_slot(workspace_root: str | Path, slot: Path) -> None:
+    """Roll back a freshly created empty personal slot when post-open registration fails."""
+    try:
+        root = Path(workspace_root).resolve()
+        bucket = _path_bucket(root)
+        if slot.parent != bucket:
+            return
+        with personal_registration_access():
+            shutil.rmtree(slot, ignore_errors=True)
+            try:
+                if bucket.is_dir():
+                    bucket.rmdir()
+            except OSError:
+                pass
+    except (OSError, ValueError):
+        pass
+
+
+def register_personal_workspace(
+    workspace_root: str | Path,
+    *,
+    reattach: bool = False,
+    business_type: str | None = None,
+) -> Path:
     """Bind an explicit selection. Concurrent openers publish one complete immutable identity."""
+    normalized_type: str | None = None
+    if business_type is not None:
+        try:
+            normalized_type = normalize_business_type(business_type)
+        except InvalidBusinessTypeError as error:
+            raise PersonalWorkspaceError(str(error)) from error
     try:
         root = Path(workspace_root).resolve(strict=True)
         if not root.is_dir():
@@ -295,11 +337,16 @@ def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = 
                     raise PersonalWorkspaceError("此工程已解除接管，请到工程中心确认重新接管。")
                 require_safe_workspace_path(active, detached, label="解除接管记录")
                 detached.unlink(missing_ok=True)
+            if normalized_type is not None:
+                register_personal_business_type(root, normalized_type)
             return active
         if reattach:
             raise PersonalWorkspaceError("原登记已改变，请重新预览。")
+        if normalized_type is not None:
+            _check_business_type_stack_compatibility(root, normalized_type)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
+        created_new = False
         if not slot.exists():
             enclosing = enclosing_personal_workspace(root)
             if enclosing is not None:
@@ -316,15 +363,38 @@ def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = 
                 staged.mkdir(mode=0o700)
                 record = {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}
                 (staged / "identity.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+                if normalized_type is not None:
+                    btype_dir = staged / _BUSINESS_TYPE_BINDING.parent
+                    btype_dir.mkdir(mode=0o700, parents=True)
+                    btype_payload = {
+                        "schema": 1,
+                        "studio": slot.name,
+                        "project_id": f"LOCAL-{slot.name[:16].upper()}",
+                        "business_type": normalized_type,
+                    }
+                    (btype_dir / _BUSINESS_TYPE_BINDING.name).write_text(
+                        json.dumps(btype_payload, ensure_ascii=False), encoding="utf-8"
+                    )
                 try:
                     staged.rename(slot)
+                    created_new = True
                 except OSError:
                     if not slot.is_dir():
                         raise
+        elif normalized_type is not None:
+            register_personal_business_type(root, normalized_type)
         active = personal_state_root(root)
         if active != slot:
+            if created_new:
+                unregister_personal_workspace_slot(root, slot)
             raise PersonalWorkspaceError("个人工程登记在打开期间改变，请重新核验。")
+        if normalized_type is not None and read_personal_business_type(slot) != normalized_type:
+            if created_new:
+                unregister_personal_workspace_slot(root, slot)
+            raise PersonalWorkspaceError("受控业务类型登记在打开期间改变，请重新核验。")
         return active
+    except PersonalWorkspaceError:
+        raise
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError(f"无法绑定个人工作区：{error}") from error
 
@@ -515,8 +585,6 @@ def read_personal_business_type(slot: Path) -> str:
 
 def register_personal_business_type(workspace_root: str | Path, business_type: str) -> str:
     """Bind an explicit controlled business type into the workspace's account-local slot."""
-    from auto_pm.application.core.project_scanner import ProjectScanner
-
     try:
         normalized = normalize_business_type(business_type)
     except InvalidBusinessTypeError as error:
@@ -529,11 +597,7 @@ def register_personal_business_type(workspace_root: str | Path, business_type: s
     if slot is None:
         raise PersonalWorkspaceError("请先显式打开并绑定该个人工程，再登记业务类型。")
 
-    known = ProjectScanner(str(root)).try_identify_project(str(root))
-    if known is not None and known.stack not in ("", "unknown", normalized):
-        raise PersonalWorkspaceError(
-            f"此工程已声明技术栈 {known.stack}，不能登记为受控业务类型 {normalized}。"
-        )
+    _check_business_type_stack_compatibility(root, normalized)
 
     existing = read_personal_business_type(slot)
     if existing == normalized:

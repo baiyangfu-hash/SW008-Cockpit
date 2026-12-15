@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -14,7 +16,6 @@ from auto_pm.application.core.personal_project import (
     require_not_deleted_team_registry,
 )
 from auto_pm.application.core.studio_state_service import (
-    StudioStateError,
     require_owner_session,
     studio_history,
     studio_status,
@@ -28,23 +29,27 @@ from auto_pm.contracts.business_type import (
     CONTROLLED_BUSINESS_TYPES,
     InvalidBusinessTypeError,
     business_type_label,
+    normalize_business_type,
 )
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     has_git_boundary,
+    personal_state_root,
     read_personal_business_type,
     register_personal_business_type,
     register_personal_workspace,
+    unregister_personal_workspace_slot,
 )
+from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.ui.cli.approval_pin import control_root, read_approval_pin
 
 
 @click.group(name="studio")
-def studio_group():
+def studio_group() -> None:
     """查看营业状态、暂停、恢复或进入限定工程的本人维修。"""
 
 
-def _show(ctx, query):
+def _show(ctx: click.Context, query: Callable[[Path], object]) -> None:
     try:
         value = query(control_root(ctx))
     except StudioStateError as error:
@@ -67,6 +72,8 @@ def open_workspace(ctx: click.Context, business_type: str | None) -> None:
     root = control_root(ctx).resolve()
     if workspace != root:
         raise click.ClickException("请直接对原工程目录执行 studio open，不要拆分 --control-root。")
+    existed_before = False
+    slot: Path | None = None
     try:
         require_owner_session()
         if not root.is_dir():
@@ -91,6 +98,9 @@ def open_workspace(ctx: click.Context, business_type: str | None) -> None:
         require_not_deleted_team_registry(root)
         if not os.path.lexists(root / ".git") and has_git_boundary(root):
             raise PersonalWorkspaceError("此目录位于已有 Git 仓库内部，请直接对 Git 仓库根目录执行 studio open。")
+        if business_type is not None:
+            normalize_business_type(business_type)
+        existed_before = personal_state_root(root, include_detached=True) is not None
         slot = register_personal_workspace(root)
         if business_type is not None:
             register_personal_business_type(root, business_type)
@@ -105,6 +115,8 @@ def open_workspace(ctx: click.Context, business_type: str | None) -> None:
         WorkspaceContextError,
         OSError,
     ) as error:
+        if not existed_before and slot is not None:
+            unregister_personal_workspace_slot(root, slot)
         raise click.ClickException(str(error)) from error
     has_git = (root / ".git").is_dir()
     mode = "personal_git" if has_git else "personal_plain_draft_only"
@@ -173,19 +185,19 @@ def register_type_command(ctx: click.Context, business_type: str) -> None:
 
 @studio_group.command("status")
 @click.pass_context
-def status(ctx):
+def status(ctx: click.Context) -> None:
     """查看当前有效营业状态。"""
     _show(ctx, studio_status)
 
 
 @studio_group.command("history")
 @click.pass_context
-def history(ctx):
+def history(ctx: click.Context) -> None:
     """查看独立于业务账本的状态与维修记录。"""
     _show(ctx, studio_history)
 
 
-def _owner_action(ctx, project, action, **options):
+def _owner_action(ctx: click.Context, project: str, action: str, **options: Any) -> None:
     root = control_root(ctx)
     try:
         require_owner_session()
@@ -202,18 +214,20 @@ def _owner_action(ctx, project, action, **options):
 @click.option("--condition", required=True, help="本人核验的结束条件")
 @click.option("--target", type=click.Choice(["hooks", "ledger"]), required=True)
 @click.pass_context
-def enter(ctx, project, reason, condition, target):
+def enter(
+    ctx: click.Context, project: str, reason: str, condition: str, target: str
+) -> None:
     """按本人声明的工程与目标冻结业务并进入维修。"""
     _owner_action(
         ctx, project, "enter-maintenance", reason=reason, condition=condition, target=target
     )
 
 
-def _simple_owner_command(action, help_text):
+def _simple_owner_command(action: str, help_text: str) -> click.Command:
     @click.command(name=action, help=help_text)
     @click.option("--project", required=True)
     @click.pass_context
-    def command(ctx, project):
+    def command(ctx: click.Context, project: str) -> None:
         _owner_action(ctx, project, action)
 
     return command
@@ -233,7 +247,7 @@ for name, description in (
 @studio_group.command("preview-hooks")
 @click.option("--project", required=True, help="当前维修记录中的工程号")
 @click.pass_context
-def preview_hooks_command(ctx, project):
+def preview_hooks_command(ctx: click.Context, project: str) -> None:
     """只读查看原工程本次维修的钩子范围。"""
     import sqlite3
     from pathlib import Path
