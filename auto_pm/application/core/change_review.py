@@ -16,7 +16,7 @@ from auto_pm.application.core.project_specification import order_specification_s
 from auto_pm.contracts.planning_workflow import ScopeApprovalStage
 from auto_pm.domain.change.constants import IMPACT_SCOPES, STATUS_LABELS, ChangeRequest
 from auto_pm.domain.change.document_contract import heading_pattern
-from auto_pm.domain.change.file_locator import ChangeFileLocator
+from auto_pm.domain.change.file_locator import AmbiguousChangeNumberError, ChangeFileLocator
 from auto_pm.domain.change.parser import ChgParser
 from auto_pm.domain.change.path_resolver import scan_change_files, validate_change_number
 from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
@@ -169,7 +169,10 @@ def review_change(
         raise ChangeReviewError("原选择或变更来源已失效，未核验。请刷新后重选。")
 
     path = paths[0]
-    change = planning_changes(root).get_change_request(number, project_id=project)
+    try:
+        change = planning_changes(root).get_change_request(number, project_id=project)
+    except AmbiguousChangeNumberError as exc:
+        raise ChangeReviewError("单据与所选工程、来源或变更编号不符，未核验。") from exc
     if not change or Path(change.file_path) != path or (change.project_id, change.change_number) != (project, number):
         raise ChangeReviewError("单据与所选工程、来源或变更编号不符，未核验。")
     status = _review_status(change)

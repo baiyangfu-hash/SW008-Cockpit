@@ -157,6 +157,10 @@ def missing_process_scope(files: list[str], file_path: str | Path, workspace_roo
     return [directory for directory in process_scope_dirs(file_path, workspace_root) if not _covered_by(files, directory)]
 
 
+def _change_service_root(service: ChangeService) -> str:
+    return service.workspace_root
+
+
 class ChangeService:
     """变更管理 Service - 变更单 CRUD + 状态流转
 
@@ -258,7 +262,7 @@ class ChangeService:
             current = os.path.dirname(current)
         return None
 
-    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
+    @studio_action(_change_service_root, TransitionGuardError)
     def create_change_request(
         self,
         project_id: str,
@@ -466,10 +470,51 @@ class ChangeService:
         summaries.sort(key=sort_key, reverse=True)
         return summaries
 
+    _MISSING_PROJECT_ID_PLACEHOLDERS = frozenset({"", "待补充", "待填写", "-", "—"})
+
+    def _resolve_owned_change(
+        self, change_number: str, project_id: str | None
+    ) -> tuple[str | None, str | None, ChangeRequest | None]:
+        """定位变更单并核实所在工程与文件声明归属一致；归属未核实一律拒绝。"""
+        file_path = self._locator.find_change_file(
+            change_number, project_id=project_id, require_unique=True
+        )
+        if not file_path:
+            return None, project_id, None
+
+        try:
+            parsed = self._parser.parse(file_path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 无法解析以核实工程归属，已拒绝操作: {file_path}"
+            ) from exc
+
+        raw_pid = (parsed.project_id or "").strip()
+        file_pid = "" if raw_pid in self._MISSING_PROJECT_ID_PLACEHOLDERS else raw_pid
+        dir_pid = self._locator.resolve_project_id_for_path(file_path)
+
+        if dir_pid is None:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 的所在工程目录归属未核实，已拒绝操作: {file_path}"
+            )
+        if not file_pid:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 文件缺少有效项目编号，归属未核实，已拒绝操作: {file_path}"
+            )
+        if dir_pid != file_pid:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 文件声明的项目编号（{file_pid}）与所在工程归属（{dir_pid}）不一致，已拒绝操作。"
+            )
+        if project_id and dir_pid != project_id:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 定位结果（{dir_pid}）与指定项目（{project_id}）不一致，已拒绝操作。"
+            )
+        return file_path, dir_pid, parsed
+
     def read_change_files(self, change_number: str, project_id: str | None = None) -> list[str] | None:
         """读出变更单 §5 现有的涉及文件清单（占位算空）；找不到单子返回 None（D-97）。"""
 
-        file_path = self._locator.find_change_file(change_number, project_id=project_id, require_unique=True)
+        file_path, _, _ = self._resolve_owned_change(change_number, project_id)
         if not file_path:
             return None
         content, _ = read_file_snapshot(file_path)
@@ -484,14 +529,12 @@ class ChangeService:
             change_number: 变更单编号
             project_id: 项目编号（可选，跨项目单号冲突时指定，TD-A04 修复）
         """
-        file_path = self._locator.find_change_file(
-            change_number, project_id=project_id, require_unique=True
-        )
-        if not file_path:
+        file_path, _, parsed = self._resolve_owned_change(change_number, project_id)
+        if not file_path or parsed is None:
             log.warning("获取变更单: 文件未找到 %s", change_number)
             return None
         log.debug("获取变更单: %s, 文件=%s", change_number, file_path)
-        return self._parser.parse(file_path)
+        return parsed
 
     def _check_all_verification_items_passed(self, content: str) -> list[int]:
         """检查 §10.1 验证项清单是否全部通过（CHG-085 门禁强化）
@@ -695,7 +738,7 @@ class ChangeService:
             self._guard.check(change, target, approver, comment)
             current = target
 
-    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
+    @studio_action(_change_service_root, TransitionGuardError)
     def transition_status(
         self,
         change_number: str,
@@ -715,10 +758,8 @@ class ChangeService:
             implementing → pending_acceptance → accepting → completed
                                                          ↘ implementing（返工）
         """
-        file_path = self._locator.find_change_file(
-            change_number, project_id=project_id, require_unique=True
-        )
-        if not file_path:
+        file_path, _, current_cr = self._resolve_owned_change(change_number, project_id)
+        if not file_path or current_cr is None:
             log.warning("状态流转: 变更单文件未找到 %s", change_number)
             return None
 
@@ -734,7 +775,6 @@ class ChangeService:
             return None
 
         # 规范校验：状态流转必须合法
-        current_cr = self._parser.parse(file_path)
         try:
             validate_status_transition(current_cr.status, new_status)
         except SpecViolationError as e:
@@ -979,9 +1019,10 @@ class ChangeService:
         )
         return sorted(changes, key=lambda c: c.change_number)
 
-    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
+    @studio_action(_change_service_root, TransitionGuardError)
     def update_change_request(
         self,
+        /,
         change_number: str,
         lookup_project_id: str | None = None,
         **kwargs: Any,
@@ -1014,10 +1055,8 @@ class ChangeService:
                     + ("（使用 transition_status 修改状态）" if key == "status" else "")
                 )
 
-        # 2. 获取变更单文件
-        file_path = self._locator.find_change_file(
-            change_number, project_id=lookup_project_id, require_unique=True
-        )
+        # 2. 获取变更单文件并核实工程归属
+        file_path, _, _ = self._resolve_owned_change(change_number, lookup_project_id)
         if not file_path:
             log.warning("修改变更单: 文件未找到 %s", change_number)
             return None
@@ -1146,7 +1185,7 @@ class ChangeService:
 
         return updated
 
-    @studio_action(lambda self: self.workspace_root, TransitionGuardError)
+    @studio_action(_change_service_root, TransitionGuardError)
     def delete_change_request(
         self, change_number: str, project_id: str | None = None
     ) -> bool:
@@ -1159,37 +1198,23 @@ class ChangeService:
         Returns:
             True 删除成功，False 不存在
         """
-        file_path = self._locator.find_change_file(
-            change_number, project_id=project_id, require_unique=True
-        )
-        db_project_id = project_id
-        if file_path and not db_project_id:
-            try:
-                parsed = self._parser.parse(file_path)
-                if parsed.project_id:
-                    db_project_id = parsed.project_id
-            except Exception as exc:
-                log.debug(
-                    "删除变更单前读取 project_id 失败，将按已有参数清理 DB: %s: %s",
-                    file_path,
-                    exc,
-                )
+        file_path, db_project_id, _ = self._resolve_owned_change(change_number, project_id)
         if not file_path and not db_project_id and self._repo is not None:
-            db_matches = sorted(
-                {
-                    c.project_id
-                    for c in self._repo.list_all()
-                    if c.change_number == change_number and c.project_id
-                }
-            )
+            rows = [c for c in self._repo.list_all() if c.change_number == change_number]
+            if any(not (c.project_id or "").strip() for c in rows):
+                raise AmbiguousChangeNumberError(
+                    f"变更单号 {change_number} 在缓存台账中存在归属未核实记录，请核实后用 --pid 指定项目后再删除。"
+                )
+            db_matches = sorted({c.project_id.strip() for c in rows})
             if len(db_matches) > 1:
                 listed = "、".join(db_matches)
                 raise AmbiguousChangeNumberError(
                     f"变更单号 {change_number} 在缓存台账中属于 {len(db_matches)} 个项目"
                     f"（{listed}），请用 --pid 指定项目后再删除。"
                 )
-            if len(db_matches) == 1:
-                db_project_id = db_matches[0]
+            if len(db_matches) == 0:
+                return False
+            db_project_id = db_matches[0]
         file_deleted = False
 
         # 1. 删除 .md 文件
@@ -1203,9 +1228,9 @@ class ChangeService:
         else:
             log.warning("删除变更单: 文件未找到 %s", change_number)
 
-        # 2. 从 DB 缓存删除
+        # 2. 从 DB 缓存删除（禁止不带 project_id 盲删）
         db_deleted = False
-        if self._repo is not None:
+        if self._repo is not None and db_project_id:
             db_deleted = self._repo.delete(change_number, project_id=db_project_id)
             if db_deleted:
                 log.info("DB 缓存记录已删除: %s", change_number)

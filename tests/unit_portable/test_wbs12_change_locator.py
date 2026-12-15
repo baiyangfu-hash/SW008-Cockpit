@@ -276,4 +276,125 @@ def test_personal_change_cabinets_hit_explicit_pid_and_refuse_omitted_pid(tmp_pa
         svc.get_change_request(same_number)
     with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
         svc.update_change_request(same_number, background="Blocked private write")
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.delete_change_request(same_number)
     assert Path(b1.file_path).read_bytes() == b_bytes
+
+    # Personal cabinet explicit --pid delete hits only the target project.
+    a_bytes = Path(a1.file_path).read_bytes()
+    assert svc.delete_change_request(same_number, project_id=PID_B) is True
+    assert not Path(b1.file_path).exists()
+    assert Path(a1.file_path).read_bytes() == a_bytes
+
+
+def test_omitted_pid_intra_project_duplicate_refused(tmp_path, monkeypatch):
+    root, projects = _make_workspace(tmp_path, monkeypatch)
+    svc = ChangeService(str(root))
+    a1 = _create_change(svc, PID_A, "Alpha")
+    primary_file = Path(a1.file_path)
+    legacy_copy = (
+        projects[PID_A]
+        / "11_监控"
+        / "01_变更管理"
+        / "01_变更单"
+        / primary_file.parent.name
+        / primary_file.name
+    )
+    legacy_copy.parent.mkdir(parents=True)
+    legacy_copy.write_text(primary_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.get_change_request(a1.change_number)
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.update_change_request(a1.change_number, background="Should fail")
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.delete_change_request(a1.change_number)
+    assert primary_file.exists() and legacy_copy.exists()
+
+
+def test_unverified_or_mismatched_project_ownership_refused(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    svc = ChangeService(str(root))
+    a1 = _create_change(svc, PID_A, "Alpha")
+    file_a = Path(a1.file_path)
+    original = file_a.read_text(encoding="utf-8")
+
+    # 1. File inside PID_A claims PID_B -> refused across read/edit/transition/delete.
+    spoofed = original.replace(PID_A, PID_B)
+    file_a.write_text(spoofed, encoding="utf-8")
+    for fn in (
+        lambda: svc.get_change_request(a1.change_number, project_id=PID_A),
+        lambda: svc.read_change_files(a1.change_number, project_id=PID_A),
+        lambda: svc.update_change_request(a1.change_number, lookup_project_id=PID_A, background="X"),
+        lambda: svc.transition_status(a1.change_number, "submitted", project_id=PID_A),
+        lambda: svc.delete_change_request(a1.change_number, project_id=PID_A),
+    ):
+        with pytest.raises(AmbiguousChangeNumberError, match="不一致"):
+            fn()
+    assert file_a.exists()
+
+    # 2. Missing project_id inside file -> refused as unverified ownership.
+    stripped = original.replace(f"| 项目编号 | {PID_A} |", "| 项目编号 | 待补充 |").replace(PID_A, "待补充")
+    file_a.write_text(stripped, encoding="utf-8")
+    with pytest.raises(AmbiguousChangeNumberError, match="未核实"):
+        svc.get_change_request(a1.change_number, project_id=PID_A)
+    with pytest.raises(AmbiguousChangeNumberError, match="未核实"):
+        svc.delete_change_request(a1.change_number, project_id=PID_A)
+    assert file_a.exists()
+
+
+def test_personal_cabinet_duplicates_unregistered_dirs_and_mismatched_pid_refused(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    state = register_personal_workspace(root)
+    svc = planning_changes(root)
+    a1 = _create_change(svc, PID_A, "Private-A")
+    file_a = Path(a1.file_path)
+
+    # 1. Unregistered stray directory in personal planning cabinet must refuse omitted --pid.
+    stray_copy = (
+        state
+        / "planning"
+        / "SW-2099-999"
+        / "04_监控"
+        / "01_变更管理"
+        / "01_变更单"
+        / file_a.parent.name
+        / file_a.name
+    )
+    stray_copy.parent.mkdir(parents=True)
+    stray_copy.write_text(file_a.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(AmbiguousChangeNumberError, match="未核实"):
+        svc.get_change_request(a1.change_number)
+    with pytest.raises(AmbiguousChangeNumberError, match="未核实"):
+        svc.delete_change_request(a1.change_number)
+    # Explicit --pid still hits registered PID_A without touching stray_copy.
+    assert svc.get_change_request(a1.change_number, project_id=PID_A) is not None
+    stray_copy.unlink()
+
+    # 2. Intra-cabinet duplicate layout refused both with and without --pid.
+    cabinet_root = state / "planning" / PID_A
+    dup_copy = (
+        cabinet_root
+        / "11_监控"
+        / "01_变更管理"
+        / "01_变更单"
+        / file_a.parent.name
+        / file_a.name
+    )
+    dup_copy.parent.mkdir(parents=True)
+    dup_copy.write_text(file_a.read_text(encoding="utf-8"), encoding="utf-8")
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.get_change_request(a1.change_number, project_id=PID_A)
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.get_change_request(a1.change_number)
+    dup_copy.unlink()
+
+    # 3. Spoofed project_id inside personal cabinet file refused across read/edit/delete.
+    file_a.write_text(file_a.read_text(encoding="utf-8").replace(PID_A, PID_B), encoding="utf-8")
+    with pytest.raises(AmbiguousChangeNumberError, match="不一致"):
+        svc.get_change_request(a1.change_number, project_id=PID_A)
+    with pytest.raises(AmbiguousChangeNumberError, match="不一致"):
+        svc.update_change_request(a1.change_number, lookup_project_id=PID_A, background="Denied")
+    with pytest.raises(AmbiguousChangeNumberError, match="不一致"):
+        svc.delete_change_request(a1.change_number, project_id=PID_A)
+    assert file_a.exists()

@@ -24,9 +24,11 @@ V0.2.1-P1-6：find_change_file/scan_all_change_files 改为递归识别项目目
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 import re
+from pathlib import Path
 
 from auto_pm.change.parser import ChgParser
 from auto_pm.change.path_resolver import (
@@ -347,6 +349,69 @@ class ChangeFileLocator:
             )
         return matches[0] if matches else None
 
+    def resolve_project_id_for_path(self, file_path: str) -> str | None:
+        """解析变更单文件路径所属且经核实的项目编号；无法核实时返回 None。"""
+        try:
+            root = Path(self.workspace_root).resolve()
+            current = Path(file_path).resolve().parent
+        except OSError:
+            return None
+
+        while current == root or root in current.parents:
+            if self._is_project_dir(str(current)):
+                return self._project_id_from_dir(current)
+            if current == root:
+                break
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        return None
+
+    @staticmethod
+    def _project_id_from_dir(project_dir: Path) -> str | None:
+        answers_path = project_dir / ".copier-answers.yml"
+        if answers_path.is_file():
+            try:
+                import yaml
+
+                with open(answers_path, encoding="utf-8") as handle:
+                    answers = yaml.safe_load(handle) or {}
+                if isinstance(answers, dict):
+                    raw = answers.get("project_id")
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
+            except (OSError, ValueError):
+                pass
+
+        try:
+            session_ids = sorted(
+                entry[len("PM_SESSION_") : -len(".md")].strip()
+                for entry in os.listdir(project_dir)
+                if entry.startswith("PM_SESSION_") and entry.endswith(".md")
+            )
+            non_empty = [pid for pid in session_ids if pid]
+            if len(non_empty) == 1:
+                return non_empty[0]
+            if len(non_empty) > 1:
+                return None
+        except OSError:
+            pass
+
+        plc_path = project_dir / ".plc.json"
+        if plc_path.is_file():
+            try:
+                plc_data = json.loads(plc_path.read_text(encoding="utf-8"))
+                if isinstance(plc_data, dict):
+                    raw = plc_data.get("project_id")
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
+            except (OSError, UnicodeDecodeError, ValueError):
+                pass
+
+        match = re.match(r"^([A-Z][A-Z0-9]*-\d{4}-\d{3,})(?:_|$)", project_dir.name)
+        return match.group(1) if match else None
+
     def _is_project_dir(self, dir_path: str) -> bool:
         """判断目录是否为项目目录（与 ProjectScanner 标志对齐）
 
@@ -384,7 +449,9 @@ class ChangeFileLocator:
         except OSError:
             return
         if self._is_project_dir(current_dir):
-            found = self._find_change_in_project(current_dir, change_number, domain)
+            found = self._find_change_in_project(
+                current_dir, change_number, domain, require_unique=True
+            )
             if found:
                 matches.append(found)
             return
