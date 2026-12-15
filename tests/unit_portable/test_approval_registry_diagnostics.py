@@ -336,3 +336,31 @@ finally:
 assert worker.done and worker.result is not None and not worker.error
 """
     subprocess.run([sys.executable, "-X", "utf8", "-c", script, str(tmp_path)], env=env, check=True, timeout=90)
+
+
+def test_readiness_diagnostics_disable_repository_fsmonitor(tmp_path, project):
+    """Hostile repository-local core.fsmonitor must never execute during readiness checks."""
+    root, pid = project
+    _scenario(root, pid, "team")
+
+    marker = tmp_path / "fsmonitor_ran.txt"
+    payload = tmp_path / "fsmonitor_probe.py"
+    payload.write_text(
+        f"from pathlib import Path\nPath({marker.as_posix()!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _git(root, "config", "core.fsmonitorHookVersion", "1")
+    _git(root, "config", "core.fsmonitor", f'"{Path(sys.executable).as_posix()}" "{payload.as_posix()}"')
+
+    service = ApprovalProofService(root)
+    assert service.cockpit_readiness(detailed=True).status == "PIN_REQUIRED"
+    assert service.cockpit_readiness(detailed=False).status == "PIN_REQUIRED"
+    assert PmCockpitService(root).snapshot().notices
+    cli_result = CliRunner().invoke(cli, ["-w", str(root), "pm", "approver-pin", "status", "--json"], catch_exceptions=False)
+    assert cli_result.exit_code == 0, cli_result.output
+    assert json.loads(cli_result.stdout)["state"] == "enforced"
+    assert not marker.exists()
+
+    # Confirm the armed repository probe really fires when Git runs without the override.
+    subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, check=False, timeout=15)
+    assert marker.exists()

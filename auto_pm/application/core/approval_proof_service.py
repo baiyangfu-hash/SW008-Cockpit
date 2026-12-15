@@ -280,7 +280,7 @@ class ApprovalProofService:
 
         environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
         return run_git_bounded(
-            ["git", "-C", str(self._root), *arguments],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(self._root), *arguments],
             default_timeout=30.0,
             error_cls=ApprovalProofError,
             where=self._root,

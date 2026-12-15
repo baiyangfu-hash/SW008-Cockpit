@@ -89,6 +89,10 @@ def _run_bounded(
         limit = resolve_git_timeout(default_timeout)
     except ValueError as error:
         raise error_cls(str(error)) from error
+    argv = list(command)
+    if argv and Path(argv[0]).stem.lower() == "git" and "core.fsmonitor=false" not in argv:
+        # Hostile local .git/config could configure core.fsmonitor before user approval.
+        argv = [argv[0], "-c", "core.fsmonitor=false", *argv[1:]]
     started = time.monotonic()
     try:
         if os.name == "nt":
@@ -97,7 +101,7 @@ def _run_bounded(
             environment = dict(os.environ if source is None else source)
             enable_windows_git_longpaths(environment)
             kwargs["env"] = environment
-        return subprocess.run(list(command), timeout=limit, **_hidden_window(kwargs))
+        return subprocess.run(argv, timeout=limit, **_hidden_window(kwargs))
     except subprocess.TimeoutExpired as error:
         verb = next((part for part in command[1:] if not part.startswith("-") and part != str(where)), "")
         raise error_cls(
