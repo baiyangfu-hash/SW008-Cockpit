@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import stat
 from pathlib import Path
 
 import yaml
@@ -90,6 +91,9 @@ class ProjectScanner:
         self._asset_summary_service = AssetSummaryService()
         # 扫描时因元数据无效被跳过的目录：(目录, 一句话原因)。写入口（如登记）据此给出准确的人话。
         self.skipped_invalid: list[tuple[str, str]] = []
+        # Browsing can show partial results. They cannot establish an unused number.
+        self.numbering_incomplete = False
+        self.scanned_ids: tuple[str, ...] = ()
 
     # 来源优先级（数值越小优先级越高）
     _SOURCE_PRIORITY: dict[str, int] = {
@@ -111,17 +115,22 @@ class ProjectScanner:
         V0.2.1-P2-1: 按项目根目录 + project_id 双重去重，
         合并多来源元数据（copier > plc_json > pm_session）。
         """
+        self.numbering_incomplete = False
+        self.scanned_ids = ()
         raw_results: list[ProjectInfo] = []
         # Check workspace root itself (auto-pm project itself)
         try:
             root_info = self.try_identify_project(self.workspace_root)
         except ValidationError as error:
+            self.numbering_incomplete = True
             log.warning("跳过元数据无效的工作区根项目: %s", first_problem(error))
             root_info = None
         if root_info is not None:
             raw_results.append(root_info)
         self._scan(self.workspace_root, raw_results, depth=0, max_depth=scan_depth)
         # V0.2.1-P2-1: 去重 + 合并多来源元数据
+        # Personal registration may replace the displayed ID after this scan.
+        self.scanned_ids = tuple(p.project_id for p in raw_results)
         results = self._deduplicate_projects(raw_results)
         results.sort(key=lambda p: p.project_id)
         log.info(
@@ -265,6 +274,17 @@ class ProjectScanner:
             return "plc"
         return "unknown"
 
+    def _has_identity_file(self, path: str) -> bool:
+        try:
+            if stat.S_ISREG(os.stat(path).st_mode):
+                return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            pass
+        self.numbering_incomplete = True
+        return False
+
     def read_copier_answers(self, project_path: str, *, identity_only: bool = False) -> ProjectInfo | None:
         """从 .copier-answers.yml 读取项目元数据
 
@@ -274,28 +294,41 @@ class ProjectScanner:
         - phase: 只从 answers 读取（CHG-SCPT-2026-650：PM_SESSION 已退役，不再从它推阶段；项目状态看工作区登记表）
         """
         answers_path = os.path.join(project_path, self.COPIER_ANSWERS_FILE)
-        if not os.path.isfile(answers_path):
+        if not self._has_identity_file(answers_path):
             return None
 
         try:
             with open(answers_path, encoding="utf-8") as f:
-                answers = yaml.safe_load(f) or {}
-        except (yaml.YAMLError, OSError) as e:
+                answers = yaml.safe_load(f)
+        except (yaml.YAMLError, OSError, UnicodeError) as e:
+            self.numbering_incomplete = True
             log.warning("读取 .copier-answers.yml 失败: %s: %s", project_path, e)
             return None
 
-        project_id = answers.get("project_id", "")
+        if not isinstance(answers, dict):
+            self.numbering_incomplete = True
+            if answers:
+                return None
+            answers = {}
+        project_id = answers.get("project_id") or ""
+        if not isinstance(project_id, str):
+            self.numbering_incomplete = True
+            return None
         project_name = answers.get("project_name", "")
 
         # project_id 为空时，从目录名提取编号（如 SW-2026-008）
         if not project_id:
             project_id = self.extract_id_from_dirname(project_path)
+            if not self._PROJECT_ID_RE.fullmatch(project_id) or not re.match(
+                re.escape(project_id) + r"(?:_|$)", os.path.basename(project_path)
+            ):
+                self.numbering_incomplete = True
 
         # V0.2.1-P1-3: 优先从 answers 读取 stack，回退到从 _src_path 推断
         stack = answers.get("stack", "")
         if not stack:
             src_path = answers.get("_src_path", "")
-            stack = self.infer_stack(src_path)
+            stack = self.infer_stack(src_path) if isinstance(src_path, str) else "unknown"
 
         # 业务线：优先从 answers 读取，否则从 project_id 提取。
         # answers 里写了白名单以外的值（如旧版 project create 把编号前缀 ZZ 原样写进来）时不能让整个扫描崩：
@@ -365,16 +398,20 @@ class ProjectScanner:
         用于补充已识别项目的元数据，避免父目录被误识别为项目。
         """
         plc_json_path = os.path.join(project_path, self.PLC_JSON_FILE)
-        if not os.path.isfile(plc_json_path):
+        if not self._has_identity_file(plc_json_path):
             return None
 
         try:
             with open(plc_json_path, encoding="utf-8") as f:
                 cfg = json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
+        except (json.JSONDecodeError, OSError, UnicodeError) as e:
+            self.numbering_incomplete = True
             log.warning("读取 .plc.json 失败: %s: %s", project_path, e)
             return None
 
+        if not isinstance(cfg, dict):
+            self.numbering_incomplete = True
+            return None
         name = cfg.get("name", "")
         info = ProjectInfo(
             project_id=name or os.path.basename(project_path),
@@ -537,20 +574,25 @@ class ProjectScanner:
         try:
             entries = os.listdir(project_path)
         except OSError:
+            self.numbering_incomplete = True
             return None
 
-        for entry in entries:
-            if self.is_pm_session_anchor(entry) and os.path.isfile(os.path.join(project_path, entry)):
-                # PM_SESSION_DJ-2099-901.md -> DJ-2099-901
-                project_id = entry[len(self.PM_SESSION_PREFIX) : -len(".md")]
-                return ProjectInfo(
-                    project_id=project_id,
-                    name=os.path.basename(project_path),
-                    path=project_path,
-                    stack="unknown",
-                    source="pm_session",
-                )
-        return None
+        anchors = [
+            entry for entry in entries
+            if self.is_pm_session_anchor(entry) and self._has_identity_file(os.path.join(project_path, entry))
+        ]
+        if not anchors:
+            return None
+        if len(anchors) > 1:
+            # Preserve the existing browsing choice, but do not allocate from this partial identity.
+            self.numbering_incomplete = True
+        return ProjectInfo(
+            project_id=anchors[0][len(self.PM_SESSION_PREFIX) : -len(".md")],
+            name=os.path.basename(project_path),
+            path=project_path,
+            stack="unknown",
+            source="pm_session",
+        )
 
     @staticmethod
     def extract_id_from_dirname(project_path: str) -> str:
@@ -594,25 +636,31 @@ class ProjectScanner:
         max_depth: int,
     ) -> None:
         """递归扫描目录，识别项目"""
-        if depth > max_depth:
-            return
-
         try:
             entries = os.listdir(path)
         except OSError:
+            self.numbering_incomplete = True
             return
 
         for entry in entries:
-            entry_path = os.path.join(path, entry)
-            if not os.path.isdir(entry_path):
-                continue
             if scan_skips_folder(entry):
                 continue
+            entry_path = os.path.join(path, entry)
+            try:
+                if not stat.S_ISDIR(os.stat(entry_path).st_mode):
+                    continue
+            except OSError:
+                self.numbering_incomplete = True
+                continue
+            if depth > max_depth:
+                self.numbering_incomplete = True
+                return
 
             # 判断是否是项目目录；一个项目的元数据坏了只跳过它，不能拖垮整个工作区的扫描（D2）
             try:
                 info = self.try_identify_project(entry_path)
             except ValidationError as error:
+                self.numbering_incomplete = True
                 problem = first_problem(error)
                 log.warning("跳过元数据无效的项目目录 %s: %s", entry_path, problem)
                 self.skipped_invalid.append((entry_path, problem))

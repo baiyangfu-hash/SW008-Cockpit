@@ -30,6 +30,7 @@ EXPECTED_ROLES = [
     "fullstack-engineer",
     "plc-electrical-engineer",
     "product-pm",
+    "spec-governance",
     "test-engineer",
     "ui-designer",
 ]

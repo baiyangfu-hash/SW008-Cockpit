@@ -28,7 +28,7 @@ from rich.table import Table
 
 from auto_pm.app_context import AppContext
 from auto_pm.core.project_service import ProjectService
-from auto_pm.core.template_service import TemplateService
+from auto_pm.core.template_service import resolve_template_service
 from auto_pm.domain.plc.language_service import LanguageService
 from auto_pm.plc.checker import PlcChecker
 from auto_pm.plc.models import CheckResult, RepairResult
@@ -83,7 +83,7 @@ def cmd_init(
     from auto_pm.core.constants import get_template_name
     template_name = get_template_name("plc", mode)
 
-    tpl_svc = TemplateService(app_ctx.templates_dir)
+    tpl_svc = resolve_template_service(app_ctx.templates_dir)
     data = {
         "project_id": project_id,
         "project_name": project_name,

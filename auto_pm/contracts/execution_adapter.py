@@ -34,6 +34,7 @@ class ExecutionRole(StrEnum):
 
     FULLSTACK_ENGINEER = "fullstack-engineer"
     PLC_ELECTRICAL_ENGINEER = "plc-electrical-engineer"
+    SPEC_GOVERNANCE = "spec-governance"
 
 
 class WorktreeMode(StrEnum):
@@ -150,14 +151,18 @@ class ExecutionStartEvidence(BaseModel):
         return value
 
 
-def execution_role_for_stack(stack: str) -> ExecutionRole:
-    """Resolve the only two registered execution roles without inferring from chat text."""
+def execution_role_for_stack(stack: str, *, business_type: str = "") -> ExecutionRole:
+    """Resolve registered execution roles without inferring from chat text."""
+    from auto_pm.contracts.business_type import get_business_type
 
     normalized = stack.strip().lower()
     if normalized == "python":
         return ExecutionRole.FULLSTACK_ENGINEER
     if normalized == "plc":
         return ExecutionRole.PLC_ELECTRICAL_ENGINEER
+    controlled = get_business_type(business_type)
+    if controlled is not None:
+        return controlled.execution_role
     raise ValueError(f"未登记的执行技术栈: {stack}")
 
 

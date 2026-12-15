@@ -152,7 +152,8 @@ def _render(r: dict[str, Any]) -> str:
             "",
             "## §1 工程身份",
             "",
-            f"项目 {_quote(project['project_id'])} · {_quote(project['name'])} · {source} · 技术栈 {_quote(project['stack'])}",
+            f"项目 {_quote(project['project_id'])} · {_quote(project['name'])} · {source} · 技术栈 {_quote(project['stack'])}"
+            + (f" · 业务类型 {_quote(project['business_type'])}" if project.get("business_type") else ""),
             "",
             f"观察时间 {_quote(r['observed_at'])}",
             "",
@@ -253,7 +254,7 @@ def _render(r: dict[str, Any]) -> str:
             lines.append("  - 已绑定只读规范库，但索引不可读。请核对原绑定目录和索引。")
         elif any(item["status"] != "verified" for item in specs["applicable"]):
             lines.append("  - 已绑定只读规范库。请按上述编号和版本核对索引指向的原文。")
-    if project["stack"] == "unknown":
+    if project["stack"] == "unknown" and not project.get("business_type"):
         lines.append("  - 技术栈未确定，实际业务适用域待确认。Python 和 PLC 仅为本次检查范围。")
     lines.extend(_specs("交接规范", r["handoff_specifications"]))
     for row in pointers["missions"]:

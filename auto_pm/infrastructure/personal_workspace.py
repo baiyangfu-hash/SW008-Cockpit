@@ -20,6 +20,11 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
+from auto_pm.contracts.business_type import (
+    InvalidBusinessTypeError,
+    get_business_type,
+    normalize_business_type,
+)
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     PathAccessDeniedError,
@@ -57,6 +62,7 @@ def _registration_exists(path: Path) -> bool:
 
 
 _GIT_BINDING = Path("managed-git", "identity.json")
+_BUSINESS_TYPE_BINDING = Path("business-type", "registration.json")
 _DETACHED = "detached"
 
 
@@ -103,8 +109,10 @@ def _linux_birth(path: Path, device: int, inode: int, ctime_ns: int) -> str:
 def _file_identity(path: Path) -> str:
     metadata = path.stat()
     birth = getattr(metadata, "st_birthtime_ns", None)
-    if birth is None and hasattr(metadata, "st_birthtime"):
-        birth = str(metadata.st_birthtime)
+    if birth is None:
+        birthtime = getattr(metadata, "st_birthtime", None)
+        if birthtime is not None:
+            birth = str(birthtime)
     if birth is None and os.name == "nt":  # On supported Python 3.11, ctime is NTFS creation time.
         birth = metadata.st_ctime_ns
     if birth is None and sys.platform.startswith("linux"):
@@ -271,8 +279,43 @@ def enclosing_personal_workspace(folder: Path) -> Path | None:
     return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
 
 
-def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = False) -> Path:
+def _check_business_type_stack_compatibility(root: Path, normalized: str) -> None:
+    from auto_pm.application.core.project_scanner import ProjectScanner
+
+    known = ProjectScanner(str(root)).try_identify_project(str(root))
+    if known is not None and known.stack not in ("", "unknown"):
+        raise PersonalWorkspaceError(
+            f"此工程已声明技术栈 {known.stack}，不能登记为受控业务类型 {normalized}。"
+        )
+
+
+def _write_business_type(directory: Path, slot_name: str, normalized: str) -> None:
+    """Write only to the private staging directory of this registration."""
+    payload = {
+        "schema": 1,
+        "studio": slot_name,
+        "project_id": f"LOCAL-{slot_name[:16].upper()}",
+        "business_type": normalized,
+    }
+    with (directory / _BUSINESS_TYPE_BINDING.name).open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def register_personal_workspace(
+    workspace_root: str | Path,
+    *,
+    reattach: bool = False,
+    business_type: str | None = None,
+) -> Path:
     """Bind an explicit selection. Concurrent openers publish one complete immutable identity."""
+    normalized_type: str | None = None
+    if business_type is not None:
+        try:
+            normalized_type = normalize_business_type(business_type)
+        except InvalidBusinessTypeError as error:
+            raise PersonalWorkspaceError(str(error)) from error
     try:
         root = Path(workspace_root).resolve(strict=True)
         if not root.is_dir():
@@ -287,11 +330,17 @@ def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = 
             if os.path.lexists(detached):
                 if not reattach:
                     raise PersonalWorkspaceError("此工程已解除接管，请到工程中心确认重新接管。")
+                if normalized_type is not None:
+                    raise PersonalWorkspaceError("请先确认重新接管，再单独登记业务类型。")
                 require_safe_workspace_path(active, detached, label="解除接管记录")
                 detached.unlink(missing_ok=True)
+            if normalized_type is not None:
+                register_personal_business_type(root, normalized_type)
             return active
         if reattach:
             raise PersonalWorkspaceError("原登记已改变，请重新预览。")
+        if normalized_type is not None:
+            _check_business_type_stack_compatibility(root, normalized_type)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
@@ -304,21 +353,42 @@ def register_personal_workspace(workspace_root: str | Path, *, reattach: bool = 
                 for other in bucket.parent.glob(f"*/{key}")
             ):
                 raise PersonalWorkspaceError("这个工程的位置已移动，个人记录仍在原绑定处；请先核对旧位置再接续。")
-            bucket.mkdir(mode=0o700, parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix=".opening-", dir=bucket) as temporary:
-                staged = Path(temporary) / "workspace"
+            # Stage outside the registry bucket: even an empty published bucket
+            # means "replaced checkout" to personal_state_root. Never delete a winner.
+            bucket.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            existing_bucket = _registration_exists(bucket)
+            with tempfile.TemporaryDirectory(prefix=".opening-", dir=bucket.parent) as temporary:
+                staged_bucket = Path(temporary) / "binding"
+                staged_bucket.mkdir(mode=0o700)
+                staged = staged_bucket / slot.name
                 staged.mkdir(mode=0o700)
                 record = {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}
                 (staged / "identity.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+                if normalized_type is not None:
+                    btype_dir = staged / _BUSINESS_TYPE_BINDING.parent
+                    btype_dir.mkdir(mode=0o700)
+                    _write_business_type(btype_dir, slot.name, normalized_type)
+                _read_slot(staged, root, identity)
+                if read_personal_business_type(staged) != (normalized_type or ""):
+                    raise PersonalWorkspaceError("无法核实暂存的业务类型登记。")
+                if checkout_identities(root) != (plain, identity):
+                    raise PersonalWorkspaceError("个人工程在登记期间改变，请重新核验。")
                 try:
-                    staged.rename(slot)
+                    if existing_bucket:
+                        staged.rename(slot)
+                    else:
+                        staged_bucket.rename(bucket)
                 except OSError:
                     if not slot.is_dir():
                         raise
         active = personal_state_root(root)
         if active != slot:
             raise PersonalWorkspaceError("个人工程登记在打开期间改变，请重新核验。")
+        if normalized_type is not None and read_personal_business_type(slot) != normalized_type:
+            raise PersonalWorkspaceError("受控业务类型登记在打开期间改变，请重新核验。")
         return active
+    except PersonalWorkspaceError:
+        raise
     except (OSError, ValueError, ControlRootGuardError) as error:
         raise PersonalWorkspaceError(f"无法绑定个人工作区：{error}") from error
 
@@ -479,6 +549,78 @@ def has_git_boundary(workspace_root: str | Path) -> bool:
             raise PersonalWorkspaceError("无法核验工程的 Git 边界，个人草稿未改动。") from error
         return True
     return False
+
+
+def business_type_registration_path(slot: Path) -> Path:
+    """Return the validated registration file path inside a personal studio slot."""
+    with personal_registration_access():
+        return require_safe_workspace_path(slot, slot / _BUSINESS_TYPE_BINDING, label="业务类型登记")
+
+
+def read_personal_business_type(slot: Path) -> str:
+    """Read and validate the slot-bound controlled business type, or '' when unregistered."""
+    if not _registration_exists(slot / _BUSINESS_TYPE_BINDING.parent):
+        return ""
+    try:
+        record = _identity_record(slot, _BUSINESS_TYPE_BINDING)
+    except (OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError("受控业务类型登记无效或已被篡改，请核对原工程登记。") from error
+    raw_type = record.get("business_type")
+    spec = get_business_type(raw_type) if isinstance(raw_type, str) else None
+    if (
+        record.get("schema") != 1
+        or record.get("studio") != slot.name
+        or record.get("project_id") != f"LOCAL-{slot.name[:16].upper()}"
+        or spec is None
+    ):
+        raise PersonalWorkspaceError("受控业务类型登记无效或已被篡改，请核对原工程登记。")
+    return spec.type_id
+
+
+def register_personal_business_type(workspace_root: str | Path, business_type: str) -> str:
+    """Bind an explicit controlled business type into the workspace's account-local slot."""
+    try:
+        normalized = normalize_business_type(business_type)
+    except InvalidBusinessTypeError as error:
+        raise PersonalWorkspaceError(str(error)) from error
+    try:
+        root = Path(workspace_root).resolve(strict=True)
+        slot = personal_state_root(root)
+    except OSError as error:
+        raise PersonalWorkspaceError(f"无法核验个人工程目录：{error}") from error
+    if slot is None:
+        raise PersonalWorkspaceError("请先显式打开并绑定该个人工程，再登记业务类型。")
+
+    _check_business_type_stack_compatibility(root, normalized)
+
+    existing = read_personal_business_type(slot)
+    if existing == normalized:
+        return normalized
+    if existing:
+        raise PersonalWorkspaceError(
+            f"此工程已登记业务类型 {existing}，不能直接覆盖为 {normalized}。"
+        )
+
+    try:
+        destination = require_safe_workspace_path(
+            slot, slot / _BUSINESS_TYPE_BINDING.parent, label="业务类型登记"
+        )
+        if not os.path.lexists(destination):
+            with tempfile.TemporaryDirectory(prefix=".btype-", dir=slot) as temporary:
+                staged = Path(temporary) / destination.name
+                staged.mkdir(mode=0o700)
+                _write_business_type(staged, slot.name, normalized)
+                try:
+                    staged.rename(destination)
+                except OSError:
+                    if not os.path.lexists(destination):
+                        raise
+    except (OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError(f"无法保存受控业务类型登记：{error}") from error
+
+    if read_personal_business_type(slot) != normalized:
+        raise PersonalWorkspaceError("受控业务类型登记在确认后改变，请重新核对原工程。")
+    return normalized
 
 
 def is_plain_personal_workspace(workspace_root: str | Path) -> bool:

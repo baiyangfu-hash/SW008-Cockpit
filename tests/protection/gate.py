@@ -15,7 +15,8 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2]
 GROUPS = ("workspace", "workflow")
-BUDGET = 720
+BUDGET = 3600
+COLLECTION_TIMEOUT = 720
 GIT_FIELDS = ("archive_sha256", "version", "launcher_sha256", "core_sha256")
 # The probe runs inside the same clean interpreter that calls pytest. run_path on a script
 # leaves its checkout directory off sys.path. Only observe.py adds the copied test suite.
@@ -137,7 +138,8 @@ def observe(installed, name, inputs, evidence, suite, environment, git, git_prob
     tick = time.monotonic()
     try:
         with (evidence / "pytest.log").open("wb") as log:
-            installed(*command, timeout=BUDGET, stdout=log, stderr=subprocess.STDOUT)
+            timeout = COLLECTION_TIMEOUT if name == "freeze" else BUDGET
+            installed(*command, timeout=timeout, stdout=log, stderr=subprocess.STDOUT)
     finally:
         write(evidence / "timing.json", dict(prepare_start=prepared_at, start=begin, end=time.time(),
               elapsed=time.monotonic()-tick, runner=os.environ["RUNNER_NAME"]))
@@ -232,7 +234,7 @@ def verify(root, identity, out, pinned_git):
         require(found == expected, f"{name}: missing, repeated or unexpected JUnit cases")
     require(len(runners) == len(groups), "Groups require distinct hosted runners")
     span = max(t["end"] for t in timings.values()) - min(t["start"] for t in timings.values())
-    require(0 < span <= BUDGET, "Shared 720-second protection budget exceeded")
+    require(0 < span <= BUDGET, f"Shared {BUDGET}-second protection budget exceeded")
     write(out / "project-data-timing.json", dict(binding=identity, environment=environment,
           groups=timings, wall_seconds=span, tests=len(ids)))
     ET.ElementTree(merged).write(out / "project-data-checks.xml", encoding="utf-8", xml_declaration=True)

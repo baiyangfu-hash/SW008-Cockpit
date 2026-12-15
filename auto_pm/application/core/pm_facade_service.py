@@ -1826,15 +1826,15 @@ class PmFacadeService:
     def _spec_domains(self, project_id: str) -> frozenset[str]:
         """范围卡要挂哪几个领域的规范（TD-SW008-568）：Python 项目只挂 python，PLC 项目只挂 plc。
 
-        技术栈读不出来（登记表里没有、栈是 unknown）时两个领域都挂，和以前一样，宁多勿漏。
+        已核实的独立业务类型按登记选域。没有该依据且技术栈不明时仍检查两个领域。
         """
         try:
-            stack = WorkspaceContextService(str(self._workspace_root)).resolve(
+            subject = WorkspaceContextService(str(self._workspace_root)).resolve(
                 project_id=project_id, start_path=self._workspace_root
-            ).subject.stack.lower()
+            ).subject
         except WorkspaceContextError:
-            stack = "unknown"
-        return scope_spec_domains(stack)
+            return scope_spec_domains("unknown")
+        return scope_spec_domains(subject.stack, business_type=subject.business_type)
 
     def _effective_spec_sources(
         self, domains: frozenset[str] = frozenset({"python", "plc"})

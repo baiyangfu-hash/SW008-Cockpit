@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import click
 
@@ -14,7 +16,6 @@ from auto_pm.application.core.personal_project import (
     require_not_deleted_team_registry,
 )
 from auto_pm.application.core.studio_state_service import (
-    StudioStateError,
     require_owner_session,
     studio_history,
     studio_status,
@@ -24,20 +25,29 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.contracts.business_type import (
+    CONTROLLED_BUSINESS_TYPES,
+    InvalidBusinessTypeError,
+    business_type_label,
+)
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     has_git_boundary,
+    personal_state_root,
+    read_personal_business_type,
+    register_personal_business_type,
     register_personal_workspace,
 )
+from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.ui.cli.approval_pin import control_root, read_approval_pin
 
 
 @click.group(name="studio")
-def studio_group():
+def studio_group() -> None:
     """查看营业状态、暂停、恢复或进入限定工程的本人维修。"""
 
 
-def _show(ctx, query):
+def _show(ctx: click.Context, query: Callable[[Path], object]) -> None:
     try:
         value = query(control_root(ctx))
     except StudioStateError as error:
@@ -46,8 +56,14 @@ def _show(ctx, query):
 
 
 @studio_group.command("open")
+@click.option(
+    "--business-type",
+    type=click.Choice(tuple(CONTROLLED_BUSINESS_TYPES)),
+    default=None,
+    help="显式登记受控业务类型（如 spec_center=规范中心）；不批准变更也不发布规范快照",
+)
 @click.pass_context
-def open_workspace(ctx: click.Context) -> None:
+def open_workspace(ctx: click.Context, business_type: str | None) -> None:
     """本人显式绑定当前本地工程目录为个人工作区（不修改工程内文件）。"""
     app_ctx = ctx.find_root().obj
     workspace = Path(app_ctx.workspace_root).resolve()
@@ -59,6 +75,10 @@ def open_workspace(ctx: click.Context) -> None:
         if not root.is_dir():
             raise PersonalWorkspaceError(f"工程目录不存在：{root}")
         if os.path.lexists(root / REGISTRY):
+            if business_type is not None:
+                raise PersonalWorkspaceError(
+                    "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+                )
             ids = list(WorkspaceContextService(str(root)).registered_project_ids())
             payload: dict[str, object] = {
                 "schema_version": "studio-open.v1",
@@ -74,11 +94,20 @@ def open_workspace(ctx: click.Context) -> None:
         require_not_deleted_team_registry(root)
         if not os.path.lexists(root / ".git") and has_git_boundary(root):
             raise PersonalWorkspaceError("此目录位于已有 Git 仓库内部，请直接对 Git 仓库根目录执行 studio open。")
-        slot = register_personal_workspace(root)
+        # Preserve the replaced-checkout guard. Only the registration service publishes.
+        personal_state_root(root, include_detached=True)
+        slot = register_personal_workspace(root, business_type=business_type)
+        effective_type = read_personal_business_type(slot)
         mapping = personal_project_mapping(root)
         if mapping is None:
             raise PersonalWorkspaceError("个人工作区绑定完成后未能识别本地工程编号。")
-    except (StudioStateError, PersonalWorkspaceError, WorkspaceContextError, OSError) as error:
+    except (
+        StudioStateError,
+        PersonalWorkspaceError,
+        InvalidBusinessTypeError,
+        WorkspaceContextError,
+        OSError,
+    ) as error:
         raise click.ClickException(str(error)) from error
     has_git = (root / ".git").is_dir()
     mode = "personal_git" if has_git else "personal_plain_draft_only"
@@ -96,26 +125,70 @@ def open_workspace(ctx: click.Context) -> None:
         "project_id": mapping.project_id,
         "project_ids": [mapping.project_id],
         "has_git": has_git,
+        "business_type": effective_type,
+        "business_type_label": business_type_label(effective_type),
         "next_command": next_command,
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False))
+
+
+@studio_group.command("register-type")
+@click.option("--type", "business_type", required=True, help="受控业务类型（如 spec_center）")
+@click.pass_context
+def register_type_command(ctx: click.Context, business_type: str) -> None:
+    """显式登记受控业务类型（不批准变更，也不发布规范快照）。"""
+    app_ctx = ctx.find_root().obj
+    workspace = Path(app_ctx.workspace_root).resolve()
+    root = control_root(ctx).resolve()
+    if workspace != root:
+        raise click.ClickException("请直接对原工程目录执行 studio register-type，不要拆分 --control-root。")
+    try:
+        require_owner_session()
+        if not root.is_dir():
+            raise PersonalWorkspaceError(f"工程目录不存在：{root}")
+        if os.path.lexists(root / REGISTRY):
+            raise PersonalWorkspaceError(
+                "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+            )
+        normalized = register_personal_business_type(root, business_type)
+        mapping = personal_project_mapping(root)
+        if mapping is None:
+            raise PersonalWorkspaceError("未能识别已绑定的本地工程编号。")
+    except (
+        StudioStateError,
+        PersonalWorkspaceError,
+        InvalidBusinessTypeError,
+        WorkspaceContextError,
+        OSError,
+    ) as error:
+        raise click.ClickException(str(error)) from error
+    payload = {
+        "schema_version": "studio-business-type.v1",
+        "workspace_root": str(root),
+        "project_id": mapping.project_id,
+        "business_type": normalized,
+        "business_type_label": business_type_label(normalized),
+        "approval_granted": False,
+        "snapshot_published": False,
     }
     click.echo(json.dumps(payload, ensure_ascii=False))
 
 
 @studio_group.command("status")
 @click.pass_context
-def status(ctx):
+def status(ctx: click.Context) -> None:
     """查看当前有效营业状态。"""
     _show(ctx, studio_status)
 
 
 @studio_group.command("history")
 @click.pass_context
-def history(ctx):
+def history(ctx: click.Context) -> None:
     """查看独立于业务账本的状态与维修记录。"""
     _show(ctx, studio_history)
 
 
-def _owner_action(ctx, project, action, **options):
+def _owner_action(ctx: click.Context, project: str, action: str, **options: Any) -> None:
     root = control_root(ctx)
     try:
         require_owner_session()
@@ -132,18 +205,20 @@ def _owner_action(ctx, project, action, **options):
 @click.option("--condition", required=True, help="本人核验的结束条件")
 @click.option("--target", type=click.Choice(["hooks", "ledger"]), required=True)
 @click.pass_context
-def enter(ctx, project, reason, condition, target):
+def enter(
+    ctx: click.Context, project: str, reason: str, condition: str, target: str
+) -> None:
     """按本人声明的工程与目标冻结业务并进入维修。"""
     _owner_action(
         ctx, project, "enter-maintenance", reason=reason, condition=condition, target=target
     )
 
 
-def _simple_owner_command(action, help_text):
+def _simple_owner_command(action: str, help_text: str) -> click.Command:
     @click.command(name=action, help=help_text)
     @click.option("--project", required=True)
     @click.pass_context
-    def command(ctx, project):
+    def command(ctx: click.Context, project: str) -> None:
         _owner_action(ctx, project, action)
 
     return command
@@ -163,7 +238,7 @@ for name, description in (
 @studio_group.command("preview-hooks")
 @click.option("--project", required=True, help="当前维修记录中的工程号")
 @click.pass_context
-def preview_hooks_command(ctx, project):
+def preview_hooks_command(ctx: click.Context, project: str) -> None:
     """只读查看原工程本次维修的钩子范围。"""
     import sqlite3
     from pathlib import Path

@@ -16,6 +16,7 @@ class ContextProject(BaseModel):
     name: str
     path: str
     stack: str
+    business_type: str = ""
     phase: str
     source: str
 

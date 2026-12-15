@@ -35,9 +35,9 @@ from typing import Any, cast
 import yaml
 
 from auto_pm.application.core.constants import get_template_name
-from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
 from auto_pm.application.core.local_project_registration import local_children
-from auto_pm.application.core.personal_project import personal_project_mapping
+from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
+from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectIdentityError, ProjectScanner
 from auto_pm.domain.models import ProjectInfo, ProjectListItem, ProjectRecord
 from auto_pm.domain.models.project import VALID_BUSINESS_LINES, extract_business_line
@@ -70,6 +70,10 @@ _SHC014_MARKER = "<!-- auto-pm SHC-014 兼容索引，由 import 自动生成 --
 _SHC014_SEC4_RE = re.compile(r"^## 4[.\s]", re.MULTILINE)
 _SHC014_ENTRY_RE = re.compile(r"^-\s*(req|int|dsn|tec)\s*:", re.MULTILINE | re.IGNORECASE)
 _SHC014_NEXT_SEC_RE = re.compile(r"^## \d", re.MULTILINE)
+
+
+def _project_service_root(service: ProjectService) -> str:
+    return service.workspace_root
 
 
 class ProjectService:
@@ -246,7 +250,7 @@ class ProjectService:
         Raises:
             RuntimeError: 未注入 DatabaseManager
         """
-        if self._repo is None or not Path(self.db.db_path).is_file():
+        if self._repo is None or self.db is None or not Path(self.db.db_path).is_file():
             raise RuntimeError("工程索引尚不可用，请从工程目录读取清单")
 
         # An ID-keyed database cannot represent independent roots with the same legacy ID.
@@ -296,19 +300,50 @@ class ProjectService:
 
         try:
             projects = self.list_projects()
-        except Exception:
-            projects = []
+        except Exception as exc:
+            raise ValueError(f"无法核验工作空间已有工程列表，已停止自动发号：{exc}") from exc
 
-        for p in projects:
-            pid = p.project_id if hasattr(p, "project_id") else str(p)
-            if pid.startswith(prefix):
-                try:
-                    seq = int(pid.split("-")[-1])
-                    if seq > max_seq:
-                        max_seq = seq
-                except (ValueError, IndexError):
-                    pass
+        if self._scanner.numbering_incomplete:
+            raise ValueError("工程目录或历史元数据未能完整核验，已停止自动发号。")
+        candidate_ids = list(self._scanner.scanned_ids)
+        candidate_ids.extend(p.project_id for p in projects)
+        registry_path = Path(self.workspace_root) / REGISTRY
+        try:
+            registry_path.lstat()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ValueError("无法核实工程登记表，已停止自动发号。") from exc
+        else:
+            if registry_path.is_symlink() or not registry_path.is_file():
+                raise ValueError(f"工程登记表路径异常或为符号链接，已停止自动发号：{registry_path}")
+            try:
+                payload = json.loads(registry_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"无法读取或解析工程登记表，已停止自动发号：{exc}") from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("projects"), list):
+                raise ValueError("工程登记表格式异常（缺少 projects 列表），已停止自动发号。")
+            for entry in payload["projects"]:
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("project_id"), str)
+                    or not entry["project_id"].strip()
+                ):
+                    raise ValueError("工程登记表条目缺少有效的 project_id，已停止自动发号。")
+                candidate_ids.append(entry["project_id"].strip())
 
+        for candidate in candidate_ids:
+            pid = candidate.strip()
+            if not pid:
+                raise ValueError("工程编号为空，已停止自动发号。")
+            if not pid.upper().startswith(prefix.rstrip("-")):
+                continue
+            if not re.fullmatch(re.escape(prefix) + r"[0-9]{3}", pid) or pid.endswith("-000"):
+                raise ValueError("同业务线当年的历史编号无法核实，已停止自动发号。")
+            max_seq = max(max_seq, int(pid[-3:]))
+
+        if max_seq >= 999:
+            raise ValueError("同业务线当年的三位项目编号已用尽，已停止自动发号。")
         return f"{business_line}-{year}-{max_seq + 1:03d}"
 
     def get_project_count(self) -> int:
@@ -951,7 +986,7 @@ class ProjectService:
 
     # ── DB 缓存同步 ──────────────────────────────────────
 
-    @studio_action(lambda self: self.workspace_root, StudioStateError)
+    @studio_action(_project_service_root, StudioStateError)
     def sync_to_cache(self, force_full: bool = False) -> dict[str, Any]:
         """同步文件系统项目到 DB 缓存
 
