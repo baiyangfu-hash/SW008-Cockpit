@@ -38,7 +38,11 @@ class Listing:
     @property
     def title(self) -> str:
         alias = self.project.folder
-        return f"{self.name}  ·  {self.number or '无业务编号'}  ·  {alias.parent.name}/{alias.name}"
+        if self.number and self.number.casefold() != self.name.casefold():
+            head = f"{self.name}  ·  {self.number}"
+        else:
+            head = self.name if self.number else f"{self.name}  ·  无业务编号"
+        return f"{head}  ·  {alias.parent.name}/{alias.name}"
 
     @classmethod
     def read(cls, project: CenterProject) -> Listing:

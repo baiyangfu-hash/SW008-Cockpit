@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import stat
+import subprocess
 import threading
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.hook_repair_guidance import capture_hook_launcher, hook_repair_refusal
@@ -23,6 +27,8 @@ from auto_pm.infrastructure.control_root_guard import (
 )
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
 from auto_pm.infrastructure.personal_workspace import (
+    enclosing_personal_workspace,
+    has_studio_markers,
     personal_state_root,
     private_checkout_root,
     runtime_data_root,
@@ -37,6 +43,9 @@ from auto_pm.infrastructure.studio_journal import (
     set_current_backup,
 )
 
+if TYPE_CHECKING:
+    from auto_pm.infrastructure.continuity_backup import LedgerReport
+
 _guard = threading.local()
 
 
@@ -44,14 +53,7 @@ def studio_registered(workspace_root: str | Path) -> bool:
     """Legacy services may still operate in unregistered folders, which never acquire a studio."""
     root = Path(workspace_root).resolve()
     try:
-        return (
-            personal_state_root(root) is not None
-            or os.path.lexists(root / REGISTRY)
-            or any(
-                os.path.lexists(root / ".auto-pm" / name)
-                for name in ("studio-state-established", "studio-state.sqlite")
-            )
-        )
+        return personal_state_root(root) is not None or has_studio_markers(root)
     except (OSError, RuntimeError, ValueError) as error:
         raise StudioStateError(str(error)) from error
 
@@ -95,7 +97,18 @@ def _authority_root(workspace_root: str | Path) -> Path | None:
                 break
             if os.path.lexists(marker):
                 break
-        candidates = [parent for parent in (source, *source.parents) if studio_registered(parent)]
+        candidates = []
+        for parent in (source, *source.parents):
+            # The project itself must still be live. Only above a verified personal
+            # registration do the same detached-parent rules as takeover apply.
+            if personal_state_root(parent) is not None:
+                candidates.append(parent)
+                owner = enclosing_personal_workspace(parent)
+                if owner is not None:
+                    candidates.append(owner)
+                break
+            if has_studio_markers(parent):
+                candidates.append(parent)
         if len(candidates) > 1:
             raise StudioStateError("目录同时属于多个已登记工作室，请从原控制根核对归属。")
         return next(iter(candidates), None)
@@ -103,7 +116,7 @@ def _authority_root(workspace_root: str | Path) -> Path | None:
         raise StudioStateError(str(error)) from error
 
 
-def _state(conn, slot: Path) -> dict:
+def _state(conn: sqlite3.Connection | None, slot: Path) -> dict[str, Any]:
     entries = records(conn, last=True)
     state = entries[0]["state"] if entries else initial()
     if state["window_managed"]:
@@ -120,7 +133,7 @@ def _state(conn, slot: Path) -> dict:
     return state
 
 
-def studio_operating_status(workspace_root: str | Path) -> dict:
+def studio_operating_status(workspace_root: str | Path) -> dict[str, Any]:
     slot = _slot(_authority_root(workspace_root) or workspace_root)
     with journal(slot, create=False) as conn:
         state = _state(conn, slot)
@@ -142,10 +155,10 @@ def studio_operating_status(workspace_root: str | Path) -> dict:
 
 
 def studio_mode(workspace_root: str | Path) -> str:
-    return studio_operating_status(workspace_root)["mode"]
+    return cast(str, studio_operating_status(workspace_root)["mode"])
 
 
-def studio_status(workspace_root: str | Path) -> dict:
+def studio_status(workspace_root: str | Path) -> dict[str, Any]:
     status = studio_operating_status(workspace_root)
     root = _authority_root(workspace_root)
     if root is None:
@@ -159,17 +172,19 @@ def studio_status(workspace_root: str | Path) -> dict:
     return status
 
 
-def studio_history(workspace_root: str | Path) -> list[dict]:
+def studio_history(workspace_root: str | Path) -> list[dict[str, Any]]:
     with journal(_slot(workspace_root), create=False) as conn:
         return records(conn)
 
 
-def _record(conn, action: str, state: dict, **details) -> None:
+def _record(conn: sqlite3.Connection, action: str, state: dict[str, Any], **details: object) -> None:
     append(conn, {"action": action, "at": datetime.now(UTC).isoformat(), "state": state, **details})
 
 
 @contextmanager
-def _operation(root, operation: str, allowed: tuple[str, ...], *, hook_project: Path | None = None):
+def _operation(
+    root: str | Path, operation: str, allowed: tuple[str, ...], *, hook_project: Path | None = None,
+) -> Iterator[None]:
     authority = _authority_root(root)
     if authority is None:
         yield
@@ -179,7 +194,7 @@ def _operation(root, operation: str, allowed: tuple[str, ...], *, hook_project: 
         _guard.states = {}
 
     # Nested business calls preserve the physical outer lock and still apply the narrower rule.
-    def check(state):
+    def check(state: dict[str, Any]) -> None:
         mode = state["mode"]
         if mode not in allowed:
             reason = f"工作室当前为 {mode}，不能执行 {operation}；在办任务保留原断点。"
@@ -201,11 +216,11 @@ def _operation(root, operation: str, allowed: tuple[str, ...], *, hook_project: 
             del _guard.states[slot]
 
 
-def business_operation(workspace_root: str | Path, operation: str):
+def business_operation(workspace_root: str | Path, operation: str) -> AbstractContextManager[None]:
     return _operation(workspace_root, operation, ("ACTIVE",))
 
 
-def hook_configuration_operation(workspace_root: str | Path, project: str | Path):
+def hook_configuration_operation(workspace_root: str | Path, project: str | Path) -> AbstractContextManager[None]:
     """Serialize ordinary hook writes with owner transitions, including abandoned maintenance."""
     root = Path(workspace_root).resolve()
     target = Path(project).resolve()
@@ -220,12 +235,12 @@ def hook_configuration_operation(workspace_root: str | Path, project: str | Path
     return _operation(authority or root, "普通钩子配置，请从原工作室接续本人维修", ("ACTIVE", "PAUSED"), hook_project=target)
 
 
-def draft_operation(workspace_root: str | Path, operation: str):
+def draft_operation(workspace_root: str | Path, operation: str) -> AbstractContextManager[None]:
     return _operation(workspace_root, operation, ("ACTIVE", "PAUSED"))
 
 
 @contextmanager
-def local_registration_change(workspace_root: Path):
+def local_registration_change(workspace_root: Path) -> Iterator[None]:
     """Serialize personal roster edits; changing local membership never resumes business."""
     slot = _slot(workspace_root)
     with journal(slot, write=True) as conn:
@@ -253,7 +268,7 @@ def attach_window(workspace_root: str | Path, token: str) -> str:
             state["window_managed"] = True
             state["windows"].append(token)
             _record(conn, "window-open", state)
-        return state["mode"]
+        return cast(str, state["mode"])
 
 
 def pause_on_close(workspace_root: str | Path, token: str) -> str:
@@ -265,7 +280,7 @@ def pause_on_close(workspace_root: str | Path, token: str) -> str:
             if not state["windows"] and state["mode"] == "ACTIVE":
                 state["mode"] = "PAUSED"
             _record(conn, "window-close", state)
-        return state["mode"]
+        return cast(str, state["mode"])
 
 
 def require_owner_session() -> None:
@@ -287,7 +302,7 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _hook_snapshot(root: Path, project: Path) -> dict:
+def _hook_snapshot(root: Path, project: Path) -> dict[str, Any]:
     from auto_pm.application.core.project_service import ProjectService
     from auto_pm.infrastructure.control_root_guard import clean_git_environment
     from auto_pm.infrastructure.git_hook_install import project_hooks_directory
@@ -319,7 +334,7 @@ def _hook_snapshot(root: Path, project: Path) -> dict:
     }
 
 
-def _maintenance_snapshot(root: Path, project: Path) -> dict:
+def _maintenance_snapshot(root: Path, project: Path) -> dict[str, Any]:
     from auto_pm.infrastructure.continuity_store import ContinuityStore
 
     store = ContinuityStore(root)
@@ -330,7 +345,7 @@ def _maintenance_snapshot(root: Path, project: Path) -> dict:
     return {"ledger": ledger, "hooks": _hook_snapshot(root, project)}
 
 
-def _check_exit(root: Path, repair: dict, after: dict) -> dict:
+def _check_exit(root: Path, repair: dict[str, Any], after: dict[str, Any]) -> dict[str, object]:
     from auto_pm.infrastructure.continuity_backup import ContinuityBackupService
 
     before = repair["before"]
@@ -389,7 +404,7 @@ def _committed_roster(root: Path, *, require_clean: bool) -> str | None:
     if not (root / ".git").exists() and not present:
         return None
 
-    def git(*args):
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
         return run_git_bounded_strict_text(
             ["git", "-C", str(root), *args], default_timeout=15, error_cls=StudioStateError,
             where=root, env=clean_git_environment(), capture_output=True,
@@ -437,7 +452,7 @@ def transition(
     reason: str = "",
     condition: str = "",
     target: str = "",
-) -> dict:
+) -> dict[str, Any]:
     require_owner_session()
     root = Path(workspace_root).resolve()
     if action not in {"pause", "resume", "enter-maintenance", "end-maintenance", "abandon-maintenance", "repair-hook", "disable-hook"}:
@@ -480,7 +495,7 @@ def transition(
             current_roster = _committed_roster(root, require_clean=action == "resume")
             if current_roster != roster or context.registered_project_path(project_id, registry_text=current_roster) != project:
                 raise StudioStateError("登记范围在本人确认期间改变，请重新核实。")
-            audit = {
+            audit: dict[str, Any] = {
                 "owner": proof.approver,
                 "key_id": proof.key_id,
                 "evidence": proof.evidence_ref,
@@ -590,7 +605,7 @@ def transition(
 
 
 @contextmanager
-def studio_backup(workspace_root):
+def studio_backup(workspace_root: str | Path) -> Iterator[Callable[[LedgerReport], None]]:
     """Record a receipt only during the actual verified online copy from the original ledger."""
     authority = _authority_root(workspace_root)
     if authority is None:
@@ -604,7 +619,7 @@ def studio_backup(workspace_root):
         if state["mode"] == "MAINTENANCE":
             raise StudioStateError("维修期间不能登记新的备份来源。")
 
-        def receipt(report):
+        def receipt(report: LedgerReport) -> None:
             set_current_backup(slot, report.sha256)
             _record(
                 conn,

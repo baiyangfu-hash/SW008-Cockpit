@@ -49,12 +49,14 @@ from auto_pm.application.core.project_center import (
     NO_COMMIT,
     NO_GIT,
     CenterProject,
+    archive_project,
     baseline_status,
     center_project_for_path,
     center_projects,
     detach_impact,
     detach_project,
     preview_takeover,
+    restore_project_listing,
 )
 from auto_pm.application.core.project_git_conversion import (
     convert_git_binding,
@@ -661,11 +663,22 @@ class PersonalCockpit(QObject):
             project_actions = QHBoxLayout()
             copy_entry = QPushButton("复制 Agent 入门入口")
             copy_entry.setObjectName("copyCenterOnboard")
+            refresh_checks = QPushButton("重新核验")
+            refresh_checks.setObjectName("refreshProjectChecks")
+            project_actions.addWidget(copy_entry, 1)
+            project_actions.addWidget(refresh_checks)
+            preview_panel.addLayout(project_actions)
+            recover = QPushButton("转为受管 Git 工程…")
+            recover.setObjectName("recoverGitBinding")
+            preview_panel.addWidget(recover)
+            lifecycle_actions = QHBoxLayout()
             detach = QPushButton("解除接管…")
             detach.setObjectName("detachRegisteredProject")
-            project_actions.addWidget(copy_entry, 1)
-            project_actions.addWidget(detach)
-            preview_panel.addLayout(project_actions)
+            archive = QPushButton("移出列表…")
+            archive.setObjectName("archiveInactiveProject")
+            lifecycle_actions.addWidget(detach, 1)
+            lifecycle_actions.addWidget(archive, 1)
+            preview_panel.addLayout(lifecycle_actions)
             path_label = QLabel("工程目录")
             row = QHBoxLayout()
             row.addWidget(path_label)
@@ -703,13 +716,7 @@ class PersonalCockpit(QObject):
             demo = lobby.demo
             bind_vault = QPushButton("绑定只读规范库…")
             bind_vault.setObjectName("bindProjectSpecVault")
-            refresh_checks = QPushButton("重新核验")
-            refresh_checks.setObjectName("refreshProjectChecks")
             actions.addWidget(bind_vault)
-            actions.addWidget(refresh_checks)
-            recover = QPushButton("转为受管 Git 工程…")
-            recover.setObjectName("recoverGitBinding")
-            actions.addWidget(recover)
             actions.addStretch()
             cancel = QPushButton("取消")
             actions.addWidget(cancel)
@@ -744,7 +751,8 @@ class PersonalCockpit(QObject):
                         message = ("当前工程尚无本地 Git。可先只读体检、保存本地草稿。建 Git 须本人另行确认。"
                                    "如需建立基线，请用 Git 工具首次提交后回来体检。")
                     elif state == NO_COMMIT:
-                        message = "当前工程尚无首次提交。请本人在 Git 工具核对范围并决定是否提交，再回来体检。"
+                        message = ("当前工程尚无首次提交。请本人在 Git 工具核对范围并决定是否提交，"
+                                   "再回来点「重新核验」并重新复制 Agent 入门入口。")
                     elif state != HAS_COMMIT:
                         message = "当前工程的 Git 或基线未核验，请先核对原目录。"
                 baseline.setText(message)
@@ -785,11 +793,23 @@ class PersonalCockpit(QObject):
                 copy_entry.setEnabled(active)
                 detach.setEnabled(bool(project and not project.team_project and project.status != "已解除接管"))
                 child = project is not None and project.folder != project.root
+                archive.setEnabled(bool(project and not project.team_project and not child and project.status != "已接管"))
+                already_managed_git = False
+                if active and project is not None and not project.team_project and not child:
+                    try:
+                        already_managed_git = project.git_status == "已有 Git · 已受管"
+                    except (OSError, RuntimeError, ValueError):
+                        already_managed_git = False
                 unavailable = recovery == "原绑定不可用"
                 pending = recovery == "原登记待恢复"
                 restored = recovery == "绑定已恢复，仍未接管"
                 submit.setEnabled(not (unavailable or pending or restored and child))
-                recover.setEnabled(not (unavailable or restored and not child))
+                recover.setEnabled(not (
+                    unavailable
+                    or (restored and not child)
+                    or already_managed_git
+                    or bool(project and project.team_project)
+                ))
                 submit.setText("重新接管…" if project and project.status == "已解除接管" else "接管本地目录…")
                 if project and project.status == "子登记不可用":
                     recover.setText("恢复子工程登记…")
@@ -797,6 +817,8 @@ class PersonalCockpit(QObject):
                     recover.setText("恢复原绑定…")
                 elif restored:
                     recover.setText("重新接管子工程…" if child else "恢复原绑定…（已完成）")
+                elif already_managed_git:
+                    recover.setText("已纳入受管 Git")
                 else:
                     recover.setText("转为受管 Git 工程…")
                 if project is None:
@@ -898,8 +920,9 @@ class PersonalCockpit(QObject):
                 try:
                     require_owner_session()
                     bind_spec_vault(Path(directory))
-                except SpecVaultError:
-                    status.setText("规范库无法绑定。请检查所选目录是否有可读的 spec_registry.json。")
+                except SpecVaultError as error:
+                    chosen = Path(directory).name or directory
+                    status.setText(f"规范库无法绑定（所选目录「{chosen}」）：{error}")
                     return
                 except (OSError, RuntimeError, ValueError):
                     status.setText("无法更新本机规范库设置。")
@@ -953,6 +976,27 @@ class PersonalCockpit(QObject):
             def require_idle() -> None:
                 if self.bridge and self.bridge.pending_tasks():
                     raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
+
+            def restore_hidden(project: CenterProject) -> bool:
+                if not project.archived:
+                    return False
+                require_owner_session()
+                if _confirmed(
+                    dialog, "确认恢复列表显示",
+                    f"{project.project_id}\n{project.folder}\n\n"
+                    "仅将原登记放回工程列表，不改变接管状态、Git 绑定或账本。",
+                ):
+                    require_idle()
+                    if Path(entry.text()).resolve() != project.folder:
+                        raise PersonalWorkspaceError("所选目录已变化，请重新核对。")
+                    restore_project_listing(project)
+                    refresh_projects(select_default=False)
+                    for index in range(1, picker.count()):
+                        if picker.itemData(index) == project:
+                            picker.setCurrentIndex(index)
+                            break
+                    status.setText("已恢复列表显示。接管状态未改变，请核对原登记后继续。")
+                return True
 
             def detached_git_preview(project: CenterProject) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
                 if (project.team_project or project.status != "已解除接管"
@@ -1034,7 +1078,7 @@ class PersonalCockpit(QObject):
                         else:
                             require_owner_session()
                             project = center_project_for_path(selected_folder)
-                            if project and resume_detached_root(project):
+                            if project and (restore_hidden(project) or resume_detached_root(project)):
                                 return
                             preview = preview_takeover(selected_folder)
                             vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
@@ -1085,7 +1129,7 @@ class PersonalCockpit(QObject):
                     require_idle()
                     folder = Path(entry.text())
                     project = center_project_for_path(folder)
-                    if project and recover_detached_git(project):
+                    if project and (restore_hidden(project) or recover_detached_git(project)):
                         return
                     if project and project.status == "子登记不可用":
                         child = preview_child_git_recovery(project.root, project.project_id)
@@ -1161,6 +1205,25 @@ class PersonalCockpit(QObject):
                 refresh_projects(select_default=False)
                 status.setText("已解除接管，工程和历史已保留。")
 
+            def archive_selected() -> None:
+                project = selected()
+                if project is None or project.team_project or project.folder != project.root or project.status == "已接管":
+                    return
+                if not _confirmed(
+                    dialog, "确认移出工程列表",
+                    f"{project.project_id}\n{project.folder}\n\n"
+                    "将此已解除或失效的登记从项目大厅列表中隐藏（本地账本与历史仍保留在个人数据目录，不删除任何文件）。\n"
+                    "接管状态不变。可通过「接管本地目录…」选择原目录，确认恢复列表显示。",
+                ):
+                    return
+                try:
+                    archive_project(project)
+                except (OSError, RuntimeError, ValueError) as error:
+                    status.setText(f"移出列表未能确认：{error}")
+                    return
+                refresh_projects(select_default=False)
+                status.setText("已移出工程列表，原记录已保留。")
+
             picker.currentIndexChanged.connect(project_selected)
             entry.textChanged.connect(path_changed)
             bind_vault.clicked.connect(select_spec_vault)
@@ -1170,6 +1233,7 @@ class PersonalCockpit(QObject):
             copy_entry.clicked.connect(copy_onboard)
             switch.clicked.connect(switch_project)
             detach.clicked.connect(detach_selected)
+            archive.clicked.connect(archive_selected)
             browse.clicked.connect(select_directory)
             create.clicked.connect(new_project)
             recover.clicked.connect(recover_project)

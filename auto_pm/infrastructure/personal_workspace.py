@@ -44,6 +44,14 @@ class PersonalRegistrationAccessError(PersonalWorkspaceError):
     """The current session cannot read its account-local registration."""
 
 
+class _MissingManagedGitError(PersonalWorkspaceError):
+    """The original directory was verified, but its previously bound Git is gone."""
+
+    def __init__(self, slot: Path) -> None:
+        super().__init__("受管 Git 身份已改变或存在重复登记，原账本已保留。")
+        self.slot = slot
+
+
 @contextmanager
 def personal_registration_access() -> Iterator[None]:
     try:
@@ -61,9 +69,11 @@ def _registration_exists(path: Path) -> bool:
     return True
 
 
+TEAM_REGISTRY = Path("SYS-2026-001_WorkspaceGovernance", "workspace_registry.json")
 _GIT_BINDING = Path("managed-git", "identity.json")
 _BUSINESS_TYPE_BINDING = Path("business-type", "registration.json")
 _DETACHED = "detached"
+_ARCHIVED = "archived"
 
 
 @dataclass(frozen=True)
@@ -227,8 +237,10 @@ def _read_binding(root: Path, bucket: Path, plain: str, current: str) -> Path | 
         return direct
     _read_slot(original, root, plain)
     if _registration_exists(original / _GIT_BINDING.parent):
+        if plain == current:
+            raise _MissingManagedGitError(original)
         if (
-            plain == current or direct == original or _registration_exists(direct)
+            direct == original or _registration_exists(direct)
             or _identity_record(original, _GIT_BINDING) != {"schema": 1, "git_identity": current}
         ):
             raise PersonalWorkspaceError("受管 Git 身份已改变或存在重复登记，原账本已保留。")
@@ -274,9 +286,67 @@ def personal_state_root(workspace_root: str | Path, *, include_detached: bool = 
         raise PersonalWorkspaceError("无法核实个人工作区的登记或工程路径，请在工程中心核对原记录。") from error
 
 
+def _slot_has_local_children(slot: Path) -> bool:
+    children = slot / "local-projects"
+    with personal_registration_access():
+        if not _registration_exists(children):
+            return False
+        if is_link_like(children) or not children.is_dir():
+            return True
+        return any(children.iterdir())
+
+
+def has_studio_markers(root: Path) -> bool:
+    """A team roster or an in-place studio journal remains authoritative on its own."""
+    return _registration_exists(root / TEAM_REGISTRY) or any(
+        _registration_exists(root / ".auto-pm" / name)
+        for name in ("studio-state-established", "studio-state.sqlite")
+    )
+
+
+def _enclosing_registration(parent: Path) -> bool:
+    if has_studio_markers(parent):
+        return True
+    try:
+        slot = personal_state_root(parent, include_detached=True)
+    except _MissingManagedGitError as error:
+        # Only a previously managed, positively identified, detached directory
+        # may outlive its Git marker. Never suppress other lookup failures.
+        slot = error.slot
+        if _registration_exists(parent / ".git") or not _registration_exists(slot / _DETACHED):
+            raise
+        binding = _identity_record(slot, _GIT_BINDING)
+        identity = binding.get("git_identity")
+        if (binding.get("schema") != 1 or not isinstance(identity, str) or len(identity) != 64
+                or any(c not in "0123456789abcdef" for c in identity)):
+            raise
+    if slot is None:
+        return False
+    detached = slot / _DETACHED
+    if not _registration_exists(detached):
+        return True
+    with personal_registration_access():
+        if (is_link_like(detached) or not detached.is_file()
+                or any(other != slot for other in slot.parent.iterdir())):
+            raise PersonalWorkspaceError("无法核实唯一的已解除登记。")
+    if _slot_has_local_children(slot):
+        raise PersonalWorkspaceError("已解除接管但仍保留子工程登记。")
+    return False
+
+
 def enclosing_personal_workspace(folder: Path) -> Path | None:
     """Find the existing studio controlling a nested folder without enrolling anything."""
-    return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
+    for parent in folder.resolve().parents:
+        try:
+            if _enclosing_registration(parent):
+                return parent
+        except PersonalRegistrationAccessError as error:
+            raise PersonalRegistrationAccessError(f"上级目录 {parent} 的登记无法核验。") from error
+        except (PersonalWorkspaceError, OSError, ValueError, ControlRootGuardError) as error:
+            raise PersonalWorkspaceError(
+                f"上级目录 {parent} 的原登记状态异常（{error}），请先在工程中心核对原父工作空间。"
+            ) from error
+    return None
 
 
 def _check_business_type_stack_compatibility(root: Path, normalized: str) -> None:
@@ -325,6 +395,9 @@ def register_personal_workspace(
         require_no_legacy_ledger(root)
         plain, identity = checkout_identities(root)
         active = _read_binding(root, bucket, plain, identity)
+        enclosing = enclosing_personal_workspace(root)
+        if enclosing is not None:
+            raise PersonalWorkspaceError(f"此目录属于已登记工作空间，请从原工作空间打开：{enclosing}")
         if active is not None:
             detached = active / _DETACHED
             if os.path.lexists(detached):
@@ -333,6 +406,8 @@ def register_personal_workspace(
                 if normalized_type is not None:
                     raise PersonalWorkspaceError("请先确认重新接管，再单独登记业务类型。")
                 require_safe_workspace_path(active, detached, label="解除接管记录")
+                if personal_root_archived(active):
+                    restore_personal_listing(root, active)
                 detached.unlink(missing_ok=True)
             if normalized_type is not None:
                 register_personal_business_type(root, normalized_type)
@@ -344,9 +419,6 @@ def register_personal_workspace(
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
-            enclosing = enclosing_personal_workspace(root)
-            if enclosing is not None:
-                raise PersonalWorkspaceError(f"此目录已属于个人工作空间，请从原工作空间打开：{enclosing}")
             if bucket.parent.is_dir() and any(
                 other.parent != bucket
                 for key in {plain[:24], identity[:24]}
@@ -472,14 +544,20 @@ def rebound_git_identity(slot: Path) -> str:
     return identity
 
 
-def registered_personal_roots() -> tuple[tuple[Path, Path, str], ...]:
-    """List existing local bindings, including unavailable and detached entries."""
+def personal_root_archived(slot: Path) -> bool:
+    return _registration_exists(slot / _ARCHIVED)
+
+
+def registered_personal_roots(*, include_archived: bool = True) -> tuple[tuple[Path, Path, str], ...]:
+    """Return all bindings for protection and recovery. Only lobby views may filter them."""
     directory = personal_data_directory() / "personal-workspaces"
     if not directory.is_dir():
         return ()
     rows = []
     for slot in directory.glob("*/*"):
         if len(slot.parent.name) != 24 or len(slot.name) != 24:
+            continue
+        if not include_archived and personal_root_archived(slot):
             continue
         try:
             record = _identity_record(slot)
@@ -508,6 +586,35 @@ def detach_personal_root(root: Path, slot: Path) -> None:
     flag = require_safe_workspace_path(slot, slot / _DETACHED, label="解除接管记录")
     with flag.open("xb"):
         pass
+
+
+def archive_personal_root(root: Path, slot: Path) -> None:
+    """Hide a detached or unavailable personal root from the lobby while preserving all ledger files."""
+    if slot.parent != _path_bucket(root) or _identity_record(slot).get("checkout") != os.path.normcase(str(root)):
+        raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
+    if not _registration_exists(slot / _DETACHED):
+        try:
+            active = personal_state_root(root)
+        except PersonalRegistrationAccessError:
+            raise
+        except (OSError, ValueError, RuntimeError):
+            active = None
+        if active == slot:
+            raise PersonalWorkspaceError("此工程仍在接管中，请先解除接管再移出列表。")
+    archived = require_safe_workspace_path(slot, slot / _ARCHIVED, label="归档记录")
+    try:
+        with archived.open("xb"):
+            pass
+    except FileExistsError:
+        pass
+
+
+def restore_personal_listing(root: Path, slot: Path) -> None:
+    """Restore visibility only. Neither recover Git nor change the checkout's attachment."""
+    if slot.parent != _path_bucket(root) or _identity_record(slot).get("checkout") != os.path.normcase(str(root)):
+        raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
+    archived = require_safe_workspace_path(slot, slot / _ARCHIVED, label="归档记录")
+    archived.unlink()
 
 
 def private_checkout_root(path: Path) -> Path | None:
