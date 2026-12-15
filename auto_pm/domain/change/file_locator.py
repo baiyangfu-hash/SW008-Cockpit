@@ -291,7 +291,9 @@ class ChangeFileLocator:
             if not project_path:
                 log.warning("查找变更单: project_id=%s 未定位到项目目录", project_id)
                 return None
-            result = self._find_change_in_project(project_path, change_number, domain)
+            result = self._find_change_in_project(
+                project_path, change_number, domain, require_unique=require_unique
+            )
             if not result:
                 log.debug(
                     "查找变更单: project_id=%s 的项目目录内没有变更单 %s", project_id, change_number
@@ -314,19 +316,36 @@ class ChangeFileLocator:
         )
 
     def _find_change_in_project(
-        self, project_path: str, change_number: str, domain: str
+        self,
+        project_path: str,
+        change_number: str,
+        domain: str,
+        *,
+        require_unique: bool = False,
     ) -> str | None:
         """在指定项目目录内按 PLC/Python 两套路径约定搜索变更单文件
 
         TD-A04 修复新增：提供 project_id 时走此方法，避免递归全工作空间。
+        WBS-12：当 require_unique=True 且同项目内多套目录布局都命中同一编号时拒绝，避免静默择一。
         """
+        matches: list[str] = []
+        seen: set[str] = set()
         for rel_path in self.CHANGE_FILE_SEARCH_PATHS:
             candidate = os.path.join(
                 project_path, rel_path, f"CHG-{domain}", f"{change_number}.md"
             )
             if os.path.isfile(candidate):
-                return candidate
-        return None
+                key = os.path.normcase(os.path.realpath(candidate))
+                if key not in seen:
+                    seen.add(key)
+                    matches.append(candidate)
+        if require_unique and len(matches) > 1:
+            listed = "；".join(matches)
+            raise AmbiguousChangeNumberError(
+                f"变更单号 {change_number} 在同一项目的 {len(matches)} 处目录布局中均存在，"
+                f"请先核对重复文件。候选: {listed}"
+            )
+        return matches[0] if matches else None
 
     def _is_project_dir(self, dir_path: str) -> bool:
         """判断目录是否为项目目录（与 ProjectScanner 标志对齐）

@@ -1,0 +1,279 @@
+"""WBS-12 regression tests: per-project change numbering, explicit hit, and ambiguity refusal."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from auto_pm.application.core.planning_change_service import planning_changes
+from auto_pm.domain.change.change_service import ChangeService
+from auto_pm.domain.change.file_locator import AmbiguousChangeNumberError, ChangeFileLocator
+from auto_pm.domain.change.parser import ChgParser
+from auto_pm.domain.change.path_resolver import find_ledger_file
+from auto_pm.infrastructure.db.connection import DatabaseManager
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace
+from auto_pm.ui.cli.__main__ import cli
+
+PID_A = "SW-2099-801"
+PID_B = "SW-2099-802"
+PID_C = "SW-2099-803"
+
+
+def _make_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, Path]]:
+    profile = tmp_path / "profile"
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(profile))
+
+    root = tmp_path / "workspace"
+    projects: dict[str, Path] = {}
+    registry_entries = []
+    for pid, suffix in ((PID_A, "Alpha"), (PID_B, "Beta"), (PID_C, "Gamma")):
+        folder = root / f"{pid}_{suffix}"
+        folder.mkdir(parents=True)
+        (folder / ".copier-answers.yml").write_text(
+            json.dumps(
+                {
+                    "project_id": pid,
+                    "project_name": suffix,
+                    "business_line": "SW",
+                    "stack": "python",
+                }
+            ),
+            encoding="utf-8",
+        )
+        projects[pid] = folder
+        registry_entries.append(
+            {
+                "project_id": pid,
+                "project_root": folder.name,
+                "development_root": folder.name,
+            }
+        )
+
+    registry = root / "SYS-2026-001_WorkspaceGovernance" / "workspace_registry.json"
+    registry.parent.mkdir()
+    registry.write_text(
+        json.dumps({"schema_version": "workspace-registry.v1", "projects": registry_entries}),
+        encoding="utf-8",
+    )
+    return root, projects
+
+
+def _create_change(service: ChangeService, pid: str, label: str):
+    return service.create_change_request(
+        pid,
+        "SCPT",
+        "DEF",
+        ["MODULE"],
+        "tester",
+        f"{label} background",
+        f"{label} necessity",
+        files=(f"{pid.lower()}/target.py",),
+    )
+
+
+def _invoke(root: Path, *args: str, code: int = 0) -> str:
+    result = CliRunner().invoke(cli, ["-w", str(root), "change", *args], catch_exceptions=False)
+    assert result.exit_code == code, (result.output, result.exception)
+    return result.output
+
+
+def test_per_project_independent_numbering_and_ledger_anti_rollback(tmp_path, monkeypatch):
+    root, projects = _make_workspace(tmp_path, monkeypatch)
+    year = datetime.date.today().year
+    svc = ChangeService(str(root))
+
+    a1 = _create_change(svc, PID_A, "Alpha-1")
+    a2 = _create_change(svc, PID_A, "Alpha-2")
+    b1 = _create_change(svc, PID_B, "Beta-1")
+
+    assert a1.change_number == f"CHG-SCPT-{year}-001"
+    assert a2.change_number == f"CHG-SCPT-{year}-002"
+    # Separate projects keep independent per-project sequence numbers (no global counter).
+    assert b1.change_number == f"CHG-SCPT-{year}-001"
+
+    # Deleting A-002 on disk must not roll back when A's ledger still holds it;
+    # "缺失" rows and description references (e.g. 099) must be ignored.
+    assert a2.file_path is not None
+    Path(a2.file_path).unlink()
+    ledger = Path(find_ledger_file(str(projects[PID_A])))
+    content = ledger.read_text(encoding="utf-8")
+    content += (
+        f"| 98 | CHG-SCPT-{year}-095(缺失) | SCPT | ❌缺失 | — | 参考 |\n"
+        f"| 99 | CHG-SCPT-{year}-001 | SCPT | 📝草稿 | tester | 原 CHG-SCPT-{year}-099 仅作背景说明 |\n"
+    )
+    ledger.write_text(content, encoding="utf-8")
+
+    a3 = _create_change(svc, PID_A, "Alpha-3")
+    assert a3.change_number == f"CHG-SCPT-{year}-003"
+
+
+def test_explicit_project_hits_own_change_and_never_falls_back(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    svc = ChangeService(str(root))
+
+    a1 = _create_change(svc, PID_A, "Alpha")
+    b1 = _create_change(svc, PID_B, "Beta")
+    same_number = a1.change_number
+    assert b1.change_number == same_number
+    assert a1.file_path and b1.file_path and a1.file_path != b1.file_path
+
+    path_a = Path(a1.file_path)
+    path_b = Path(b1.file_path)
+    locator = ChangeFileLocator(str(root), ChgParser())
+    assert Path(locator.find_change_file(same_number, project_id=PID_A)) == path_a
+    assert Path(locator.find_change_file(same_number, project_id=PID_B)) == path_b
+    # Explicit missing project returns None instead of falling back workspace-wide.
+    assert locator.find_change_file(same_number, project_id=PID_C) is None
+    assert svc.get_change_request(same_number, project_id=PID_C) is None
+    assert svc.read_change_files(same_number, project_id=PID_C) is None
+
+    assert svc.get_change_request(same_number, project_id=PID_A).background == "Alpha background"
+    assert svc.get_change_request(same_number, project_id=PID_B).background == "Beta background"
+
+    b_before = path_b.read_bytes()
+    updated_a = svc.update_change_request(
+        same_number, lookup_project_id=PID_A, background="Alpha edited"
+    )
+    assert updated_a is not None and updated_a.background == "Alpha edited"
+    assert path_b.read_bytes() == b_before
+
+    a_out = _invoke(root, "show", same_number, "--pid", PID_A)
+    b_out = _invoke(root, "show", same_number, "--pid", PID_B)
+    assert PID_A in a_out and "Alpha edited" in a_out
+    assert PID_B in b_out and "Beta background" in b_out
+
+    _invoke(root, "edit", same_number, "--pid", PID_B, "--background", "Beta via CLI")
+    assert svc.get_change_request(same_number, project_id=PID_B).background == "Beta via CLI"
+    assert svc.get_change_request(same_number, project_id=PID_A).background == "Alpha edited"
+
+    _invoke(root, "transition", same_number, "--pid", PID_A, "--to", "submitted")
+    assert svc.get_change_request(same_number, project_id=PID_A).status == "submitted"
+    assert svc.get_change_request(same_number, project_id=PID_B).status == "draft"
+
+    a_after_bytes = path_a.read_bytes()
+    assert svc.delete_change_request(same_number, project_id=PID_B) is True
+    assert not path_b.exists()
+    assert path_a.read_bytes() == a_after_bytes
+
+
+def test_omitted_project_ambiguity_refuses_service_and_cli_without_writes(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    svc = ChangeService(str(root))
+
+    a1 = _create_change(svc, PID_A, "Alpha")
+    b1 = _create_change(svc, PID_B, "Beta")
+    same_number = a1.change_number
+    assert b1.change_number == same_number
+
+    path_a = Path(a1.file_path)
+    path_b = Path(b1.file_path)
+    snapshot_a = path_a.read_bytes()
+    snapshot_b = path_b.read_bytes()
+
+    locator = ChangeFileLocator(str(root), ChgParser())
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        locator.find_change_file(same_number, require_unique=True)
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.get_change_request(same_number)
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.read_change_files(same_number)
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.update_change_request(same_number, background="Cross-project corruption")
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.transition_status(same_number, "submitted")
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.delete_change_request(same_number)
+
+    show_err = _invoke(root, "show", same_number, code=1)
+    edit_err = _invoke(root, "edit", same_number, "--background", "Blocked", code=1)
+    edit_files_err = _invoke(root, "edit", same_number, "--file", "other.py", code=1)
+    trans_err = _invoke(root, "transition", same_number, "--to", "submitted", code=1)
+    for err in (show_err, edit_err, edit_files_err, trans_err):
+        assert "--pid" in err
+
+    assert path_a.read_bytes() == snapshot_a
+    assert path_b.read_bytes() == snapshot_b
+
+
+def test_intra_project_duplicate_layout_refuses_when_require_unique(tmp_path, monkeypatch):
+    root, projects = _make_workspace(tmp_path, monkeypatch)
+    svc = ChangeService(str(root))
+    a1 = _create_change(svc, PID_A, "Alpha")
+    assert a1.file_path is not None
+
+    primary_file = Path(a1.file_path)
+    legacy_copy = (
+        projects[PID_A]
+        / "11_监控"
+        / "01_变更管理"
+        / "01_变更单"
+        / primary_file.parent.name
+        / primary_file.name
+    )
+    legacy_copy.parent.mkdir(parents=True)
+    legacy_copy.write_text(primary_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+    locator = ChangeFileLocator(str(root), ChgParser())
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        locator.find_change_file(a1.change_number, project_id=PID_A, require_unique=True)
+    with pytest.raises(AmbiguousChangeNumberError, match="重复"):
+        svc.get_change_request(a1.change_number, project_id=PID_A)
+
+
+def test_db_delete_stays_isolated_per_project_and_refuses_ambiguous_orphans(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    db = DatabaseManager(str(root))
+    db.init_schema()
+    try:
+        svc = ChangeService(str(root), db=db)
+        a1 = _create_change(svc, PID_A, "Alpha")
+        b1 = _create_change(svc, PID_B, "Beta")
+        same_number = a1.change_number
+        assert b1.change_number == same_number
+        assert svc._repo is not None
+
+        # Only A has a file on disk, while B still has its DB row: deleting without --pid
+        # resolves project_id from A's file and must NOT delete B's DB row.
+        Path(b1.file_path).unlink()
+        assert svc.delete_change_request(same_number) is True
+        assert svc._repo.count_by_project(PID_A) == 0
+        assert svc._repo.count_by_project(PID_B) == 1
+
+        # Recreate A, then remove BOTH files on disk while both DB rows remain:
+        # deleting without --pid must refuse with AmbiguousChangeNumberError and keep both rows.
+        a_again = svc.create_change_request(
+            PID_A, "SCPT", "DEF", ["MODULE"], "tester", "Alpha again", "Alpha need", change_number=same_number
+        )
+        Path(a_again.file_path).unlink()
+        with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+            svc.delete_change_request(same_number)
+        assert svc._repo.count_by_project(PID_A) == 1
+        assert svc._repo.count_by_project(PID_B) == 1
+    finally:
+        db.close()
+
+
+def test_personal_change_cabinets_hit_explicit_pid_and_refuse_omitted_pid(tmp_path, monkeypatch):
+    root, _ = _make_workspace(tmp_path, monkeypatch)
+    register_personal_workspace(root)
+    svc = planning_changes(root)
+
+    a1 = _create_change(svc, PID_A, "Private-A")
+    b1 = _create_change(svc, PID_B, "Private-B")
+    same_number = a1.change_number
+    assert b1.change_number == same_number
+
+    assert svc.get_change_request(same_number, project_id=PID_A).background == "Private-A background"
+    assert svc.get_change_request(same_number, project_id=PID_B).background == "Private-B background"
+
+    b_bytes = Path(b1.file_path).read_bytes()
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.get_change_request(same_number)
+    with pytest.raises(AmbiguousChangeNumberError, match="--pid"):
+        svc.update_change_request(same_number, background="Blocked private write")
+    assert Path(b1.file_path).read_bytes() == b_bytes

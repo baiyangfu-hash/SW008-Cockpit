@@ -38,7 +38,7 @@ from auto_pm.change.constants import (
     validate_urgency,
 )
 from auto_pm.change.document_contract import CLOSURE_REQUIRED_SECTIONS
-from auto_pm.change.file_locator import ChangeFileLocator
+from auto_pm.change.file_locator import AmbiguousChangeNumberError, ChangeFileLocator
 from auto_pm.change.guard_checker import TransitionGuardChecker
 from auto_pm.change.markdown_editor import ChangeMarkdownEditor
 from auto_pm.change.parser import ChgParser, validate_section5_path_entry
@@ -484,7 +484,9 @@ class ChangeService:
             change_number: 变更单编号
             project_id: 项目编号（可选，跨项目单号冲突时指定，TD-A04 修复）
         """
-        file_path = self._locator.find_change_file(change_number, project_id=project_id)
+        file_path = self._locator.find_change_file(
+            change_number, project_id=project_id, require_unique=True
+        )
         if not file_path:
             log.warning("获取变更单: 文件未找到 %s", change_number)
             return None
@@ -1160,6 +1162,34 @@ class ChangeService:
         file_path = self._locator.find_change_file(
             change_number, project_id=project_id, require_unique=True
         )
+        db_project_id = project_id
+        if file_path and not db_project_id:
+            try:
+                parsed = self._parser.parse(file_path)
+                if parsed.project_id:
+                    db_project_id = parsed.project_id
+            except Exception as exc:
+                log.debug(
+                    "删除变更单前读取 project_id 失败，将按已有参数清理 DB: %s: %s",
+                    file_path,
+                    exc,
+                )
+        if not file_path and not db_project_id and self._repo is not None:
+            db_matches = sorted(
+                {
+                    c.project_id
+                    for c in self._repo.list_all()
+                    if c.change_number == change_number and c.project_id
+                }
+            )
+            if len(db_matches) > 1:
+                listed = "、".join(db_matches)
+                raise AmbiguousChangeNumberError(
+                    f"变更单号 {change_number} 在缓存台账中属于 {len(db_matches)} 个项目"
+                    f"（{listed}），请用 --pid 指定项目后再删除。"
+                )
+            if len(db_matches) == 1:
+                db_project_id = db_matches[0]
         file_deleted = False
 
         # 1. 删除 .md 文件
@@ -1176,7 +1206,7 @@ class ChangeService:
         # 2. 从 DB 缓存删除
         db_deleted = False
         if self._repo is not None:
-            db_deleted = self._repo.delete(change_number, project_id=project_id)
+            db_deleted = self._repo.delete(change_number, project_id=db_project_id)
             if db_deleted:
                 log.info("DB 缓存记录已删除: %s", change_number)
 
