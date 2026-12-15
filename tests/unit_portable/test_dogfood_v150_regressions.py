@@ -12,20 +12,23 @@ from pathlib import Path
 import pytest
 
 import auto_pm
-from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+from auto_pm.application.core.agent_onboard_service import AgentOnboardError, AgentOnboardService
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
 from auto_pm.application.core.local_project_registration import register_local_folder
+from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.project_center import (
     CenterProject,
     archive_project,
+    center_project_for_path,
     center_projects,
     preview_takeover,
+    restore_project_listing,
 )
 from auto_pm.application.core.project_git_conversion import (
     convert_git_binding,
     preview_git_conversion,
 )
-from auto_pm.application.core.studio_state_service import StudioStateError
+from auto_pm.application.core.studio_state_service import StudioStateError, studio_operating_status
 from auto_pm.contracts.pm_facade import PlanningDraft, PmIntent
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import (
@@ -155,6 +158,72 @@ def test_p8_detached_empty_parent_does_not_block_child_takeover(
         preview_takeover(broken_child)
 
 
+def test_p8_existing_team_or_unverifiable_parent_still_stops_takeover_and_onboarding(
+    tmp_path: Path, isolated_profile: Path,
+) -> None:
+    parent = tmp_path / "outer"
+    child = parent / "demo"
+    child.mkdir(parents=True)
+    slot = register_personal_workspace(parent)
+    detach_personal_root(parent, slot)
+    child_slot = register_personal_workspace(child)
+    pid = f"LOCAL-{child_slot.name[:16].upper()}"
+    assert AgentOnboardService(child).onboard(project_id=pid)["project"]["project_id"] == pid
+    with pytest.raises(StudioStateError, match="已解除接管"):
+        studio_operating_status(parent)
+
+    roster = parent / REGISTRY
+    roster.parent.mkdir()
+    roster.write_text('{"projects":[]}', encoding="utf-8")
+    with pytest.raises(PersonalWorkspaceError, match="outer"):
+        preview_takeover(child)
+    with pytest.raises(PersonalWorkspaceError, match="outer"):
+        register_personal_workspace(child)
+    with pytest.raises(StudioStateError, match="多个已登记工作室"):
+        studio_operating_status(child)
+    with pytest.raises(AgentOnboardError, match="outer"):
+        AgentOnboardService(child).onboard(project_id=pid)
+    assert not (child_slot / ".auto-pm" / "continuity.db").exists()
+
+    parent.rename(tmp_path / "previous")
+    child.mkdir(parents=True)
+    with pytest.raises(PersonalWorkspaceError, match="上级目录 .*outer"):
+        preview_takeover(child)
+    assert (slot / "detached").is_file()
+
+
+def test_p5_hiding_unavailable_binding_only_changes_visibility_and_keeps_protection(
+    tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from auto_pm.ui.qml.bridges.update_download import _protected
+
+    folder = tmp_path / "original"
+    folder.mkdir()
+    slot = register_personal_workspace(folder)
+    identity = (slot / "identity.json").read_bytes()
+    away = tmp_path / "away"
+    folder.rename(away)
+    row, = center_projects()
+    assert row.status == "原绑定不可用"
+    archive_project(row)
+    assert not center_projects() and not (slot / "detached").exists()
+    assert registered_personal_roots() == ((folder, slot, "原绑定不可用"),)
+    away.rename(folder)
+    assert not center_projects()
+    assert folder in _protected(tmp_path / "other", tmp_path / "downloads")
+    original = center_project_for_path(folder)
+    assert original and original.archived and original.slot == slot and original.status == "已接管"
+    with monkeypatch.context() as session:
+        session.setenv("AUTO_PM_AGENT", "codex")
+        with pytest.raises(StudioStateError):
+            restore_project_listing(original)
+    assert not center_projects()
+    restore_project_listing(original)
+    assert center_projects() == (original,) and not original.archived
+    assert personal_state_root(folder) == slot and not (slot / "detached").exists()
+    assert (slot / "identity.json").read_bytes() == identity
+
+
 def test_p5_archive_inactive_or_deleted_project_hides_card_without_deleting_ledger(
     tmp_path: Path, isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -199,10 +268,12 @@ def test_p5_archive_inactive_or_deleted_project_hides_card_without_deleting_ledg
     monkeypatch.delenv("AUTO_PM_AGENT")
 
     # Owner archives the zombie card -> disappears from lobby, ledger untouched on disk.
+    identity = (slot / "identity.json").read_bytes()
     archive_project(zombie_row)
     assert all(row.slot != slot for row in center_projects())
     assert any(archived_slot == slot for _, archived_slot, _ in registered_personal_roots(include_archived=True))
-    assert (slot / "identity.json").is_file()
+    assert (slot / "identity.json").read_bytes() == identity
+    assert (slot / "detached").is_file()
     assert store.db_path.read_bytes() == ledger_bytes
 
     # Intact folder that was detached + archived can still be explicitly re-taken over later.
@@ -213,6 +284,8 @@ def test_p5_archive_inactive_or_deleted_project_hides_card_without_deleting_ledg
     intact_row = next(row for row in center_projects() if row.slot == intact_slot)
     archive_project(intact_row)
     assert all(row.slot != intact_slot for row in center_projects())
+    assert center_project_for_path(intact) == intact_row
+    assert (intact, intact_slot, "已解除接管") in registered_personal_roots()
 
     re_preview = preview_takeover(intact)
     assert re_preview.resumes is True
@@ -320,6 +393,7 @@ def test_p6_listing_title_deduplicates_identical_project_id_and_name(tmp_path: P
 
 _GUI_DOGFOOD_REGRESSION_SCRIPT = r"""
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -328,10 +402,13 @@ if len(sys.argv) > 2:
     sys.path.insert(0, sys.argv[2])
 
 from PySide6.QtCore import QEvent, QObject, QTimer
-from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QMessageBox, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QWidget
+from auto_pm.application.core.project_center import archive_project, center_projects
 from auto_pm.application.core.project_git_conversion import convert_git_binding, preview_git_conversion
+from auto_pm.application.core.studio_state_service import studio_operating_status
 from auto_pm.infrastructure import personal_workspace
 from auto_pm.infrastructure.personal_workspace import detach_personal_root, register_personal_workspace
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
 from auto_pm.ui.personal_cockpit import PersonalCockpit
 
 if personal_workspace.has_git_boundary(base):
@@ -344,6 +421,45 @@ if personal_workspace.has_git_boundary(base):
 
 app = QApplication([])
 app.setQuitOnLastWindowClosed(False)
+
+for converted in (False, True):
+    outer = base / ("former-git" if converted else "plain")
+    child = outer / "nested" / "demo"
+    child.mkdir(parents=True)
+    marker = child / "README.md"
+    marker.write_bytes(b"synthetic")
+    parent_slot = register_personal_workspace(outer)
+    if converted:
+        convert_git_binding(preview_git_conversion(outer))
+    detach_personal_root(outer, parent_slot)
+    if converted:
+        (outer / ".git").rename(base / "retired-empty-git")
+    for reopen in (False, True):
+        window = PersonalCockpit(base / "unused", lambda: None)
+        window.open_folder(child, restore=reopen)
+        try:
+            selected, = [item for item in center_projects() if item.folder == child]
+            report = window._read_project(selected)
+            assert report["read_only"] and report["project"]["project_id"] == window._current_id() == selected.project_id
+            assert Path(report["project"]["project_root"]) == child
+            if not reopen:
+                original = selected.slot
+            assert selected.slot == original and window.workspace == child
+            assert studio_operating_status(child)["windows"] == 1
+            assert not (original / ".auto-pm" / "continuity.db").exists()
+            assert (parent_slot / "detached").is_file() and marker.read_bytes() == b"synthetic"
+        finally:
+            assert shutdown_cockpit(window.engine, window.bridge)
+        assert studio_operating_status(child)["windows"] == 0
+
+pending = base / "pending-binding"
+pending.mkdir()
+pending_slot = register_personal_workspace(pending)
+detach_personal_root(pending, pending_slot)
+subprocess.run(["git", "init", "-q", "-b", "main", str(pending)], check=True)
+pending_row = next(row for row in center_projects() if row.slot == pending_slot)
+assert pending_row.recovery_state == "原登记待恢复"
+archive_project(pending_row)
 
 managed = base / "managed-proj"
 managed.mkdir()
@@ -408,22 +524,36 @@ def run_checks(dialog):
         assert not detach.isEnabled() and not recover.isEnabled()
         assert archive.isEnabled() and archive.text() == "移出列表…"
 
-        def answer_archive(choice):
+        def answer(button, title, choice):
             def click():
                 box = app.activeModalWidget()
-                assert isinstance(box, QMessageBox) and box.windowTitle() == "确认移出工程列表"
+                assert isinstance(box, QMessageBox) and box.windowTitle() == title
                 assert box.defaultButton() == box.button(QMessageBox.StandardButton.Cancel)
                 box.button(choice).click()
             QTimer.singleShot(30, click)
-            archive.click()
+            button.click()
 
-        answer_archive(QMessageBox.StandardButton.Cancel)
+        answer(archive, "确认移出工程列表", QMessageBox.StandardButton.Cancel)
         assert any(picker.itemData(i).slot == zombie_slot for i in range(1, picker.count()))
 
-        answer_archive(QMessageBox.StandardButton.Yes)
+        answer(archive, "确认移出工程列表", QMessageBox.StandardButton.Yes)
         assert all(picker.itemData(i).slot != zombie_slot for i in range(1, picker.count()))
         assert (zombie_slot / "identity.json").is_file()
         assert "已移出工程列表" in status.text()
+
+        submit = dialog.findChild(QPushButton, "takeOverExistingProject")
+        dialog.findChild(QLineEdit, "projectDirectory").setText(str(pending))
+        answer(submit, "确认恢复列表显示", QMessageBox.StandardButton.Cancel)
+        assert pending_row.archived and not picker.currentData()
+        answer(submit, "确认恢复列表显示", QMessageBox.StandardButton.Yes)
+        assert picker.currentData() == pending_row and not pending_row.archived
+        assert recover.isEnabled() and not submit.isEnabled()
+        assert pending_row.recovery_state == "原登记待恢复"
+        answer(recover, "确认恢复原绑定", QMessageBox.StandardButton.Yes)
+        assert picker.currentData().slot == pending_slot and submit.isEnabled()
+        assert pending_row.recovery_state == "绑定已恢复，仍未接管"
+        answer(submit, "重新接管此工程？", QMessageBox.StandardButton.Cancel)
+        assert (pending_slot / "detached").is_file() and session.workspace is None
     except BaseException as error:
         errors.append(error)
     finally:

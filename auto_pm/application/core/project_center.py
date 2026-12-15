@@ -34,10 +34,12 @@ from auto_pm.infrastructure.personal_workspace import (
     checkout_identity,
     detach_personal_root,
     enclosing_personal_workspace,
+    personal_root_archived,
     personal_state_root,
     rebound_git_identity,
     registered_personal_roots,
     require_no_legacy_ledger,
+    restore_personal_listing,
 )
 
 
@@ -50,6 +52,10 @@ class CenterProject:
     status: str
     team_project: bool = False
     kind: str = ""
+
+    @property
+    def archived(self) -> bool:
+        return not self.team_project and self.folder == self.root and personal_root_archived(self.slot)
 
     def detached_recovery(self) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
         """Verify the original registration and current Git, even if a binding was stored."""
@@ -105,9 +111,9 @@ class CenterProject:
         return "已有 Git · 尚未纳入受管"
 
 
-def center_projects() -> tuple[CenterProject, ...]:
+def center_projects(*, include_archived: bool = False) -> tuple[CenterProject, ...]:
     rows = []
-    for root, slot, status in registered_personal_roots():
+    for root, slot, status in registered_personal_roots(include_archived=include_archived):
         pid = f"LOCAL-{slot.name[:16].upper()}"
         rows.append(CenterProject(root, root, slot, pid, status))
         if status == "已接管" and (root / REGISTRY).is_file():
@@ -127,11 +133,19 @@ def center_project_for_path(folder: Path) -> CenterProject | None:
     if not folder.is_absolute():
         return None
     canonical = require_safe_workspace_path(Path(folder.anchor), folder, label="工程目录")
-    matches = [row for row in center_projects() if row.folder == canonical]
-    recoverable = [row for row in matches if not row.team_project and row.status in {"已解除接管", "子登记不可用"}]
+    matches = [row for row in center_projects(include_archived=True) if row.folder == canonical]
+    recoverable = [row for row in matches if not row.team_project
+                   and (row.archived or row.status in {"已解除接管", "子登记不可用"})]
     if recoverable and len(matches) > 1:
         raise PersonalWorkspaceError("此路径存在多份原登记，请核对原记录。")
     return recoverable[0] if recoverable else None
+
+
+def restore_project_listing(project: CenterProject) -> None:
+    require_owner_session()
+    if not project.archived or center_project_for_path(project.folder) != project:
+        raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
+    restore_personal_listing(project.root, project.slot)
 
 
 @dataclass(frozen=True)
@@ -169,11 +183,9 @@ def preview_takeover(folder: Path) -> TakeoverPreview:
         vault_status = "unreadable"
         vault_source = ()
     binding = personal_state_root(root, include_detached=True)
-    resumes = binding is not None and (
-        os.path.lexists(binding / "detached")
-        or any(
-            item.slot == binding and item.folder == root and item.status == "已解除接管" for item in center_projects()
-        )
+    resumes = binding is not None and any(
+        item.slot == binding and item.folder == root and item.status == "已解除接管"
+        for item in center_projects(include_archived=True)
     )
     return TakeoverPreview(
         root, checkout_identity(root), project.project_id if project else "",

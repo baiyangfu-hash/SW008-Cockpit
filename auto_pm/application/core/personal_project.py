@@ -8,9 +8,13 @@ from pathlib import Path
 from auto_pm.contracts.workspace_context import WorkspaceProjectMapping
 from auto_pm.infrastructure.control_root_guard import clean_git_environment
 from auto_pm.infrastructure.git_timeout import run_git_bounded_text
-from auto_pm.infrastructure.personal_workspace import PersonalWorkspaceError, personal_state_root
+from auto_pm.infrastructure.personal_workspace import (
+    TEAM_REGISTRY,
+    PersonalWorkspaceError,
+    personal_state_root,
+)
 
-REGISTRY = Path("SYS-2026-001_WorkspaceGovernance", "workspace_registry.json")
+REGISTRY = TEAM_REGISTRY
 
 
 def require_not_deleted_team_registry(root: Path) -> None:

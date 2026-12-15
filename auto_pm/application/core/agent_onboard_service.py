@@ -66,6 +66,7 @@ from auto_pm.infrastructure.personal_workspace import (
     PersonalRegistrationAccessError,
     PersonalWorkspaceError,
     checkout_identity,
+    enclosing_personal_workspace,
     personal_registration_access,
     personal_state_root,
     rebound_git_identity,
@@ -302,6 +303,10 @@ class AgentOnboardService:
         ambiguous_legacy = not (personal_source or use_team_registry) and bool(project_id.strip())
         try:
             slot = None if use_team_registry else personal_state_root(self._control_root)
+            if slot is not None:
+                owner = enclosing_personal_workspace(self._control_root)
+                if owner is not None:
+                    raise PersonalWorkspaceError(f"上级目录 {owner} 也已登记，请核对原控制根。")
         except PersonalRegistrationAccessError as error:
             if personal_source:
                 raise _personal_registration_unavailable() from error

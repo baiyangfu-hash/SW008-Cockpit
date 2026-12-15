@@ -56,6 +56,7 @@ from auto_pm.application.core.project_center import (
     detach_impact,
     detach_project,
     preview_takeover,
+    restore_project_listing,
 )
 from auto_pm.application.core.project_git_conversion import (
     convert_git_binding,
@@ -976,6 +977,27 @@ class PersonalCockpit(QObject):
                 if self.bridge and self.bridge.pending_tasks():
                     raise RuntimeError("当前工程仍在处理任务，请稍后再恢复绑定。")
 
+            def restore_hidden(project: CenterProject) -> bool:
+                if not project.archived:
+                    return False
+                require_owner_session()
+                if _confirmed(
+                    dialog, "确认恢复列表显示",
+                    f"{project.project_id}\n{project.folder}\n\n"
+                    "仅将原登记放回工程列表，不改变接管状态、Git 绑定或账本。",
+                ):
+                    require_idle()
+                    if Path(entry.text()).resolve() != project.folder:
+                        raise PersonalWorkspaceError("所选目录已变化，请重新核对。")
+                    restore_project_listing(project)
+                    refresh_projects(select_default=False)
+                    for index in range(1, picker.count()):
+                        if picker.itemData(index) == project:
+                            picker.setCurrentIndex(index)
+                            break
+                    status.setText("已恢复列表显示。接管状态未改变，请核对原登记后继续。")
+                return True
+
             def detached_git_preview(project: CenterProject) -> tuple[GitRebindPlan | ChildGitRecovery, bool] | None:
                 if (project.team_project or project.status != "已解除接管"
                         or not os.path.lexists(project.folder / ".git")):
@@ -1056,7 +1078,7 @@ class PersonalCockpit(QObject):
                         else:
                             require_owner_session()
                             project = center_project_for_path(selected_folder)
-                            if project and resume_detached_root(project):
+                            if project and (restore_hidden(project) or resume_detached_root(project)):
                                 return
                             preview = preview_takeover(selected_folder)
                             vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
@@ -1107,7 +1129,7 @@ class PersonalCockpit(QObject):
                     require_idle()
                     folder = Path(entry.text())
                     project = center_project_for_path(folder)
-                    if project and recover_detached_git(project):
+                    if project and (restore_hidden(project) or recover_detached_git(project)):
                         return
                     if project and project.status == "子登记不可用":
                         child = preview_child_git_recovery(project.root, project.project_id)
@@ -1191,7 +1213,7 @@ class PersonalCockpit(QObject):
                     dialog, "确认移出工程列表",
                     f"{project.project_id}\n{project.folder}\n\n"
                     "将此已解除或失效的登记从项目大厅列表中隐藏（本地账本与历史仍保留在个人数据目录，不删除任何文件）。\n"
-                    "若原目录仍存在，后续仍可通过「接管本地目录…」重新接管。",
+                    "接管状态不变。可通过「接管本地目录…」选择原目录，确认恢复列表显示。",
                 ):
                     return
                 try:
