@@ -162,7 +162,7 @@ jobs:
     if: >-
       ${{ !cancelled() && needs.protection-input.result == 'success' && needs.protection-input.outputs.revision != '' }}
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 68  # 60 for the installed tests, plus 8 for preparation and receipts.
     strategy:
       fail-fast: false
       matrix:

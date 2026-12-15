@@ -1,9 +1,11 @@
 """Synthetic acceptance and fail-closed cases for the installed Windows gate."""
 import json
 import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
 gate = runpy.run_path(str(Path(__file__).with_name("gate.py")))
@@ -57,6 +59,49 @@ class ReceiptsTest(unittest.TestCase):
 
     def verify(self):
         gate["verify"](self.root, self.identity, self.root, self.git)
+
+    def set_window(self, group, start, duration):
+        folder = self.root / ("protection-" + group)
+        timing = gate["read"](folder / "timing.json")
+        write(folder / "timing.json", {**timing, "start": start, "end": start + duration, "elapsed": duration})
+        progress = folder / "progress.jsonl"
+        events = [json.loads(line) for line in progress.read_text(encoding="utf-8").splitlines()]
+        with progress.open("w", encoding="utf-8") as log:
+            for (_, event, node), stamp in zip(events, (start, start + duration), strict=True):
+                print(json.dumps([stamp, event, node]), file=log)
+
+    def test_complete_groups_at_hour_limit(self):
+        self.set_window("workspace", 20, 3600)
+        self.set_window("workflow", 21, 3599)
+        self.verify()
+        self.assertEqual(gate["read"](self.root / "project-data-timing.json")["wall_seconds"], 3600)
+
+    def test_one_group_over_hour_limit(self):
+        self.set_window("workspace", 20, 3600.001)
+        with self.assertRaisesRegex(ValueError, "workspace: time budget exceeded"):
+            self.verify()
+        self.assertFalse((self.root / "project-data-checks.xml").exists())
+
+    def test_offset_groups_over_shared_hour_limit(self):
+        self.set_window("workspace", 20, 3599)
+        self.set_window("workflow", 22, 3599)
+        with self.assertRaisesRegex(ValueError, "Shared 3600-second protection budget exceeded"):
+            self.verify()
+        self.assertFalse((self.root / "project-data-checks.xml").exists())
+
+    def test_child_timeout_preserves_failure_and_timing(self):
+        inputs = self.root / "protection-input"
+        for group, limit in (("freeze", 720), ("workspace", 3600), ("workflow", 3600)):
+            with self.subTest(group=group), patch.dict("os.environ", {"RUNNER_NAME": "synthetic"}):
+                evidence = inputs if group == "freeze" else self.root / ("protection-" + group)
+                (evidence / "timing.json").unlink(missing_ok=True)
+                error = subprocess.TimeoutExpired("synthetic", limit)
+                installed = Mock(side_effect=error)
+                with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    gate["observe"](installed, group, inputs, evidence, self.root, self.environment, self.git, "", 10)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(installed.call_args.kwargs["timeout"], limit)
+                self.assertEqual(gate["read"](evidence / "timing.json")["runner"], "synthetic")
 
     def test_different_runner_images_are_diagnostic(self):
         self.verify()
