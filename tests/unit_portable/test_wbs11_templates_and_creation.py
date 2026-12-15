@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +20,7 @@ from auto_pm.application.core.template_library import (
     clear_template_library,
     configured_template_library,
 )
+from auto_pm.application.core.template_service import TemplateService, resolve_template_service
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.ui.cli.__main__ import cli
 
@@ -449,3 +452,117 @@ def test_bundled_starters_generate_valid_synthetic_python_and_plc_projects(
     plc_answers = yaml.safe_load((plc_dir / ".copier-answers.yml").read_text(encoding="utf-8"))
     assert plc_answers["project_id"] == f"DJ-{year}-001"
     assert plc_answers["business_line"] == "DJ"
+
+
+def test_mixed_symlink_library_is_rejected_by_validator_and_template_service(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_template_library()
+    outside = isolated_env / "outside-template"
+    outside.mkdir()
+    (outside / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+
+    ext_lib = isolated_env / "mixed-lib"
+    ext_lib.mkdir()
+    valid_tpl = ext_lib / "other-template"
+    valid_tpl.mkdir()
+    (valid_tpl / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+
+    symlinked_dir = ext_lib / "python-starter"
+    symlinked_manifest_tpl = ext_lib / "bad-manifest"
+    symlinked_manifest_tpl.mkdir()
+    try:
+        symlinked_dir.symlink_to(outside, target_is_directory=True)
+        (symlinked_manifest_tpl / "copier.yml").symlink_to(outside / "copier.yml")
+    except (OSError, NotImplementedError):
+        # Windows without symlink privilege: preserve identical production logic via islink predicates.
+        symlinked_dir.mkdir()
+        (symlinked_dir / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+        (symlinked_manifest_tpl / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+        orig_path_is_symlink = Path.is_symlink
+        orig_os_islink = os.path.islink
+
+        def _fake_path_symlink(self: Path) -> bool:
+            if self.resolve() in (symlinked_dir.resolve(), (symlinked_manifest_tpl / "copier.yml").resolve()):
+                return True
+            return orig_path_is_symlink(self)
+
+        def _fake_os_islink(path: object) -> bool:
+            try:
+                p = Path(str(path)).resolve()
+            except OSError:
+                return False
+            if p in (symlinked_dir.resolve(), (symlinked_manifest_tpl / "copier.yml").resolve()):
+                return True
+            return orig_os_islink(path)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(Path, "is_symlink", _fake_path_symlink)
+        monkeypatch.setattr(os.path, "islink", _fake_os_islink)
+
+    with pytest.raises(TemplateLibraryError, match="符号链接"):
+        bind_template_library(ext_lib)
+
+    bundled = isolated_env / "bundled"
+    (bundled / "python-starter").mkdir(parents=True)
+    (bundled / "python-starter" / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+
+    svc = TemplateService(str(ext_lib), extra_dirs=[bundled])
+    entries = dict(svc.list_template_entries())
+    assert "other-template" in entries
+    assert "bad-manifest" not in entries
+    assert Path(svc.get_template_path("python-starter")).resolve() == (bundled / "python-starter").resolve()
+
+
+def test_update_blocker_validates_recorded_local_source_before_bound_library(
+    isolated_env: Path,
+) -> None:
+    clear_template_library()
+    # Real recorded git repo template source on disk
+    recorded_src = isolated_env / "origin-lib" / "python-tool"
+    recorded_src.mkdir(parents=True)
+    (recorded_src / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+    (recorded_src / "tpl").mkdir()
+    (recorded_src / "tpl" / "README.md").write_text("ok\n", encoding="utf-8")
+    for args in (
+        ["init"],
+        ["config", "user.name", "Tester"],
+        ["config", "user.email", "tester@example.com"],
+        ["add", "."],
+        ["commit", "-m", "init"],
+    ):
+        proc = subprocess.run(["git", "-C", str(recorded_src), *args], capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr
+
+    # Newly bound external library contains a non-git same-named `python-tool`.
+    ext_lib = isolated_env / "bound-lib"
+    ext_tpl = ext_lib / "python-tool"
+    ext_tpl.mkdir(parents=True)
+    (ext_tpl / "copier.yml").write_text("_subdirectory: tpl\n", encoding="utf-8")
+    bind_template_library(ext_lib)
+
+    answers = {"_src_path": str(recorded_src), "_commit": "v1.0.0"}
+    svc = resolve_template_service()
+    assert Path(svc._template_dir(answers)).resolve() == recorded_src.resolve()
+    assert svc._update_blocker(answers) == ""
+
+
+def test_generate_project_code_stops_fail_closed_when_registry_or_scan_unreadable(
+    isolated_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = isolated_env / "workspace"
+    reg = workspace / REGISTRY
+    reg.parent.mkdir(parents=True)
+
+    reg.write_text("{invalid json", encoding="utf-8")
+    with pytest.raises(ValueError, match="自动发号"):
+        ProjectService(str(workspace)).generate_project_code("DJ")
+
+    reg.write_text(json.dumps({"schema_version": "workspace-registry.v1", "projects": [{"name": "no-id"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="自动发号"):
+        ProjectService(str(workspace)).generate_project_code("DJ")
+
+    reg.write_text(json.dumps({"schema_version": "workspace-registry.v1", "projects": []}), encoding="utf-8")
+    svc = ProjectService(str(workspace))
+    monkeypatch.setattr(svc, "list_projects", lambda: (_ for _ in ()).throw(OSError("scan failed")))
+    with pytest.raises(ValueError, match="自动发号"):
+        svc.generate_project_code("DJ")

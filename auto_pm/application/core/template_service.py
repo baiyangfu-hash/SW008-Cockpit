@@ -54,6 +54,30 @@ class TemplateService:
 
     # ── 模板列表 ──────────────────────────────────────────
 
+    @staticmethod
+    def _valid_template_dir(directory: str, name: str) -> str | None:
+        """校验模板目录及 copier.yml 均非符号链接且解析后仍位于该模板库目录内。"""
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            return None
+        entry_path = os.path.join(directory, name)
+        manifest = os.path.join(entry_path, "copier.yml")
+        if (
+            os.path.islink(entry_path)
+            or not os.path.isdir(entry_path)
+            or os.path.islink(manifest)
+            or not os.path.isfile(manifest)
+        ):
+            return None
+        try:
+            root_resolved = Path(directory).resolve()
+            entry_resolved = Path(entry_path).resolve()
+            manifest_resolved = Path(manifest).resolve()
+            entry_resolved.relative_to(root_resolved)
+            manifest_resolved.relative_to(entry_resolved)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return entry_path
+
     def list_template_entries(self) -> list[tuple[str, str]]:
         """按搜索目录优先级列出可用模板 ``(name, template_path)``。"""
         found: dict[str, str] = {}
@@ -68,10 +92,8 @@ class TemplateService:
             for entry in entries:
                 if entry in found:
                     continue
-                entry_path = os.path.join(directory, entry)
-                if os.path.isdir(entry_path) and os.path.isfile(
-                    os.path.join(entry_path, "copier.yml")
-                ):
+                entry_path = self._valid_template_dir(directory, entry)
+                if entry_path is not None:
                     found[entry] = entry_path
         return sorted(found.items(), key=lambda pair: pair[0])
 
@@ -96,10 +118,8 @@ class TemplateService:
             FileNotFoundError: 模板不存在
         """
         for directory in self.search_dirs:
-            template_path = os.path.join(directory, template_name)
-            if os.path.isdir(template_path) and os.path.isfile(
-                os.path.join(template_path, "copier.yml")
-            ):
+            template_path = self._valid_template_dir(directory, template_name)
+            if template_path is not None:
                 return template_path
         raise FileNotFoundError(
             f"模板不存在: {template_name} (已搜索路径: {', '.join(self.search_dirs)})"
@@ -220,17 +240,25 @@ class TemplateService:
         return {"project_path": project_path, "updated": True}
 
     def _template_dir(self, answers: dict[str, Any]) -> str:
-        """答案文件记的模板在本机哪里：驾驶舱自带的同名模板优先，否则按记下的路径原样认；找不到返回空串。"""
+        """答案文件记的模板在本机哪里：若记录的本地源有效则先按原源核验，否则在 search_dirs 中按合法目录回退查找；找不到返回空串。"""
 
         src = str(answers.get("_src_path") or "")
         if not src or "://" in src or src.startswith("git@"):
             return ""
+        src_manifest = os.path.join(src, "copier.yml")
+        if (
+            not os.path.islink(src)
+            and os.path.isdir(src)
+            and not os.path.islink(src_manifest)
+            and os.path.isfile(src_manifest)
+        ):
+            return src
         name = os.path.basename(src.replace("\\", "/").rstrip("/"))
         for directory in self.search_dirs:
-            own = os.path.join(directory, name)
-            if os.path.isfile(os.path.join(own, "copier.yml")):
+            own = self._valid_template_dir(directory, name)
+            if own is not None:
                 return own
-        return src if os.path.isfile(os.path.join(src, "copier.yml")) else ""
+        return ""
 
     def _update_blocker(self, answers: dict[str, Any]) -> str:
         """copier 增量更新跑不起来的原因（中文）；跑得起来返回空串（D-376，TD-SW008-641）。

@@ -72,6 +72,10 @@ _SHC014_ENTRY_RE = re.compile(r"^-\s*(req|int|dsn|tec)\s*:", re.MULTILINE | re.I
 _SHC014_NEXT_SEC_RE = re.compile(r"^## \d", re.MULTILINE)
 
 
+def _project_service_root(service: ProjectService) -> str:
+    return service.workspace_root
+
+
 class ProjectService:
     """项目 CRUD Service
 
@@ -246,7 +250,7 @@ class ProjectService:
         Raises:
             RuntimeError: 未注入 DatabaseManager
         """
-        if self._repo is None or not Path(self.db.db_path).is_file():
+        if self._repo is None or self.db is None or not Path(self.db.db_path).is_file():
             raise RuntimeError("工程索引尚不可用，请从工程目录读取清单")
 
         # An ID-keyed database cannot represent independent roots with the same legacy ID.
@@ -296,21 +300,30 @@ class ProjectService:
 
         try:
             projects = self.list_projects()
-        except Exception:
-            projects = []
+        except Exception as exc:
+            raise ValueError(f"无法核验工作空间已有工程列表，已停止自动发号：{exc}") from exc
 
         candidate_ids: list[str] = [
             p.project_id if hasattr(p, "project_id") else str(p) for p in projects
         ]
         registry_path = Path(self.workspace_root) / REGISTRY
-        if registry_path.is_file():
+        if os.path.lexists(registry_path):
+            if registry_path.is_symlink() or not registry_path.is_file():
+                raise ValueError(f"工程登记表路径异常或为符号链接，已停止自动发号：{registry_path}")
             try:
                 payload = json.loads(registry_path.read_text(encoding="utf-8"))
-                for entry in payload.get("projects", []):
-                    if isinstance(entry, dict) and isinstance(entry.get("project_id"), str):
-                        candidate_ids.append(entry["project_id"])
-            except Exception as e:
-                log.warning("读取工程登记表以防编号撞号失败: %s", e)
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                raise ValueError(f"无法读取或解析工程登记表，已停止自动发号：{exc}") from exc
+            if not isinstance(payload, dict) or not isinstance(payload.get("projects"), list):
+                raise ValueError("工程登记表格式异常（缺少 projects 列表），已停止自动发号。")
+            for entry in payload["projects"]:
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("project_id"), str)
+                    or not entry["project_id"].strip()
+                ):
+                    raise ValueError("工程登记表条目缺少有效的 project_id，已停止自动发号。")
+                candidate_ids.append(entry["project_id"].strip())
 
         for pid in candidate_ids:
             if pid.startswith(prefix):
@@ -963,7 +976,7 @@ class ProjectService:
 
     # ── DB 缓存同步 ──────────────────────────────────────
 
-    @studio_action(lambda self: self.workspace_root, StudioStateError)
+    @studio_action(_project_service_root, StudioStateError)
     def sync_to_cache(self, force_full: bool = False) -> dict[str, Any]:
         """同步文件系统项目到 DB 缓存
 

@@ -47,11 +47,20 @@ def _validate_library_dir(candidate: Path) -> Path:
     except OSError as exc:
         raise TemplateLibraryError(f"无法读取模板库目录 {resolved}：{exc}") from exc
 
+    for entry in entries:
+        if entry.is_symlink():
+            raise TemplateLibraryError(
+                f"模板库目录包含符号链接 {entry.name}，已拒绝绑定：{resolved}"
+            )
+        manifest = entry / "copier.yml"
+        if entry.is_dir() and os.path.lexists(manifest) and manifest.is_symlink():
+            raise TemplateLibraryError(
+                f"模板 {entry.name} 的 copier.yml 是符号链接，已拒绝绑定：{resolved}"
+            )
+
     has_template = any(
         entry.is_dir()
-        and not entry.is_symlink()
         and (entry / "copier.yml").is_file()
-        and not (entry / "copier.yml").is_symlink()
         for entry in entries
     )
     if not has_template:
