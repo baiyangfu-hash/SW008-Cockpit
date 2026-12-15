@@ -20,6 +20,11 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 
+from auto_pm.contracts.business_type import (
+    InvalidBusinessTypeError,
+    get_business_type,
+    normalize_business_type,
+)
 from auto_pm.infrastructure.control_root_guard import (
     ControlRootGuardError,
     PathAccessDeniedError,
@@ -57,6 +62,7 @@ def _registration_exists(path: Path) -> bool:
 
 
 _GIT_BINDING = Path("managed-git", "identity.json")
+_BUSINESS_TYPE_BINDING = Path("business-type", "registration.json")
 _DETACHED = "detached"
 
 
@@ -479,6 +485,93 @@ def has_git_boundary(workspace_root: str | Path) -> bool:
             raise PersonalWorkspaceError("无法核验工程的 Git 边界，个人草稿未改动。") from error
         return True
     return False
+
+
+def business_type_registration_path(slot: Path) -> Path:
+    """Return the validated registration file path inside a personal studio slot."""
+    with personal_registration_access():
+        return require_safe_workspace_path(slot, slot / _BUSINESS_TYPE_BINDING, label="业务类型登记")
+
+
+def read_personal_business_type(slot: Path) -> str:
+    """Read and validate the slot-bound controlled business type, or '' when unregistered."""
+    if not _registration_exists(slot / _BUSINESS_TYPE_BINDING.parent):
+        return ""
+    try:
+        record = _identity_record(slot, _BUSINESS_TYPE_BINDING)
+    except (OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError("受控业务类型登记无效或已被篡改，请核对原工程登记。") from error
+    raw_type = record.get("business_type")
+    spec = get_business_type(raw_type) if isinstance(raw_type, str) else None
+    if (
+        record.get("schema") != 1
+        or record.get("studio") != slot.name
+        or record.get("project_id") != f"LOCAL-{slot.name[:16].upper()}"
+        or spec is None
+    ):
+        raise PersonalWorkspaceError("受控业务类型登记无效或已被篡改，请核对原工程登记。")
+    return spec.type_id
+
+
+def register_personal_business_type(workspace_root: str | Path, business_type: str) -> str:
+    """Bind an explicit controlled business type into the workspace's account-local slot."""
+    from auto_pm.application.core.project_scanner import ProjectScanner
+
+    try:
+        normalized = normalize_business_type(business_type)
+    except InvalidBusinessTypeError as error:
+        raise PersonalWorkspaceError(str(error)) from error
+    try:
+        root = Path(workspace_root).resolve(strict=True)
+        slot = personal_state_root(root)
+    except OSError as error:
+        raise PersonalWorkspaceError(f"无法核验个人工程目录：{error}") from error
+    if slot is None:
+        raise PersonalWorkspaceError("请先显式打开并绑定该个人工程，再登记业务类型。")
+
+    known = ProjectScanner(str(root)).try_identify_project(str(root))
+    if known is not None and known.stack not in ("", "unknown", normalized):
+        raise PersonalWorkspaceError(
+            f"此工程已声明技术栈 {known.stack}，不能登记为受控业务类型 {normalized}。"
+        )
+
+    existing = read_personal_business_type(slot)
+    if existing == normalized:
+        return normalized
+    if existing:
+        raise PersonalWorkspaceError(
+            f"此工程已登记业务类型 {existing}，不能直接覆盖为 {normalized}。"
+        )
+
+    try:
+        destination = require_safe_workspace_path(
+            slot, slot / _BUSINESS_TYPE_BINDING.parent, label="业务类型登记"
+        )
+        if not os.path.lexists(destination):
+            with tempfile.TemporaryDirectory(prefix=".btype-", dir=slot) as temporary:
+                staged = Path(temporary) / destination.name
+                staged.mkdir(mode=0o700)
+                payload = {
+                    "schema": 1,
+                    "studio": slot.name,
+                    "project_id": f"LOCAL-{slot.name[:16].upper()}",
+                    "business_type": normalized,
+                }
+                with (staged / _BUSINESS_TYPE_BINDING.name).open("w", encoding="utf-8") as stream:
+                    json.dump(payload, stream, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                try:
+                    staged.rename(destination)
+                except OSError:
+                    if not os.path.lexists(destination):
+                        raise
+    except (OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError(f"无法保存受控业务类型登记：{error}") from error
+
+    if read_personal_business_type(slot) != normalized:
+        raise PersonalWorkspaceError("受控业务类型登记在确认后改变，请重新核对原工程。")
+    return normalized
 
 
 def is_plain_personal_workspace(workspace_root: str | Path) -> bool:

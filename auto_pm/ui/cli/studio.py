@@ -24,9 +24,16 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.contracts.business_type import (
+    CONTROLLED_BUSINESS_TYPES,
+    InvalidBusinessTypeError,
+    business_type_label,
+)
 from auto_pm.infrastructure.personal_workspace import (
     PersonalWorkspaceError,
     has_git_boundary,
+    read_personal_business_type,
+    register_personal_business_type,
     register_personal_workspace,
 )
 from auto_pm.ui.cli.approval_pin import control_root, read_approval_pin
@@ -46,8 +53,14 @@ def _show(ctx, query):
 
 
 @studio_group.command("open")
+@click.option(
+    "--business-type",
+    type=click.Choice(tuple(CONTROLLED_BUSINESS_TYPES)),
+    default=None,
+    help="显式登记受控业务类型（如 spec_center=规范中心）；不批准变更也不发布规范快照",
+)
 @click.pass_context
-def open_workspace(ctx: click.Context) -> None:
+def open_workspace(ctx: click.Context, business_type: str | None) -> None:
     """本人显式绑定当前本地工程目录为个人工作区（不修改工程内文件）。"""
     app_ctx = ctx.find_root().obj
     workspace = Path(app_ctx.workspace_root).resolve()
@@ -59,6 +72,10 @@ def open_workspace(ctx: click.Context) -> None:
         if not root.is_dir():
             raise PersonalWorkspaceError(f"工程目录不存在：{root}")
         if os.path.lexists(root / REGISTRY):
+            if business_type is not None:
+                raise PersonalWorkspaceError(
+                    "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+                )
             ids = list(WorkspaceContextService(str(root)).registered_project_ids())
             payload: dict[str, object] = {
                 "schema_version": "studio-open.v1",
@@ -75,10 +92,19 @@ def open_workspace(ctx: click.Context) -> None:
         if not os.path.lexists(root / ".git") and has_git_boundary(root):
             raise PersonalWorkspaceError("此目录位于已有 Git 仓库内部，请直接对 Git 仓库根目录执行 studio open。")
         slot = register_personal_workspace(root)
+        if business_type is not None:
+            register_personal_business_type(root, business_type)
+        effective_type = read_personal_business_type(slot)
         mapping = personal_project_mapping(root)
         if mapping is None:
             raise PersonalWorkspaceError("个人工作区绑定完成后未能识别本地工程编号。")
-    except (StudioStateError, PersonalWorkspaceError, WorkspaceContextError, OSError) as error:
+    except (
+        StudioStateError,
+        PersonalWorkspaceError,
+        InvalidBusinessTypeError,
+        WorkspaceContextError,
+        OSError,
+    ) as error:
         raise click.ClickException(str(error)) from error
     has_git = (root / ".git").is_dir()
     mode = "personal_git" if has_git else "personal_plain_draft_only"
@@ -96,7 +122,51 @@ def open_workspace(ctx: click.Context) -> None:
         "project_id": mapping.project_id,
         "project_ids": [mapping.project_id],
         "has_git": has_git,
+        "business_type": effective_type,
+        "business_type_label": business_type_label(effective_type),
         "next_command": next_command,
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False))
+
+
+@studio_group.command("register-type")
+@click.option("--type", "business_type", required=True, help="受控业务类型（如 spec_center）")
+@click.pass_context
+def register_type_command(ctx: click.Context, business_type: str) -> None:
+    """显式登记受控业务类型（不批准变更，也不发布规范快照）。"""
+    app_ctx = ctx.find_root().obj
+    workspace = Path(app_ctx.workspace_root).resolve()
+    root = control_root(ctx).resolve()
+    if workspace != root:
+        raise click.ClickException("请直接对原工程目录执行 studio register-type，不要拆分 --control-root。")
+    try:
+        require_owner_session()
+        if not root.is_dir():
+            raise PersonalWorkspaceError(f"工程目录不存在：{root}")
+        if os.path.lexists(root / REGISTRY):
+            raise PersonalWorkspaceError(
+                "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+            )
+        normalized = register_personal_business_type(root, business_type)
+        mapping = personal_project_mapping(root)
+        if mapping is None:
+            raise PersonalWorkspaceError("未能识别已绑定的本地工程编号。")
+    except (
+        StudioStateError,
+        PersonalWorkspaceError,
+        InvalidBusinessTypeError,
+        WorkspaceContextError,
+        OSError,
+    ) as error:
+        raise click.ClickException(str(error)) from error
+    payload = {
+        "schema_version": "studio-business-type.v1",
+        "workspace_root": str(root),
+        "project_id": mapping.project_id,
+        "business_type": normalized,
+        "business_type_label": business_type_label(normalized),
+        "approval_granted": False,
+        "snapshot_published": False,
     }
     click.echo(json.dumps(payload, ensure_ascii=False))
 

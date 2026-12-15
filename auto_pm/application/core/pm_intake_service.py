@@ -13,6 +13,7 @@ from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.contracts.business_type import get_business_type
 from auto_pm.contracts.intake import (
     DEFAULT_IMPACT_SCOPE,
     OPEN_INTAKE_STATUSES,
@@ -133,7 +134,11 @@ class PmIntakeService:
 
     @staticmethod
     def domain_for_stack(stack: str) -> str | None:
-        return _STACK_DOMAINS.get(stack.lower())
+        direct = _STACK_DOMAINS.get(stack.lower())
+        if direct is not None:
+            return direct
+        controlled = get_business_type(stack)
+        return controlled.change_domain if controlled is not None else None
 
     def resolve_domain(self, project_id: str, explicit: str = "") -> str:
         """Return the technical domain: the explicit one, else the one the project stack implies."""

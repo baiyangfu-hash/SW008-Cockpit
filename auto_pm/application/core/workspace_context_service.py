@@ -28,8 +28,10 @@ from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.personal_workspace import (
     PersonalRegistrationAccessError,
     PersonalWorkspaceError,
+    business_type_registration_path,
     personal_registration_access,
     personal_state_root,
+    read_personal_business_type,
 )
 
 
@@ -228,20 +230,33 @@ class WorkspaceContextService:
             raise WorkspaceContextError("个人工程登记已改变，请重新打开工程。")
         anchor = state / "identity.json"
         project_root = root / mapping.project_root
+        known = self._scanner.try_identify_project(str(project_root))
         try:
             with personal_registration_access():
+                registered_type = read_personal_business_type(state) if project_root == root else ""
                 evidence = [ContextEvidence(path=str(anchor), sha256=self._sha256(anchor))]
+                if registered_type:
+                    btype_path = business_type_registration_path(state)
+                    evidence.append(ContextEvidence(path=str(btype_path), sha256=self._sha256(btype_path)))
                 if project_root != root:
                     member = local_registration_evidence(state, mapping.project_id)
                     evidence.append(ContextEvidence(path=str(member), sha256=self._sha256(member)))
+        except PersonalRegistrationAccessError:
+            raise
+        except PersonalWorkspaceError as error:
+            raise WorkspaceContextError(str(error)) from error
         except OSError as error:
             raise WorkspaceContextError("无法核验个人登记证据，请在工程中心核对原登记。") from error
+        if registered_type and known is not None and known.stack not in ("", "unknown", registered_type):
+            raise WorkspaceContextError(
+                f"已登记业务类型 {registered_type} 与工程原有技术栈 {known.stack} 冲突，请核对原工程。"
+            )
+        resolved_stack = registered_type or (known.stack if known else "unknown")
         candidate = self._candidate_commit() if root != self._execution_root else ""
         identity = self._evidence_id(
             mapping.project_id, evidence, "", "", "", "", "", "", (),
             str(root), str(self._execution_root), candidate,
         )
-        known = self._scanner.try_identify_project(str(project_root))
         return WorkspaceContext(
             workspace_root=str(root), control_root=str(root), execution_root=str(self._execution_root),
             candidate_commit=candidate, resolution_source="explicit" if requested else "directory",
@@ -249,7 +264,7 @@ class WorkspaceContextService:
             subject=ContextProject(
                 project_id=mapping.project_id, name=known.name if known else project_root.name,
                 path=mapping.project_root, source="personal-workspace",
-                stack=known.stack if known else "unknown", phase=known.phase if known else "",
+                stack=resolved_stack, phase=known.phase if known else "",
             ),
             development_root=mapping.development_root, read_set=tuple(evidence), evidence_id=identity,
         )
