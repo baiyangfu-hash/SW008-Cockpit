@@ -191,7 +191,7 @@ class PmCockpitService:
         """The facade of the governed control root; execution runs against the GUI's own root."""
         return PmFacadeService(self._control_root, execution_root=self._workspace_root)
 
-    def snapshot(self) -> PmCockpitSnapshot:
+    def snapshot(self, *, detailed_approval: bool = True) -> PmCockpitSnapshot:
         """Return the default screen's complete status without initializing any persistence."""
         notices: list[str] = []
         try:
@@ -211,8 +211,8 @@ class PmCockpitService:
         boards: list[PmCockpitMissionBoard] = []
         if store_note:
             notices.append(store_note)
-        proof = ApprovalProofService(self._control_root).cockpit_readiness()
-        if proof.status == "BLOCKED":
+        proof = ApprovalProofService(self._control_root).cockpit_readiness(detailed=detailed_approval)
+        if proof.reason:
             notices.append(proof.reason)
         for mapping in mappings:
             if store_note:
@@ -669,7 +669,8 @@ class PmCockpitService:
         if not request_id or not plan_hash:
             raise PmCockpitError("未找到要批准的范围卡。")
         if not self._approver and (
-            not approval_pin or ApprovalProofService(self._control_root).cockpit_readiness().status != "PIN_REQUIRED"
+            not approval_pin
+            or ApprovalProofService(self._control_root).cockpit_readiness(detailed=False).status != "PIN_REQUIRED"
         ):
             raise PmCockpitError(_APPROVER_MISSING_REASON)
         facade = self._facade_override or self._real_facade()

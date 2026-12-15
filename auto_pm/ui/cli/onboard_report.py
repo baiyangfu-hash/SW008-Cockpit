@@ -239,10 +239,22 @@ def _render(r: dict[str, Any]) -> str:
             "",
             "## §10 规范与审批",
             "",
-            f"- 审批准备状态 {_quote(project['approval_readiness'])}。具体任务仍须核对原审批。",
+            f"- 审批准备状态 {_quote(project['approval_readiness'])}。登记依据与核对提示见 §5。具体任务仍须核对原审批。",
         ]
     )
     lines.extend(_specs("工程规范", r["specifications"]))
+    specs = r["specifications"]
+    if specs["source_status"] == "unbound":
+        lines.append(
+            "  - 建立 Git 仓库不会自动绑定规范库。本人可在工程中心选择「绑定只读规范库…」，该设置由当前用户的工程共用。"
+        )
+    elif specs.get("source") == "external" and specs["verification"] == "unverified":
+        if specs["source_status"] == "unreadable":
+            lines.append("  - 已绑定只读规范库，但索引不可读。请核对原绑定目录和索引。")
+        elif any(item["status"] != "verified" for item in specs["applicable"]):
+            lines.append("  - 已绑定只读规范库。请按上述编号和版本核对索引指向的原文。")
+    if project["stack"] == "unknown":
+        lines.append("  - 技术栈未确定，实际业务适用域待确认。Python 和 PLC 仅为本次检查范围。")
     lines.extend(_specs("交接规范", r["handoff_specifications"]))
     for row in pointers["missions"]:
         if not row["approved_specifications"]:

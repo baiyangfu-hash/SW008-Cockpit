@@ -67,6 +67,11 @@ Item {
         planningKind.currentIndex = -1
     }
 
+    Components.ChangeReviewDialog {
+        id: review
+        projectId: root.selectedProjectId
+    }
+
     onSelectedProjectIdChanged: {
         dailyQueue = {notes:[], items:[]}
         dailyScope = null
@@ -312,6 +317,13 @@ Item {
                             textRole: "project_name"
                             valueRole: "project_id"
                             onActivated: { root.switchSelection(currentValue || ""); root.draftInputChanged() }
+                        }
+                        Button {
+                            objectName: "changeReviewButton"
+                            text: "变更详情"
+                            Accessible.name: text
+                            enabled: !!root.selectedProjectId
+                            onClicked: review.open()
                         }
                         Button {
                             id: copyProjectOnboardButton

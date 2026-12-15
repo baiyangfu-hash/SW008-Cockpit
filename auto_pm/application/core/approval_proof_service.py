@@ -280,7 +280,7 @@ class ApprovalProofService:
 
         environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
         return run_git_bounded(
-            ["git", "-C", str(self._root), *arguments],
+            ["git", "-c", "core.fsmonitor=false", "-C", str(self._root), *arguments],
             default_timeout=30.0,
             error_cls=ApprovalProofError,
             where=self._root,
@@ -289,19 +289,35 @@ class ApprovalProofService:
             env=environment,
         )
 
-    def cockpit_readiness(self) -> HumanProofReadiness:
+    def cockpit_readiness(self, *, detailed: bool = True) -> HumanProofReadiness:
         """Disclose where the user can act, never a verifier, PIN or approval reference."""
         keys, problem, enclosing = self._read_policy()
+        if detailed:
+            from auto_pm.application.core.approval_registry_diagnostics import policy_guidance
+
+            reason = policy_guidance(self, keys, problem, enclosing)
+        else:
+            boundary = "营业状态请另查，Agent 开工须另有本工程的明确工单批准。"
+            if enclosing:
+                reason = "审批暂不可用。请本人在原控制根核查上级工程的审批规则。" + boundary
+            elif problem:
+                reason = (
+                    "审批暂不可用。请本人在原控制根核查本工程已提交的审批登记，详细原因可在体检报告、"
+                    "登记窗口或 pm approver-pin status 查看。" + boundary
+                )
+            elif keys is not None:
+                reason = "已启用批准口令，须由本人输入。" + boundary
+            else:
+                reason = ""
         if problem:
-            source = "上级工程的审批规则" if enclosing else "本工程已提交的审批登记"
             return HumanProofReadiness(
                 status="BLOCKED",
-                reason=f"审批暂不可用。请环境维护者核查{source}，恢复后可在原卡重新检查。",
+                reason=reason,
                 issue="ENCLOSING_POLICY" if enclosing else "LOCAL_POLICY",
             )
         if keys is not None:
-            return HumanProofReadiness(status="PIN_REQUIRED", reason="已启用批准口令，须由本人输入。")
-        return HumanProofReadiness(status="LEGACY_CONFIRMATION")
+            return HumanProofReadiness(status="PIN_REQUIRED", reason=reason)
+        return HumanProofReadiness(status="LEGACY_CONFIRMATION", reason=reason)
 
     def enforced(self) -> bool:
         return self.committed_keys() is not None

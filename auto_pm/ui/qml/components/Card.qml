@@ -24,6 +24,7 @@ Rectangle {
     property string title: ""
     property string subtitle: ""
     property string bodyText: ""
+    property bool plainBody: false
     property color cardColor: Theme.surface
     property color borderColor: Theme.border
     property int elevation: 1
@@ -73,9 +74,10 @@ Rectangle {
         Text {
             visible: root.bodyText !== ""
             text: root.bodyText
+            textFormat: root.plainBody ? Text.PlainText : Text.AutoText
             font.pixelSize: Theme.fontSizeSm
             color: Theme.textPrimary
-            wrapMode: Text.WordWrap
+            wrapMode: root.plainBody ? Text.Wrap : Text.WordWrap
             Layout.fillWidth: true
         }
 

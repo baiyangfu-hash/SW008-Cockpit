@@ -17,6 +17,7 @@ from PySide6.QtGui import QGuiApplication
 
 from auto_pm.application.core.agent_onboard_service import AgentOnboardError
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
+from auto_pm.application.core.change_review import ChangeReviewError, review_change
 from auto_pm.application.core.daily_triage_service import DailyTriageService
 from auto_pm.application.core.personal_studio import resume_personal_window
 from auto_pm.application.core.pm_cockpit_service import (
@@ -158,7 +159,7 @@ class _SnapshotWorker(QRunnable):
 
     def run(self) -> None:
         try:
-            self.result = self._service.snapshot()
+            self.result = self._service.snapshot(detailed_approval=False)
             if self.project_id:
                 try:
                     self.daily_queue = self._daily.queue(self.project_id)
@@ -574,6 +575,17 @@ class PmCockpitBridge(QObject):
         scope = result["scope"]
         clipboard.setText(json.dumps(scope, ensure_ascii=False, indent=2))
         return {"success": True, "message": "已复制本卡的已知范围、七栏缺项及交接入口。"}
+
+    @Slot(str, str, str, result="QVariant")
+    def readChangeReview(self, project_id: str, number: str, selection: str) -> dict[str, Any]:
+        if self._closing or not project_id or project_id != self._daily_project:
+            return {"problem": "当前工程与选择不符，未核验。请重新选择工程。"}
+        try:
+            return review_change(project_id, number, selection, self.project_handoff, self._facade)
+        except ChangeReviewError as error:
+            return {"problem": str(error)}
+        except (RuntimeError, OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+            return {"problem": "变更来源或单据未核验，请核对原登记和文件。"}
 
     def project_handoff(self, project_id: str) -> dict[str, Any]:
         """Read the original window binding without accessing the clipboard."""
