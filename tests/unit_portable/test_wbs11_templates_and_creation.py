@@ -1,0 +1,451 @@
+"""WBS-11 tests: separated external template library, legacy entrypoints, and project numbering."""
+
+from __future__ import annotations
+
+import datetime
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+from click.testing import CliRunner
+
+from auto_pm.application.core.personal_project import REGISTRY
+from auto_pm.application.core.project_service import ProjectService
+from auto_pm.application.core.template_library import (
+    TemplateLibraryError,
+    bind_template_library,
+    clear_template_library,
+    configured_template_library,
+)
+from auto_pm.domain.spec.core.vault import bind_spec_vault
+from auto_pm.ui.cli.__main__ import cli
+
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    monkeypatch.setattr(Path, "home", lambda: profile)
+    for key in (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ):
+        monkeypatch.setenv(key, str(profile))
+    monkeypatch.delenv("AUTO_PM_TEMPLATES_DIR", raising=False)
+    monkeypatch.delenv("AUTO_PM_SPEC_VAULT", raising=False)
+    return tmp_path
+
+
+def _bind_synthetic_spec_vault(base: Path) -> Path:
+    vault = base / "synthetic_specs"
+    vault.mkdir(parents=True, exist_ok=True)
+    (vault / "PLC-SYNTH.md").write_text("---\nspec_id: PLC-SYNTH\nversion: '1.0'\n---\nsynth\n", encoding="utf-8", newline="\n")
+    (vault / "PY-SYNTH.md").write_text("---\nspec_id: PY-SYNTH\nversion: '1.0'\n---\nsynth\n", encoding="utf-8", newline="\n")
+    (vault / "spec_registry.json").write_text(
+        json.dumps(
+            {
+                "specs": {
+                    "PLC-SYNTH": {
+                        "domain": "plc",
+                        "lifecycle": "stable",
+                        "version": "1.0",
+                        "canonical_path": "PLC-SYNTH.md",
+                    },
+                    "PY-SYNTH": {
+                        "domain": "python",
+                        "lifecycle": "stable",
+                        "version": "1.0",
+                        "canonical_path": "PY-SYNTH.md",
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    bind_spec_vault(vault)
+    return vault
+
+
+def _write_copier_template(root: Path, name: str, copier_cfg: dict[str, object], files: dict[str, str]) -> Path:
+    tpl = root / name
+    tpl_body = tpl / "template"
+    tpl_body.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "_subdirectory": "template",
+        "_answers_file": ".copier-answers.yml",
+        "_exclude": ["copier.yml", "README.md"],
+        **copier_cfg,
+    }
+    (tpl / "copier.yml").write_text(
+        yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False),
+        encoding="utf-8",
+        newline="\n",
+    )
+    for rel, content in files.items():
+        target = tpl_body / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8", newline="\n")
+    return tpl
+
+
+def _build_legacy_style_template_library(base: Path) -> Path:
+    lib = base / "separated_legacy_templates"
+    common = {
+        "project_id": {"type": "str"},
+        "project_name": {"type": "str"},
+        "description": {"type": "str", "default": "{{ project_name }}"},
+        "version": {"type": "str", "default": "V1.0.0"},
+        "stack": {"type": "str", "default": "plc", "when": False},
+        "mode": {"type": "str", "default": "standard-project", "when": False},
+        "business_line": {"type": "str", "default": "DJ", "when": False},
+        "phase": {"type": "str", "default": "initiating", "when": False},
+    }
+    _write_copier_template(
+        lib,
+        "plc-standard-project",
+        {
+            **common,
+            "project_type": {"type": "str", "default": "single_machine", "when": False},
+            "equipment_type": {"type": "str", "default": "", "when": False},
+            "plc_vendor": {"type": "str", "default": "Siemens", "when": False},
+            "plc_model": {"type": "str", "default": "", "when": False},
+            "station_instances": {"type": "yaml", "default": "[Station1]", "when": False},
+        },
+        {
+            ".copier-answers.yml.jinja": (
+                "project_id: {{ project_id | tojson }}\n"
+                "project_name: {{ project_name | tojson }}\n"
+                "stack: {{ stack | tojson }}\n"
+                "mode: {{ mode | tojson }}\n"
+                "business_line: {{ business_line | tojson }}\n"
+                "plc_vendor: {{ plc_vendor | tojson }}\n"
+                "station_instances: {{ station_instances | tojson }}\n"
+            ),
+            "04_监控/01_变更管理/02_变更记录/.gitkeep": "",
+            "02_PLC程序/{{ project_id }}_info.txt.jinja": "vendor={{ plc_vendor }} stations={{ station_instances | join(',') }}\n",
+        },
+    )
+    _write_copier_template(
+        lib,
+        "plc-shared-library",
+        {
+            **common,
+            "library_name": {"type": "str", "default": "DemoLib"},
+            "project_type": {"type": "str", "default": "shared_library", "when": False},
+        },
+        {
+            "{{ _copier_conf.answers_file }}.jinja": "{{ _copier_answers | to_nice_yaml }}",
+            "01_启动/{{ library_name }}.txt.jinja": "lib={{ library_name }}\n",
+        },
+    )
+    _write_copier_template(
+        lib,
+        "plc-test-suite",
+        {
+            **common,
+            "project_type": {"type": "str", "default": "test_suite", "when": False},
+        },
+        {
+            "{{ _copier_conf.answers_file }}.jinja": "{{ _copier_answers | to_nice_yaml }}",
+            "01_启动/suite.txt.jinja": "suite={{ project_id }}\n",
+        },
+    )
+    _write_copier_template(
+        lib,
+        "python-tool",
+        {
+            **common,
+            "stack": {"type": "str", "default": "python", "when": False},
+            "business_line": {"type": "str", "default": "SW", "when": False},
+            "package_name": {"type": "str", "default": "{{ project_id | replace('-', '_') | lower }}"},
+            "cli_command": {"type": "str", "default": "{{ package_name | replace('_', '-') }}"},
+        },
+        {
+            "{{ _copier_conf.answers_file }}.jinja": "{{ _copier_answers | to_nice_yaml }}",
+            "pyproject.toml.jinja": "[project]\nname = \"{{ cli_command }}\"\n",
+        },
+    )
+    return lib
+
+
+def test_auto_id_defaults_by_stack_and_never_reuses_deleted_registry_codes(
+    isolated_env: Path,
+) -> None:
+    workspace = isolated_env / "workspace"
+    workspace.mkdir()
+    year = datetime.date.today().year
+    runner = CliRunner()
+
+    plc_dry = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "plc", "--auto-id", "--name", "PlcLine", "--dry-run"],
+    )
+    assert plc_dry.exit_code == 0, plc_dry.output
+    assert f"DJ-{year}-001" in plc_dry.output
+
+    py_dry = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "python", "--auto-id", "--name", "PyTool", "--dry-run"],
+    )
+    assert py_dry.exit_code == 0, py_dry.output
+    assert f"SW-{year}-001" in py_dry.output
+
+    zd_dry = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(workspace),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--business-line",
+            "ZD",
+            "--auto-id",
+            "--name",
+            "LineAuto",
+            "--dry-run",
+        ],
+    )
+    assert zd_dry.exit_code == 0, zd_dry.output
+    assert f"ZD-{year}-001" in zd_dry.output
+
+    # Deleted / missing-on-disk project numbers reserved in workspace_registry.json must not be reused.
+    reg_file = workspace / REGISTRY
+    reg_file.parent.mkdir(parents=True, exist_ok=True)
+    reg_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "workspace-registry.v1",
+                "projects": [
+                    {
+                        "project_id": f"DJ-{year}-005",
+                        "project_root": f"0100_PLC自动化/DJ-{year}-005_Removed",
+                        "development_root": f"0100_PLC自动化/DJ-{year}-005_Removed",
+                        "status": "deleted",
+                        "status_before_delete": "active",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+        newline="\n",
+    )
+    assert ProjectService(str(workspace)).generate_project_code("DJ") == f"DJ-{year}-006"
+    next_plc_dry = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "plc", "--auto-id", "--name", "NextPlc", "--dry-run"],
+    )
+    assert next_plc_dry.exit_code == 0, next_plc_dry.output
+    assert f"DJ-{year}-006" in next_plc_dry.output
+
+    # Unknown business-line prefixes are rejected before creating anything.
+    bad_bl = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "python", "--id", f"ZZ-{year}-001", "--name", "Invalid"],
+    )
+    assert bad_bl.exit_code != 0 and "不是合法业务线" in bad_bl.output
+
+
+def test_separated_external_template_library_supports_legacy_modes_without_copying_workspace(
+    isolated_env: Path,
+) -> None:
+    workspace = isolated_env / "workspace"
+    (workspace / "01_Project自动化项目管理" / "Python自动化项目总库" / "02_在研项目").mkdir(parents=True)
+    _bind_synthetic_spec_vault(isolated_env)
+    year = datetime.date.today().year
+    runner = CliRunner()
+
+    empty_dir = isolated_env / "empty_templates"
+    empty_dir.mkdir()
+    with pytest.raises(TemplateLibraryError, match="copier.yml"):
+        bind_template_library(empty_dir)
+
+    # Binding an entire workspace root that owns a workspace registry must be refused.
+    whole_ws = isolated_env / "legacy_whole_workspace"
+    (whole_ws / REGISTRY).parent.mkdir(parents=True, exist_ok=True)
+    (whole_ws / REGISTRY).write_text('{"schema_version":"workspace-registry.v1","projects":[]}', encoding="utf-8")
+    (whole_ws / "plc-standard-project").mkdir()
+    (whole_ws / "plc-standard-project" / "copier.yml").write_text("_subdirectory: template\n", encoding="utf-8")
+    bad_cli = runner.invoke(cli, ["-w", str(workspace), "template", "library", "set", str(whole_ws)])
+    assert bad_cli.exit_code != 0 and "整座工作空间" in bad_cli.output
+
+    ext_lib = _build_legacy_style_template_library(isolated_env)
+    before_lib = {
+        p.relative_to(ext_lib): p.read_bytes()
+        for p in sorted(ext_lib.rglob("*"))
+        if p.is_file()
+    }
+
+    set_res = runner.invoke(cli, ["-w", str(workspace), "template", "library", "set", str(ext_lib)])
+    assert set_res.exit_code == 0, set_res.output
+    assert configured_template_library() == ext_lib.resolve()
+
+    show_res = runner.invoke(cli, ["-w", str(workspace), "template", "library", "show"])
+    assert show_res.exit_code == 0, show_res.output
+    assert "plc-standard-project" in show_res.output and "python-tool" in show_res.output
+
+    list_res = runner.invoke(cli, ["-w", str(workspace), "template", "list"])
+    assert list_res.exit_code == 0, list_res.output
+    assert "外部模板仓" in list_res.output and "plc-shared-library" in list_res.output
+
+    # 1. Legacy standard PLC project with Mitsubishi vendor & multi-station list
+    res_std = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(workspace),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--mode",
+            "standard-project",
+            "--plc-vendor",
+            "Mitsubishi",
+            "--station",
+            "Station1",
+            "--station",
+            "Station2",
+            "--auto-id",
+            "--name",
+            "BenchMachine",
+        ],
+    )
+    assert res_std.exit_code == 0, res_std.output
+    std_dir = workspace / "0100_PLC自动化" / f"DJ-{year}-001_BenchMachine"
+    assert std_dir.is_dir()
+    std_answers = yaml.safe_load((std_dir / ".copier-answers.yml").read_text(encoding="utf-8"))
+    assert std_answers["plc_vendor"] == "Mitsubishi"
+    assert std_answers["station_instances"] == ["Station1", "Station2"]
+    assert (
+        (std_dir / "02_PLC程序" / f"DJ-{year}-001_info.txt").read_text(encoding="utf-8").strip()
+        == "vendor=Mitsubishi stations=Station1,Station2"
+    )
+
+    # 2. Legacy PLC shared library
+    res_lib = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(workspace),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--mode",
+            "shared-library",
+            "--library-name",
+            "BenchLib",
+            "--auto-id",
+            "--name",
+            "CommonLib",
+        ],
+    )
+    assert res_lib.exit_code == 0, res_lib.output
+    assert (workspace / "0100_PLC自动化" / f"DJ-{year}-002_CommonLib" / "01_启动" / "BenchLib.txt").is_file()
+
+    # 3. Legacy PLC test suite
+    res_suite = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(workspace),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--mode",
+            "test-suite",
+            "--auto-id",
+            "--name",
+            "LibSuite",
+        ],
+    )
+    assert res_suite.exit_code == 0, res_suite.output
+    assert (workspace / "0100_PLC自动化" / f"DJ-{year}-003_LibSuite" / "01_启动" / "suite.txt").is_file()
+
+    # 4. Legacy Python tool lands inside workspace research directory
+    res_py = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "python", "--auto-id", "--name", "BenchPy"],
+    )
+    assert res_py.exit_code == 0, res_py.output
+    py_dir = (
+        workspace
+        / "01_Project自动化项目管理"
+        / "Python自动化项目总库"
+        / "02_在研项目"
+        / f"SW-{year}-001_BenchPy"
+    )
+    assert (py_dir / "pyproject.toml").is_file()
+    assert f'name = "sw-{year}-001"' in (py_dir / "pyproject.toml").read_text(encoding="utf-8")
+
+    # External template library stays byte-for-byte read-only.
+    after_lib = {
+        p.relative_to(ext_lib): p.read_bytes()
+        for p in sorted(ext_lib.rglob("*"))
+        if p.is_file()
+    }
+    assert after_lib == before_lib
+
+    # Clearing reverts to bundled starters only (vendor guard & missing specialist checks return).
+    clear_res = runner.invoke(cli, ["-w", str(workspace), "template", "library", "clear"])
+    assert clear_res.exit_code == 0, clear_res.output
+    assert configured_template_library() is None
+    blocked_vendor = runner.invoke(
+        cli,
+        [
+            "-w",
+            str(workspace),
+            "project",
+            "create",
+            "--stack",
+            "plc",
+            "--plc-vendor",
+            "Mitsubishi",
+            "--auto-id",
+            "--name",
+            "VendorBlocked",
+        ],
+    )
+    assert blocked_vendor.exit_code != 0 and "Mitsubishi" in blocked_vendor.output
+
+
+def test_bundled_starters_generate_valid_synthetic_python_and_plc_projects(
+    isolated_env: Path,
+) -> None:
+    clear_template_library()
+    workspace = isolated_env / "workspace"
+    workspace.mkdir()
+    _bind_synthetic_spec_vault(isolated_env)
+    year = datetime.date.today().year
+    runner = CliRunner()
+
+    py_res = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "python", "--auto-id", "--name", "StarterPy"],
+    )
+    assert py_res.exit_code == 0, py_res.output
+    py_dir = workspace / "0100_项目" / f"SW-{year}-001_StarterPy"
+    assert (py_dir / ".copier-answers.yml").is_file()
+    py_answers = yaml.safe_load((py_dir / ".copier-answers.yml").read_text(encoding="utf-8"))
+    assert py_answers["project_id"] == f"SW-{year}-001"
+    assert py_answers["business_line"] == "SW"
+
+    plc_res = runner.invoke(
+        cli,
+        ["-w", str(workspace), "project", "create", "--stack", "plc", "--auto-id", "--name", "StarterPlc"],
+    )
+    assert plc_res.exit_code == 0, plc_res.output
+    plc_dir = workspace / "0100_PLC自动化" / f"DJ-{year}-001_StarterPlc"
+    assert (plc_dir / ".copier-answers.yml").is_file()
+    plc_answers = yaml.safe_load((plc_dir / ".copier-answers.yml").read_text(encoding="utf-8"))
+    assert plc_answers["project_id"] == f"DJ-{year}-001"
+    assert plc_answers["business_line"] == "DJ"

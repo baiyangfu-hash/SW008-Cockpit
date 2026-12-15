@@ -35,9 +35,9 @@ from typing import Any, cast
 import yaml
 
 from auto_pm.application.core.constants import get_template_name
-from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
 from auto_pm.application.core.local_project_registration import local_children
-from auto_pm.application.core.personal_project import personal_project_mapping
+from auto_pm.application.core.paths import PROJECT_INIT_PATH, resolve_project_destination
+from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.project_scanner import ProjectIdentityError, ProjectScanner
 from auto_pm.domain.models import ProjectInfo, ProjectListItem, ProjectRecord
 from auto_pm.domain.models.project import VALID_BUSINESS_LINES, extract_business_line
@@ -299,8 +299,20 @@ class ProjectService:
         except Exception:
             projects = []
 
-        for p in projects:
-            pid = p.project_id if hasattr(p, "project_id") else str(p)
+        candidate_ids: list[str] = [
+            p.project_id if hasattr(p, "project_id") else str(p) for p in projects
+        ]
+        registry_path = Path(self.workspace_root) / REGISTRY
+        if registry_path.is_file():
+            try:
+                payload = json.loads(registry_path.read_text(encoding="utf-8"))
+                for entry in payload.get("projects", []):
+                    if isinstance(entry, dict) and isinstance(entry.get("project_id"), str):
+                        candidate_ids.append(entry["project_id"])
+            except Exception as e:
+                log.warning("读取工程登记表以防编号撞号失败: %s", e)
+
+        for pid in candidate_ids:
             if pid.startswith(prefix):
                 try:
                     seq = int(pid.split("-")[-1])

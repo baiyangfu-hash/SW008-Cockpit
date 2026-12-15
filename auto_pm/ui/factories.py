@@ -120,13 +120,13 @@ def make_template_service(workspace_root: str) -> Any | None:
     """
     try:
         from auto_pm.application.core.paths import installed_templates_dir
+        from auto_pm.application.core.template_library import resolve_template_dirs
         from auto_pm.application.core.template_service import TemplateService
 
-        templates_dir = installed_templates_dir()
-
-        if not templates_dir.is_dir():
+        dirs = resolve_template_dirs(installed_templates_dir())
+        if not any(d.is_dir() for d in dirs):
             return None
-        return TemplateService(templates_dir=str(templates_dir))
+        return TemplateService(templates_dir=str(dirs[0]), extra_dirs=dirs[1:])
     except Exception:  # noqa: BLE001
         return None
 

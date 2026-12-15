@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -27,38 +29,59 @@ class TemplateUpdateUnavailableError(RuntimeError):
 class TemplateService:
     """Copier 模板调度 Service"""
 
-    def __init__(self, templates_dir: str) -> None:
+    def __init__(
+        self,
+        templates_dir: str,
+        *,
+        extra_dirs: Sequence[str | Path] = (),
+    ) -> None:
         """初始化
 
         Args:
-            templates_dir: 模板根目录（含 plc-standard/ 等子目录）
+            templates_dir: 主模板根目录（含 plc-standard/ 等子目录）
+            extra_dirs: 额外回退模板目录（例如内置起步模板目录）
         """
         self.templates_dir = os.path.abspath(templates_dir)
+        ordered: list[str] = [self.templates_dir]
+        seen: set[str] = {os.path.normcase(os.path.realpath(self.templates_dir))}
+        for item in extra_dirs:
+            candidate = os.path.abspath(str(item))
+            key = os.path.normcase(os.path.realpath(candidate))
+            if key not in seen:
+                seen.add(key)
+                ordered.append(candidate)
+        self.search_dirs: tuple[str, ...] = tuple(ordered)
 
     # ── 模板列表 ──────────────────────────────────────────
+
+    def list_template_entries(self) -> list[tuple[str, str]]:
+        """按搜索目录优先级列出可用模板 ``(name, template_path)``。"""
+        found: dict[str, str] = {}
+        for directory in self.search_dirs:
+            if not os.path.isdir(directory):
+                continue
+            try:
+                entries = sorted(os.listdir(directory))
+            except OSError as e:
+                log.warning("扫描模板目录失败: %s (%s)", directory, e)
+                continue
+            for entry in entries:
+                if entry in found:
+                    continue
+                entry_path = os.path.join(directory, entry)
+                if os.path.isdir(entry_path) and os.path.isfile(
+                    os.path.join(entry_path, "copier.yml")
+                ):
+                    found[entry] = entry_path
+        return sorted(found.items(), key=lambda pair: pair[0])
 
     def list_templates(self) -> list[str]:
         """列出所有可用模板
 
         Returns:
-            模板名称列表（templates/ 下的子目录名，含 copier.yml 的）
+            模板名称列表（search_dirs 下的子目录名，含 copier.yml 的）
         """
-        if not os.path.isdir(self.templates_dir):
-            return []
-
-        templates: list[str] = []
-        try:
-            for entry in os.listdir(self.templates_dir):
-                entry_path = os.path.join(self.templates_dir, entry)
-                if os.path.isdir(entry_path) and os.path.isfile(
-                    os.path.join(entry_path, "copier.yml")
-                ):
-                    templates.append(entry)
-        except OSError as e:
-            log.warning("扫描模板目录失败: %s", e)
-
-        templates.sort()
-        return templates
+        return [name for name, _ in self.list_template_entries()]
 
     def get_template_path(self, template_name: str) -> str:
         """获取模板路径
@@ -72,12 +95,15 @@ class TemplateService:
         Raises:
             FileNotFoundError: 模板不存在
         """
-        template_path = os.path.join(self.templates_dir, template_name)
-        if not os.path.isdir(template_path) or not os.path.isfile(
-            os.path.join(template_path, "copier.yml")
-        ):
-            raise FileNotFoundError(f"模板不存在: {template_name} (路径: {template_path})")
-        return template_path
+        for directory in self.search_dirs:
+            template_path = os.path.join(directory, template_name)
+            if os.path.isdir(template_path) and os.path.isfile(
+                os.path.join(template_path, "copier.yml")
+            ):
+                return template_path
+        raise FileNotFoundError(
+            f"模板不存在: {template_name} (已搜索路径: {', '.join(self.search_dirs)})"
+        )
 
     # ── 项目初始化 ────────────────────────────────────────
 
@@ -199,9 +225,11 @@ class TemplateService:
         src = str(answers.get("_src_path") or "")
         if not src or "://" in src or src.startswith("git@"):
             return ""
-        own = os.path.join(self.templates_dir, os.path.basename(src.replace("\\", "/").rstrip("/")))
-        if os.path.isfile(os.path.join(own, "copier.yml")):
-            return own
+        name = os.path.basename(src.replace("\\", "/").rstrip("/"))
+        for directory in self.search_dirs:
+            own = os.path.join(directory, name)
+            if os.path.isfile(os.path.join(own, "copier.yml")):
+                return own
         return src if os.path.isfile(os.path.join(src, "copier.yml")) else ""
 
     def _update_blocker(self, answers: dict[str, Any]) -> str:
@@ -328,3 +356,11 @@ class TemplateService:
         except OSError:
             info["last_updated"] = ""
         return info
+
+
+def resolve_template_service(bundled_dir: str | Path | None = None) -> TemplateService:
+    """Build TemplateService prioritizing any configured external template library."""
+    from auto_pm.application.core.template_library import resolve_template_dirs
+
+    dirs = resolve_template_dirs(bundled_dir)
+    return TemplateService(str(dirs[0]), extra_dirs=dirs[1:])
