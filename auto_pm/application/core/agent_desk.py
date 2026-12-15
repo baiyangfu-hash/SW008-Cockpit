@@ -177,7 +177,7 @@ class AgentDeskService:
                 stack = context.subject.stack
                 if not isinstance(stack, str) or not stack.strip():
                     raise ValueError("项目技术栈缺失或无效")
-                role_id = execution_role_for_stack(stack).value
+                role_id = execution_role_for_stack(stack, business_type=context.subject.business_type).value
             except (WorkspaceContextError, ValueError) as error:
                 return {
                     "status": "unresolved",

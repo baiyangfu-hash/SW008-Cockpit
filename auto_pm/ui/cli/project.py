@@ -43,6 +43,7 @@ from auto_pm.application.core.paths import (
     resolve_project_destination,
 )
 from auto_pm.application.core.project_scanner import unfindable_project_folder
+from auto_pm.application.core.template_library import TemplateLibraryError
 from auto_pm.contracts.workspace_context import (
     KIND_LABELS,
     STATUS_LABELS,
@@ -60,7 +61,7 @@ from auto_pm.core.constants import (
     is_siemens_plc_vendor,
 )
 from auto_pm.core.project_service import ProjectService
-from auto_pm.core.template_service import TemplateService
+from auto_pm.core.template_service import resolve_template_service
 from auto_pm.domain.models.project import (
     VALID_BUSINESS_LINES,
     InvalidBusinessLineError,
@@ -417,7 +418,7 @@ def cmd_create(
 
     # 自动生成项目编号
     if auto_id:
-        bl = business_line or "SW"
+        bl = business_line or ("DJ" if stack == "plc" else "SW")
         try:
             svc = ProjectService(app_ctx.workspace_root)
             project_id = svc.generate_project_code(bl)
@@ -449,7 +450,11 @@ def cmd_create(
         project_type = default_project_types.get(mode, "single_machine")
 
     # 根据技术栈选择模板（M3-Iter7: 统一从 core.constants 读取；H-2: 支持 mode 参数）
-    tpl_svc = TemplateService(app_ctx.templates_dir)
+    try:
+        tpl_svc = resolve_template_service(app_ctx.templates_dir)
+    except TemplateLibraryError as error:
+        console.print(f"[red]错误: {error}[/red]")
+        ctx.exit(1)
     available_templates = tpl_svc.list_templates()
     template_name = get_template_name(
         stack,
@@ -1132,8 +1137,8 @@ def cmd_snapshot(
     """逐项核验 PM_SESSION 的 Spec Snapshot。默认只读，有未通过项返回 1。"""
     from pathlib import Path
 
-    from auto_pm.domain.plc.spec_snapshot import SnapshotResult, check_project_snapshot
     from auto_pm.application.core.pm_session_service import select_pm_session
+    from auto_pm.domain.plc.spec_snapshot import SnapshotResult, check_project_snapshot
 
     if dry_run and apply_update:
         raise click.UsageError("--dry-run 与 --apply 不能同时指定")

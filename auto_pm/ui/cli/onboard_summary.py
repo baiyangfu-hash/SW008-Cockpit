@@ -290,6 +290,7 @@ def render_onboard_text(report: dict[str, Any]) -> str:
             raise ValueError("工程身份或登记来源不明")
         lines.append(
             f"项目：{project['project_id']}（{project['name']}） · {source} · 技术栈 {project['stack']}"
+            + (f" · 业务类型 {project['business_type']}" if project.get("business_type") else "")
         )
 
         groups: dict[str, list[str]] = {status: [] for status in _CHECK_LABELS}

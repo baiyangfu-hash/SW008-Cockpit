@@ -1,0 +1,38 @@
+{
+  "schema_version": "role-pack.v1",
+  "id": "spec-governance",
+  "title": "规范治理专员",
+  "kind": "execution",
+  "legacy_names": [],
+  "required_specs": [],
+  "allowed_commands": [
+    "auto-pm agent desk orient",
+    "auto-pm agent desk claim",
+    "auto-pm agent desk submit",
+    "auto-pm role check",
+    "auto-pm spec vault show"
+  ],
+  "gates": [
+    "auto-pm role check"
+  ],
+  "receipt_fields": [
+    "project_id",
+    "request_id",
+    "run_id",
+    "business_type",
+    "scope_paths",
+    "spec_hashes",
+    "verification_summary"
+  ],
+  "owned_paths_patterns": [
+    "docs/**"
+  ],
+  "enforcement": {
+    "requires_owner_approval_before_execution": true,
+    "may_self_approve": false,
+    "isolated_worktree_required": true
+  },
+  "legacy": {
+    "retired": true
+  }
+}

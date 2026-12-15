@@ -1643,7 +1643,9 @@ def _agent_handoffs(resume: ContinuityResume) -> dict[str, dict[str, Any]]:
     for item in resume.planning_workflow:
         if item.next_action != "PREPARE_SCOPE":
             continue
-        missing_domain = not item.filing_bound and not PmIntakeService.domain_for_stack(context.subject.stack)
+        missing_domain = not item.filing_bound and not PmIntakeService.domain_for_stack(
+            context.subject.stack, business_type=context.subject.business_type
+        )
         missing_kind = not (item.filing_bound or item.saved_kind)
         required = []
         conditional = []
@@ -1727,10 +1729,10 @@ def _echo_resume_text(payload: ContinuityResume) -> None:
         click.echo(f"出口: {hint}")
     for warning in payload.hold_warnings:
         click.echo(f"🔴 {warning}")
-    for item in payload.residue:
+    for residue in payload.residue:
         click.echo(
-            f"⚠ 陈年残留（不算冲突，但没人收口）: {item.work_id} [{item.work_state}]，"
-            f"最后一个 Run {item.last_run_id} [{item.last_run_state}] 在 {item.last_run_ended_at} 结束，"
+            f"⚠ 陈年残留（不算冲突，但没人收口）: {residue.work_id} [{residue.work_state}]，"
+            f"最后一个 Run {residue.last_run_id} [{residue.last_run_state}] 在 {residue.last_run_ended_at} 结束，"
             "之后没有动静；由用户决定取消（D-109）"
         )
     if payload.run is not None and payload.run.state.value == "RUNNING":

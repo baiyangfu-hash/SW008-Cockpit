@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import TypedDict
 
+from auto_pm.contracts.business_type import get_business_type
 from auto_pm.domain.spec.core.vault import (
     SpecDocumentError,
     SpecVault,
@@ -34,9 +35,14 @@ class SpecificationReport(TypedDict):
     missing: list[str]
 
 
-def scope_spec_domains(stack: str) -> frozenset[str]:
+def scope_spec_domains(stack: str, *, business_type: str = "") -> frozenset[str]:
     value = stack.lower()
-    return frozenset({value}) if value in {"python", "plc"} else frozenset({"python", "plc"})
+    if value in {"python", "plc"}:
+        return frozenset({value})
+    controlled = get_business_type(business_type)
+    if controlled is not None:
+        return controlled.spec_domains
+    return frozenset({"python", "plc"})
 
 
 def inspect_project_specifications(

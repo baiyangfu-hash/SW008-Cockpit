@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.project_scanner import ProjectScanner
-from auto_pm.application.core.studio_state_service import StudioStateError, require_owner_session
+from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
 )
+from auto_pm.contracts.business_type import get_business_type
 from auto_pm.contracts.intake import (
     DEFAULT_IMPACT_SCOPE,
     OPEN_INTAKE_STATUSES,
@@ -50,6 +52,7 @@ from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.intake_store import IntakeStore
 from auto_pm.infrastructure.personal_planning import personal_project_cabinet
 from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.infrastructure.studio_journal import StudioStateError
 
 _STACK_DOMAINS = {"plc": "PLC", "python": "SCPT"}
 
@@ -132,11 +135,15 @@ class PmIntakeService:
             self._project(project_id)
 
     @staticmethod
-    def domain_for_stack(stack: str) -> str | None:
-        return _STACK_DOMAINS.get(stack.lower())
+    def domain_for_stack(stack: str, *, business_type: str = "") -> str | None:
+        direct = _STACK_DOMAINS.get(stack.lower())
+        if direct is not None:
+            return direct
+        controlled = get_business_type(business_type)
+        return controlled.change_domain if controlled is not None else None
 
     def resolve_domain(self, project_id: str, explicit: str = "") -> str:
-        """Return the technical domain: the explicit one, else the one the project stack implies."""
+        """Prefer an explicit domain, otherwise use the stack or registered business type."""
 
         subject, _ = self._project(project_id)
         if explicit:
@@ -146,7 +153,7 @@ class PmIntakeService:
                 raise PmIntakeError(str(error)) from error
             return explicit
         stack = subject.stack
-        domain = self.domain_for_stack(stack)
+        domain = self.domain_for_stack(stack, business_type=subject.business_type)
         if domain is None:
             raise PlanningDomainRequiredError(
                 f"无法从项目技术栈推断技术领域（栈: {stack}），请显式给出 --domain"
@@ -462,7 +469,7 @@ class PmIntakeService:
             raise PmIntakeError(f"登记工程内没有相符的变更单: {number}")
 
     def _require_commit(self, name: str, project: Path) -> None:
-        def git(*args: str):
+        def git(*args: str) -> subprocess.CompletedProcess[str]:
             return run_git_bounded_text(
                 ["git", "-C", str(project), *args], default_timeout=30.0, error_cls=PmIntakeError,
                 where=project, env=clean_git_environment(), capture_output=True, check=False,

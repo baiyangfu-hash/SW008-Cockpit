@@ -37,6 +37,7 @@ from auto_pm.change.constants import (
     STATUS_LABELS,
     URGENCY_LEVELS,
 )
+from auto_pm.change.file_locator import AmbiguousChangeNumberError
 from auto_pm.change.track_classifier import ChangeTrack, ChangeTrackClassifier
 from auto_pm.infrastructure.personal_planning import change_ledger_directory
 from auto_pm.infrastructure.personal_workspace import personal_state_root
@@ -402,7 +403,11 @@ def _print_track(cr: ChangeRequest, listed: list[str], workspace: str | Path) ->
 def cmd_show(ctx: click.Context, change_number: str, pid: str | None) -> None:
     """查看变更单详情"""
     svc = _changes(ctx)
-    cr = svc.get_change_request(change_number, project_id=pid)
+    try:
+        cr = svc.get_change_request(change_number, project_id=pid)
+    except AmbiguousChangeNumberError as e:
+        console.print(f"[red]错误: {e}[/red]")
+        ctx.exit(1)
 
     if cr is None:
         console.print(f"[red]错误: 变更单不存在: {change_number}[/red]")

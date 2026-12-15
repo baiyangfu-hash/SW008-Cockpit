@@ -25,7 +25,7 @@ from auto_pm.app_context import AppContext
 from auto_pm.application.core.paths import PYTHON_REQUIRED_DIRS
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.python_service import derive_package_name
-from auto_pm.application.core.template_service import TemplateService
+from auto_pm.application.core.template_service import resolve_template_service
 from auto_pm.infrastructure.user_name import current_user_name
 from auto_pm.ui.cli.runtime_identity_guard import warn_runtime_identity
 
@@ -100,7 +100,7 @@ def cmd_init(
         return
 
     # 调用 Copier 模板
-    tpl_svc = TemplateService(app_ctx.templates_dir)
+    tpl_svc = resolve_template_service(app_ctx.templates_dir)
     data: dict[str, Any] = {
         "project_id": project_id,
         "project_name": project_name,

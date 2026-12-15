@@ -24,11 +24,13 @@ V0.2.1-P1-6：find_change_file/scan_all_change_files 改为递归识别项目目
 from __future__ import annotations
 
 import datetime
+import json
 import logging
 import os
 import re
+from collections import Counter
+from pathlib import Path
 
-from auto_pm.change.parser import ChgParser
 from auto_pm.change.path_resolver import (
     extract_domain_from_change_number,
     find_ledger_file,
@@ -36,14 +38,69 @@ from auto_pm.change.path_resolver import (
     scan_change_files,
 )
 from auto_pm.core.paths import CHANGE_REQUESTS_PATH
-from auto_pm.models import ChangeSummary
+from auto_pm.domain.change.document_contract import heading_pattern
+from auto_pm.domain.change.parser import ChgParser
+from auto_pm.domain.models import ChangeRequest, ChangeSummary
 from auto_pm.utils.file_utils import read_file
 
 log = logging.getLogger(__name__)
 
 
 class AmbiguousChangeNumberError(ValueError):
-    """同一变更单号在多个项目里都有，且调用方没有用 --pid 指定项目（TD-SW008-176）。"""
+    """项目、变更编号或来源不唯一，无法确认目标单据。"""
+
+
+def verified_change_status(change: ChangeRequest) -> str:
+    """Require explicit identity, then return the review status (empty if unverified)."""
+    raw = read_file(change.file_path)
+    parser = ChgParser()
+    section = change.sections.get("3", "")
+    headings = [line.lstrip() for line in raw.splitlines() if line.lstrip().startswith("#")]
+
+    def unique(number: str, level: int) -> bool:
+        pattern = heading_pattern(number, levels=(level,))
+        return sum(bool(re.match(pattern, line)) for line in headings) == 1
+
+    if not section or not unique("3", 2) or parser._split_sections(raw).get("3") != section:
+        raise AmbiguousChangeNumberError("变更基本信息章节缺失、重复或已改变，未核验。")
+    if not unique("3.0", 3):
+        raise AmbiguousChangeNumberError("编号与项目章节缺失或有歧义，未核验。")
+
+    # A field anywhere else in §3 cannot substitute for, or contradict, the required row.
+    fields: dict[str, list[str]] = {"项目编号": [], "变更编号": [], "变更状态": []}
+    part = ""
+    for line in section.splitlines():
+        line = line.strip()
+        if line.startswith("#"):
+            if not line.startswith("###"):
+                break
+            part = next(
+                (key for key in ("3.0", "3.4") if re.match(heading_pattern(key, levels=(3,)) + r"(?!\.\d)", line)),
+                "",
+            )
+        if not line.startswith("|"):
+            continue
+        cells = line[1:].removesuffix("|").split("|")
+        label = cells[0].replace("**", "").strip()
+        if label not in fields:
+            continue
+        # Keep invalid and misplaced rows in the count, including empty duplicates.
+        value = ""
+        if len(cells) == 2:
+            if label == "变更状态" and part == "3.4":
+                value = parser._read_explicit_status(line)
+            elif label != "变更状态" and part == "3.0":
+                value = parser._parse_table(line).get(label, "")
+        fields[label].append(value)
+    # Do not accept an additional identity declaration elsewhere in the document.
+    for label in ("项目编号", "变更编号"):
+        if len(re.findall(rf"^[ \t]*\|[ \t]*(?:\*\*)?{label}(?:\*\*)?[ \t]*\|", raw, re.MULTILINE)) != 1:
+            raise AmbiguousChangeNumberError("项目编号或变更编号必须唯一，未核验。")
+    if fields["项目编号"] != [change.project_id] or fields["变更编号"] != [change.change_number]:
+        raise AmbiguousChangeNumberError("项目编号或变更编号缺失、位置不符或有歧义，未核验。")
+    if not unique("3.4", 3) or fields["变更状态"] != [change.status]:
+        return ""
+    return fields["变更状态"][0]
 
 
 class ChangeFileLocator:
@@ -291,7 +348,9 @@ class ChangeFileLocator:
             if not project_path:
                 log.warning("查找变更单: project_id=%s 未定位到项目目录", project_id)
                 return None
-            result = self._find_change_in_project(project_path, change_number, domain)
+            result = self._find_change_in_project(
+                project_path, change_number, domain, require_unique=require_unique
+            )
             if not result:
                 log.debug(
                     "查找变更单: project_id=%s 的项目目录内没有变更单 %s", project_id, change_number
@@ -314,19 +373,152 @@ class ChangeFileLocator:
         )
 
     def _find_change_in_project(
-        self, project_path: str, change_number: str, domain: str
+        self,
+        project_path: str,
+        change_number: str,
+        domain: str,
+        *,
+        require_unique: bool = False,
     ) -> str | None:
         """在指定项目目录内按 PLC/Python 两套路径约定搜索变更单文件
 
         TD-A04 修复新增：提供 project_id 时走此方法，避免递归全工作空间。
+        WBS-12：当 require_unique=True 且同项目内多套目录布局都命中同一编号时拒绝，避免静默择一。
         """
+        matches: list[str] = []
+        seen: set[str] = set()
         for rel_path in self.CHANGE_FILE_SEARCH_PATHS:
             candidate = os.path.join(
                 project_path, rel_path, f"CHG-{domain}", f"{change_number}.md"
             )
             if os.path.isfile(candidate):
-                return candidate
+                key = os.path.normcase(os.path.realpath(candidate))
+                if key not in seen:
+                    seen.add(key)
+                    matches.append(candidate)
+        if require_unique and len(matches) > 1:
+            listed = "；".join(matches)
+            raise AmbiguousChangeNumberError(
+                f"变更单号 {change_number} 在同一项目的 {len(matches)} 处目录布局中均存在，"
+                f"请先核对重复文件。候选: {listed}"
+            )
+        return matches[0] if matches else None
+
+    def read_owned_file(
+        self, file_path: str, change_number: str, project_id: str | None,
+    ) -> ChangeRequest:
+        """Cross-check explicit document identity against the requested key and the cabinet."""
+        try:
+            parsed: ChangeRequest = self._parser.parse(file_path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 无法解析以核实工程归属，已拒绝操作: {file_path}"
+            ) from exc
+
+        if not parsed.file_path:
+            raise AmbiguousChangeNumberError("无法读取变更单，归属未核实。")
+        if parsed.change_number != change_number or Path(file_path).stem != change_number:
+            raise AmbiguousChangeNumberError("变更单文件名、请求与正文中的变更编号不一致，已拒绝操作。")
+        verified_change_status(parsed)
+        file_pid = parsed.project_id
+        dir_pid = self.resolve_project_id_for_path(file_path)
+
+        if dir_pid is None:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 的所在工程目录归属未核实，已拒绝操作: {file_path}"
+            )
+        if file_pid in {"", "待补充", "待填写", "-", "—"}:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 文件缺少有效项目编号，归属未核实，已拒绝操作: {file_path}"
+            )
+        if dir_pid != file_pid:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 文件声明的项目编号（{file_pid}）与所在工程归属（{dir_pid}）不一致，已拒绝操作。"
+            )
+        if project_id and dir_pid != project_id:
+            raise AmbiguousChangeNumberError(
+                f"变更单 {change_number} 定位结果（{dir_pid}）与指定项目（{project_id}）不一致，已拒绝操作。"
+            )
+        return parsed
+
+    def verified_summaries(self, folder: str, project_id: str | None = None) -> list[ChangeSummary]:
+        """Only list unambiguous documents in this cabinet, without trusting inferred fields."""
+        paths = scan_change_files(folder)
+        counts = Counter(Path(path).stem for path in paths)
+        summaries: list[ChangeSummary] = []
+        for path in paths:
+            number = Path(path).stem
+            try:
+                if counts[number] != 1:
+                    raise AmbiguousChangeNumberError("工程内变更编号重复")
+                change = self.read_owned_file(path, number, project_id)
+                summaries.append(self._parser.to_summary(change))
+            except (OSError, ValueError) as exc:
+                log.warning("变更单 %s 归属未核实，未列入已核实列表：%s", number, exc)
+        return summaries
+
+    def resolve_project_id_for_path(self, file_path: str) -> str | None:
+        """解析变更单文件路径所属且经核实的项目编号；无法核实时返回 None。"""
+        try:
+            root = Path(self.workspace_root).resolve()
+            current = Path(file_path).resolve().parent
+        except OSError:
+            return None
+
+        while current == root or root in current.parents:
+            if self._is_project_dir(str(current)):
+                return self._project_id_from_dir(current)
+            if current == root:
+                break
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
         return None
+
+    @staticmethod
+    def _project_id_from_dir(project_dir: Path) -> str | None:
+        answers_path = project_dir / ".copier-answers.yml"
+        if answers_path.is_file():
+            try:
+                import yaml
+
+                with open(answers_path, encoding="utf-8") as handle:
+                    answers = yaml.safe_load(handle) or {}
+                if isinstance(answers, dict):
+                    raw = answers.get("project_id")
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
+            except (OSError, ValueError):
+                pass
+
+        try:
+            session_ids = sorted(
+                entry[len("PM_SESSION_") : -len(".md")].strip()
+                for entry in os.listdir(project_dir)
+                if entry.startswith("PM_SESSION_") and entry.endswith(".md")
+            )
+            non_empty = [pid for pid in session_ids if pid]
+            if len(non_empty) == 1:
+                return non_empty[0]
+            if len(non_empty) > 1:
+                return None
+        except OSError:
+            pass
+
+        plc_path = project_dir / ".plc.json"
+        if plc_path.is_file():
+            try:
+                plc_data = json.loads(plc_path.read_text(encoding="utf-8"))
+                if isinstance(plc_data, dict):
+                    raw = plc_data.get("project_id")
+                    if isinstance(raw, str) and raw.strip():
+                        return raw.strip()
+            except (OSError, UnicodeDecodeError, ValueError):
+                pass
+
+        match = re.match(r"^([A-Z][A-Z0-9]*-\d{4}-\d{3,})(?:_|$)", project_dir.name)
+        return match.group(1) if match else None
 
     def _is_project_dir(self, dir_path: str) -> bool:
         """判断目录是否为项目目录（与 ProjectScanner 标志对齐）
@@ -365,7 +557,9 @@ class ChangeFileLocator:
         except OSError:
             return
         if self._is_project_dir(current_dir):
-            found = self._find_change_in_project(current_dir, change_number, domain)
+            found = self._find_change_in_project(
+                current_dir, change_number, domain, require_unique=True
+            )
             if found:
                 matches.append(found)
             return
@@ -471,12 +665,7 @@ class ChangeFileLocator:
 
         # 若是项目目录，扫描其变更单文件
         if self._is_project_dir(current_dir):
-            for cf in scan_change_files(current_dir):
-                try:
-                    cr = self._parser.parse(cf)
-                    summaries.append(self._parser.to_summary(cr))
-                except Exception as e:
-                    log.warning("解析变更单文件失败，跳过: %s: %s", cf, e)
+            summaries.extend(self.verified_summaries(current_dir))
             # 项目目录内不再递归
             return
 

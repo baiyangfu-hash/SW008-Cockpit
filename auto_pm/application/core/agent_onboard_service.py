@@ -516,7 +516,9 @@ class AgentOnboardService:
             validated_scopes.append(cleaned)
 
         needs_clarification = bool(questions)
-        specifications = inspect_project_specifications(self._control_root, scope_spec_domains(context.subject.stack))
+        specifications = inspect_project_specifications(
+            self._control_root, scope_spec_domains(context.subject.stack, business_type=context.subject.business_type)
+        )
         ready_to_draft = not needs_clarification and specifications["verification"] == "verified"
         if needs_clarification:
             stage, next_action = "clarification_required", "ASK_CLARIFYING_QUESTIONS"
@@ -820,11 +822,13 @@ class AgentOnboardService:
         self,
         *,
         stack: str,
+        business_type: str = "",
         conflicts: Sequence[str],
         orders: dict[str, Any],
     ) -> tuple[str, str, dict[str, Any], str]:
         """Select lifecycle stage, conservative next_action, and stage+assignment role guidance."""
         role_service = RolePackService(workspace_root=self._control_root, allow_bundled=True)
+        business_role_id = execution_role_for_stack(stack, business_type=business_type).value if business_type else ""
         stack_role_id = ""
         if stack and stack != "unknown":
             try:
@@ -868,6 +872,9 @@ class AgentOnboardService:
             if orders["confirmed_intent_role"]:
                 chosen_role = str(orders["confirmed_intent_role"])
                 basis = "confirmed_execution_intent"
+            elif business_role_id:
+                chosen_role = business_role_id
+                basis = "active_mission_business_type"
             elif stack_role_id:
                 chosen_role = stack_role_id
                 basis = "active_mission_stack_fallback"
@@ -903,6 +910,8 @@ class AgentOnboardService:
         role_info = role_service.describe_role(chosen_role)
         role_info["selection_basis"] = basis
         role_info["stage"] = stage
+        if business_role_id:
+            role_info["business_execution_role"] = business_role_id
         role_info["stack_execution_role"] = stack_role_id or "unresolved"
         return stage, next_action, role_info, stack_role_id
 
@@ -1072,7 +1081,9 @@ class AgentOnboardService:
                 or "尚未配置审批人口令；普通文件夹可先只读体检与草稿，进入受管审批与派工前建议登记审批人口令。",
             )
 
-        specifications = inspect_project_specifications(self._control_root, scope_spec_domains(context.subject.stack))
+        specifications = inspect_project_specifications(
+            self._control_root, scope_spec_domains(context.subject.stack, business_type=context.subject.business_type)
+        )
         handoff_specs = inspect_project_specifications(self._control_root, frozenset({"handoff"}), required=False)
         spec_check: CheckStatus = "unchecked"
         if specifications["verification"] == "verified":
@@ -1092,6 +1103,7 @@ class AgentOnboardService:
         docs = _discover_project_docs(project_root, self._control_root)
         stage, next_action, role_info, _stack_role = self._resolve_stage_and_role(
             stack=context.subject.stack,
+            business_type=context.subject.business_type,
             conflicts=conflicts,
             orders=orders,
         )
@@ -1172,6 +1184,7 @@ class AgentOnboardService:
                 "project_id": context.subject_project_id,
                 "name": context.subject.name,
                 "stack": context.subject.stack,
+                **({"business_type": context.subject.business_type} if context.subject.business_type else {}),
                 "source": context.subject.source,
                 "relative_root": context.subject.path,
                 "project_root": str(project_root),

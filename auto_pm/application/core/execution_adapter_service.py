@@ -114,6 +114,10 @@ class ExecutionAdapterRegistry:
             raise ExecutionDispatchError(f"未登记的执行适配器: {adapter}") from error
 
 
+def _studio_workspace_root(service: ExecutionDispatchService) -> Path:
+    return service._root
+
+
 class ExecutionDispatchService:
     """Bind a Mission, Work, Git baseline, and local adapter into one recoverable Run."""
 
@@ -147,7 +151,7 @@ class ExecutionDispatchService:
         except ExecutionMicrotaskError as error:
             raise ExecutionDispatchError(str(error)) from error
 
-    @studio_action(lambda self: self._root, ExecutionDispatchError)
+    @studio_action(_studio_workspace_root, ExecutionDispatchError)
     def prepare(
         self,
         *,
@@ -207,7 +211,7 @@ class ExecutionDispatchService:
             if routing.required_worktree_mode is not WorktreeMode.ISOLATED:
                 raise ExecutionDispatchError("批准式执行必须绑定 ISOLATED worktree")
             force_isolation = True
-        role = execution_role_for_stack(stack or self._project_stack(mission.subject_project_id))
+        role = execution_role_for_stack(stack) if stack else self._project_role(mission.subject_project_id)
         request_sha256 = self._request_fingerprint(
             {
                 "mission": mission.model_dump(mode="python"),
@@ -473,7 +477,7 @@ class ExecutionDispatchService:
         if now < authority.valid_from or now > authority.expires_at:
             raise ExecutionDispatchError("AuthorityEnvelope 不在有效期内")
 
-    def _project_stack(self, project_id: str) -> str:
+    def _project_role(self, project_id: str) -> ExecutionRole:
         try:
             context = WorkspaceContextService(str(self._root)).resolve(
                 project_id=project_id, start_path=self._root
@@ -483,7 +487,7 @@ class ExecutionDispatchService:
         stack = context.subject.stack
         if not isinstance(stack, str) or not stack.strip():
             raise ExecutionDispatchError("项目技术栈缺失或无效")
-        return stack
+        return execution_role_for_stack(stack, business_type=context.subject.business_type)
 
     def _utc_now(self) -> datetime:
         value = self._now()

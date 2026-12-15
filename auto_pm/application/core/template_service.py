@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -27,38 +29,81 @@ class TemplateUpdateUnavailableError(RuntimeError):
 class TemplateService:
     """Copier 模板调度 Service"""
 
-    def __init__(self, templates_dir: str) -> None:
+    def __init__(
+        self,
+        templates_dir: str,
+        *,
+        extra_dirs: Sequence[str | Path] = (),
+    ) -> None:
         """初始化
 
         Args:
-            templates_dir: 模板根目录（含 plc-standard/ 等子目录）
+            templates_dir: 主模板根目录（含 plc-standard/ 等子目录）
+            extra_dirs: 额外回退模板目录（例如内置起步模板目录）
         """
         self.templates_dir = os.path.abspath(templates_dir)
+        ordered: list[str] = [self.templates_dir]
+        seen: set[str] = {os.path.normcase(os.path.realpath(self.templates_dir))}
+        for item in extra_dirs:
+            candidate = os.path.abspath(str(item))
+            key = os.path.normcase(os.path.realpath(candidate))
+            if key not in seen:
+                seen.add(key)
+                ordered.append(candidate)
+        self.search_dirs: tuple[str, ...] = tuple(ordered)
 
     # ── 模板列表 ──────────────────────────────────────────
+
+    @staticmethod
+    def _valid_template_dir(directory: str, name: str) -> str | None:
+        """校验模板目录及 copier.yml 均非符号链接且解析后仍位于该模板库目录内。"""
+        if not name or name in (".", "..") or "/" in name or "\\" in name:
+            return None
+        entry_path = os.path.join(directory, name)
+        manifest = os.path.join(entry_path, "copier.yml")
+        if (
+            os.path.islink(entry_path)
+            or not os.path.isdir(entry_path)
+            or os.path.islink(manifest)
+            or not os.path.isfile(manifest)
+        ):
+            return None
+        try:
+            root_resolved = Path(directory).resolve()
+            entry_resolved = Path(entry_path).resolve()
+            manifest_resolved = Path(manifest).resolve()
+            entry_resolved.relative_to(root_resolved)
+            manifest_resolved.relative_to(entry_resolved)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return entry_path
+
+    def list_template_entries(self) -> list[tuple[str, str]]:
+        """按搜索目录优先级列出可用模板 ``(name, template_path)``。"""
+        found: dict[str, str] = {}
+        for directory in self.search_dirs:
+            if not os.path.isdir(directory):
+                continue
+            try:
+                entries = sorted(os.listdir(directory))
+            except OSError as e:
+                log.warning("扫描模板目录失败: %s (%s)", directory, e)
+                continue
+            for entry in entries:
+                if entry in found:
+                    continue
+                entry_path = self._valid_template_dir(directory, entry)
+                if entry_path is not None:
+                    found[entry] = entry_path
+        return sorted(found.items(), key=lambda pair: pair[0])
 
     def list_templates(self) -> list[str]:
         """列出所有可用模板
 
         Returns:
-            模板名称列表（templates/ 下的子目录名，含 copier.yml 的）
+            模板名称列表（search_dirs 下的子目录名，含 copier.yml 的）
         """
-        if not os.path.isdir(self.templates_dir):
-            return []
-
-        templates: list[str] = []
-        try:
-            for entry in os.listdir(self.templates_dir):
-                entry_path = os.path.join(self.templates_dir, entry)
-                if os.path.isdir(entry_path) and os.path.isfile(
-                    os.path.join(entry_path, "copier.yml")
-                ):
-                    templates.append(entry)
-        except OSError as e:
-            log.warning("扫描模板目录失败: %s", e)
-
-        templates.sort()
-        return templates
+        return [name for name, _ in self.list_template_entries()]
 
     def get_template_path(self, template_name: str) -> str:
         """获取模板路径
@@ -72,12 +117,13 @@ class TemplateService:
         Raises:
             FileNotFoundError: 模板不存在
         """
-        template_path = os.path.join(self.templates_dir, template_name)
-        if not os.path.isdir(template_path) or not os.path.isfile(
-            os.path.join(template_path, "copier.yml")
-        ):
-            raise FileNotFoundError(f"模板不存在: {template_name} (路径: {template_path})")
-        return template_path
+        for directory in self.search_dirs:
+            template_path = self._valid_template_dir(directory, template_name)
+            if template_path is not None:
+                return template_path
+        raise FileNotFoundError(
+            f"模板不存在: {template_name} (已搜索路径: {', '.join(self.search_dirs)})"
+        )
 
     # ── 项目初始化 ────────────────────────────────────────
 
@@ -182,6 +228,9 @@ class TemplateService:
         # 所以把答案文件里记着的全部读回来显式传（TD-SW008-525/D-260 只读回了工位清单；TD-SW008-608/D-343 补全）。
         data = self._kept_answers(answers)
 
+        # Copier rereads the project's answers, not the template library preference.
+        if self._read_answers(project_path) != answers:
+            raise TemplateUpdateUnavailableError("模板更新前原答案已变动，已停止更新。")
         copier.run_update(
             dst_path=project_path,
             data=data,
@@ -194,15 +243,14 @@ class TemplateService:
         return {"project_path": project_path, "updated": True}
 
     def _template_dir(self, answers: dict[str, Any]) -> str:
-        """答案文件记的模板在本机哪里：驾驶舱自带的同名模板优先，否则按记下的路径原样认；找不到返回空串。"""
-
-        src = str(answers.get("_src_path") or "")
-        if not src or "://" in src or src.startswith("git@"):
+        """更新只认原记录中的本地绝对路径，不使用新建项目的同名模板搜索。"""
+        src = answers.get("_src_path")
+        if not isinstance(src, str) or not os.path.isabs(src):
             return ""
-        own = os.path.join(self.templates_dir, os.path.basename(src.replace("\\", "/").rstrip("/")))
-        if os.path.isfile(os.path.join(own, "copier.yml")):
-            return own
-        return src if os.path.isfile(os.path.join(src, "copier.yml")) else ""
+        path = Path(src)
+        if not path.name or ".." in path.parts:
+            return ""
+        return self._valid_template_dir(str(path.parent), path.name) or ""
 
     def _update_blocker(self, answers: dict[str, Any]) -> str:
         """copier 增量更新跑不起来的原因（中文）；跑得起来返回空串（D-376，TD-SW008-641）。
@@ -211,23 +259,37 @@ class TemplateService:
         这里先查清楚再说真话，不让 copier 抛英文报错；只读，不写任何文件。
         """
 
-        src = str(answers.get("_src_path") or "")
-        if not src or not answers.get("_commit"):
+        src = answers.get("_src_path")
+        revision = answers.get("_commit")
+        if not src or not isinstance(revision, str) or not revision.strip():
             return (
                 "这个项目的 .copier-answers.yml 没记模板来源和版本（_src_path、_commit），"
                 "copier 不知道从哪个版本的模板增量更新，模板更新做不了；项目文件一个没动（D-376）"
             )
-        if "://" in src or src.startswith("git@"):
-            return ""  # 远程 Git 模板：交给 copier 自己取
         template = self._template_dir(answers)
         if not template:
-            return f"答案文件记的模板 {src} 在本机找不到，模板更新做不了；项目文件一个没动（D-376）"
+            return "未能核实答案文件记录的本地原模板，已停止更新，项目文件未改动。"
         if not self._is_git_repo_root(template):
             return (
                 f"模板目录 {template} 不是独立的 Git 仓库，copier 只能从 Git 仓库里的模板做增量更新；"
                 "驾驶舱自带的模板都放在工作区仓库里面，所以现在模板更新做不了；项目文件一个没动（D-376）"
             )
+        if not self._has_revision(template, revision):
+            return "原模板仓库无法核实记录的版本，已停止更新，项目文件未改动。"
         return ""
+
+    @staticmethod
+    def _has_revision(template: str, revision: str) -> bool:
+        import subprocess
+
+        try:
+            result = subprocess.run(
+                ["git", "-C", template, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+                capture_output=True, check=False, timeout=30, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
+        return result.returncode == 0
 
     @staticmethod
     def _is_git_repo_root(path: str) -> bool:
@@ -256,22 +318,21 @@ class TemplateService:
         """答案文件里记着的、模板里是 `when: false` 的题：原样读回来交给 copier（TD-SW008-608，D-343）。
 
         记成空（None）、空列表的不传，让模板默认值照旧；`type: str`（或没写 type）的题按字符串传，
-        免得型号 1500 这类答案被 YAML 读成数字。模板读不出就一项都不传。
+        免得型号 1500 这类答案被 YAML 读成数字。原模板读不出时停止更新，避免用默认值替换旧答案。
         """
 
         import yaml
 
         template = self._template_dir(answers)
         if not template:
-            return {}
+            raise TemplateUpdateUnavailableError("未能核实原模板，已停止更新。")
         try:
             with open(os.path.join(template, "copier.yml"), encoding="utf-8") as f:
                 questions = yaml.safe_load(f)
-        except (OSError, yaml.YAMLError) as e:
-            log.warning("读取模板 copier.yml 失败: %s: %s", template, e)
-            return {}
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
+            raise TemplateUpdateUnavailableError("无法读取原模板配置，已停止更新。") from e
         if not isinstance(questions, dict):
-            return {}
+            raise TemplateUpdateUnavailableError("原模板配置无效，已停止更新。")
         data: dict[str, Any] = {}
         for key, spec in questions.items():
             if key.startswith("_") or not isinstance(spec, dict) or spec.get("when") is not False:
@@ -294,7 +355,7 @@ class TemplateService:
         try:
             with open(answers_path, encoding="utf-8") as f:
                 answers = yaml.safe_load(f)
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
             log.warning("读取 .copier-answers.yml 失败: %s: %s", project_path, e)
             return {}
         return answers if isinstance(answers, dict) else {}
@@ -312,7 +373,7 @@ class TemplateService:
         try:
             with open(answers_path, encoding="utf-8") as f:
                 answers = yaml.safe_load(f) or {}
-        except (OSError, yaml.YAMLError) as e:
+        except (OSError, UnicodeError, yaml.YAMLError) as e:
             log.warning("读取 .copier-answers.yml 失败: %s: %s", project_path, e)
             return info
 
@@ -328,3 +389,11 @@ class TemplateService:
         except OSError:
             info["last_updated"] = ""
         return info
+
+
+def resolve_template_service(bundled_dir: str | Path | None = None) -> TemplateService:
+    """Build TemplateService prioritizing any configured external template library."""
+    from auto_pm.application.core.template_library import resolve_template_dirs
+
+    dirs = resolve_template_dirs(bundled_dir)
+    return TemplateService(str(dirs[0]), extra_dirs=dirs[1:])
