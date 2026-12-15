@@ -454,7 +454,8 @@ class AgentOnboardService:
             "1. 获取正式报告时，仅将末行参数数组最后的 --json 换成 --report，保留项目、身份和其余参数。"
             "直接交付驾驶舱输出的 Markdown 正文，不改写。模型解读另列，不改变事实或授权。"
             "机器读取保留 --json。仅读取此项目的体检结果与列出的文档，停下等我提需求；\n"
-            "2. 我提出需求后、起草待批范围卡前，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
+            "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。"
+            "凡涉及新增/修改文件或起草待批范围卡的变更需求，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
             + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
             "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
@@ -499,16 +500,31 @@ class AgentOnboardService:
         )
         questions = list(assessment["questions"])
         validated_scopes: list[str] = []
+        scope_path_errors = False
         for raw_scope in scope_paths:
             cleaned = raw_scope.strip().replace("\\", "/")
             if not cleaned:
                 continue
             scope_p = Path(cleaned)
             if scope_p.is_absolute() or ".." in scope_p.parts:
+                scope_path_errors = True
                 questions.append(f"拟修改范围路径越界或为绝对路径（“{cleaned}”），请改用本项目内的相对路径。")
+                continue
+            parts_lower = {part.lower() for part in scope_p.parts}
+            if ".git" in parts_lower:
+                scope_path_errors = True
+                questions.append(
+                    f"拟修改路径“{cleaned}”属于 Git 仓库元数据，不能作为 Agent 施工范围。"
+                    "若工程尚无本地 Git，请由本人在驾驶舱「工程中心 → 转为受管 Git 工程…」完成初始化（无需先绑定规范库）并确认首次基线提交。"
+                )
+                continue
+            if ".auto-pm" in parts_lower:
+                scope_path_errors = True
+                questions.append(f"拟修改路径“{cleaned}”属于驾驶舱受控账本元数据，不能作为 Agent 施工范围。")
                 continue
             candidate = (self._control_root / scope_p).resolve()
             if not candidate.is_relative_to(project_root):
+                scope_path_errors = True
                 questions.append(
                     f"拟修改路径“{cleaned}”不在已绑定项目 {context.subject_project_id} 目录内，请确认准确范围。"
                 )
@@ -520,12 +536,14 @@ class AgentOnboardService:
             self._control_root, scope_spec_domains(context.subject.stack, business_type=context.subject.business_type)
         )
         ready_to_draft = not needs_clarification and specifications["verification"] == "verified"
-        if needs_clarification:
+        if scope_path_errors:
             stage, next_action = "clarification_required", "ASK_CLARIFYING_QUESTIONS"
-        elif ready_to_draft:
-            stage, next_action = "ready_for_scope_draft", "SUBMIT_PENDING_SCOPE_CARD"
-        else:
+        elif specifications["verification"] != "verified":
             stage, next_action = "scope_specification_required", "REVIEW_SCOPE_SPECIFICATIONS"
+        elif needs_clarification:
+            stage, next_action = "clarification_required", "ASK_CLARIFYING_QUESTIONS"
+        else:
+            stage, next_action = "ready_for_scope_draft", "SUBMIT_PENDING_SCOPE_CARD"
         return {
             "schema_version": CLARIFY_SCHEMA_VERSION,
             "read_only": True,
@@ -986,20 +1004,45 @@ class AgentOnboardService:
 
         has_git = (self._control_root / ".git").exists() or (project_root / ".git").exists()
         if has_git:
-            add_check(
-                "git_isolation_readiness",
-                "本地 Git 与隔离工位条件",
-                str(self._control_root),
-                "pass",
-                "已检测到本地 Git。创建隔离工位仍需原控制根的有效基线、审批设置和对应工单批准。",
+            from auto_pm.application.core.project_center import (
+                HAS_COMMIT,
+                NO_COMMIT,
+                baseline_status,
             )
+
+            git_root = self._control_root if (self._control_root / ".git").exists() else project_root
+            git_baseline = baseline_status(git_root)
+            if git_baseline == HAS_COMMIT:
+                add_check(
+                    "git_isolation_readiness",
+                    "本地 Git 与隔离工位条件",
+                    str(self._control_root),
+                    "pass",
+                    "已检测到本地 Git 及有效基线提交。创建隔离工位仍需原控制根的审批设置和对应工单批准。",
+                )
+            elif git_baseline == NO_COMMIT:
+                add_check(
+                    "git_isolation_readiness",
+                    "本地 Git 与隔离工位条件",
+                    str(self._control_root),
+                    "warn",
+                    "已检测到本地 Git，但当前分支尚无首次提交：只读体检、需求澄清与草稿可用；进入隔离工位施工前需先由本人在本地 Git 工具核对并确认首次基线提交。",
+                )
+            else:
+                add_check(
+                    "git_isolation_readiness",
+                    "本地 Git 与隔离工位条件",
+                    str(self._control_root),
+                    "warn",
+                    "已检测到本地 Git 标记，但基线提交未能核验：进入隔离工位施工前请先核对原控制根 Git 状态。",
+                )
         else:
             add_check(
                 "git_isolation_readiness",
                 "本地 Git 与隔离工位条件",
                 str(self._control_root),
                 "warn",
-                "当前为无 .git 普通目录：只读体检、需求澄清与草稿可用；进入隔离工位施工前需先由负责人完成 Git 仓库化，开位失败时绝不回写原工程。",
+                "当前为无 .git 普通目录：只读体检、需求澄清与草稿可用；进入隔离工位施工前需先由本人在驾驶舱「工程中心 → 转为受管 Git 工程…」完成初始化（无需先绑定规范库）并确认首次提交，开位失败时绝不回写原工程。",
             )
 
         ledger_present, orders, ledger_err = self._inspect_ledger(

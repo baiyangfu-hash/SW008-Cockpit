@@ -30,6 +30,7 @@ from auto_pm.infrastructure.git_timeout import run_git_bounded_text
 from auto_pm.infrastructure.personal_workspace import (
     GitRebindPlan,
     PersonalWorkspaceError,
+    archive_personal_root,
     checkout_identity,
     detach_personal_root,
     enclosing_personal_workspace,
@@ -168,8 +169,11 @@ def preview_takeover(folder: Path) -> TakeoverPreview:
         vault_status = "unreadable"
         vault_source = ()
     binding = personal_state_root(root, include_detached=True)
-    resumes = binding is not None and any(
-        item.slot == binding and item.folder == root and item.status == "已解除接管" for item in center_projects()
+    resumes = binding is not None and (
+        os.path.lexists(binding / "detached")
+        or any(
+            item.slot == binding and item.folder == root and item.status == "已解除接管" for item in center_projects()
+        )
     )
     return TakeoverPreview(
         root, checkout_identity(root), project.project_id if project else "",
@@ -211,6 +215,18 @@ def detach_project(project: CenterProject) -> None:
         detach_personal_root(project.root, project.slot)
     else:
         detach_local_child(project.slot, project.project_id, project.folder.relative_to(project.root))
+
+
+def archive_project(project: CenterProject) -> None:
+    require_owner_session()
+    if (
+        project.team_project
+        or project.folder != project.root
+        or project not in center_projects()
+        or project.status == "已接管"
+    ):
+        raise PersonalWorkspaceError("仅可将已解除接管或原绑定不可用的个人工程登记移出列表。")
+    archive_personal_root(project.root, project.slot)
 
 
 NO_GIT = "未创建本地 Git 仓库，尚无基线提交"

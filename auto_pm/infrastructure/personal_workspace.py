@@ -64,6 +64,7 @@ def _registration_exists(path: Path) -> bool:
 _GIT_BINDING = Path("managed-git", "identity.json")
 _BUSINESS_TYPE_BINDING = Path("business-type", "registration.json")
 _DETACHED = "detached"
+_ARCHIVED = "archived"
 
 
 @dataclass(frozen=True)
@@ -274,9 +275,56 @@ def personal_state_root(workspace_root: str | Path, *, include_detached: bool = 
         raise PersonalWorkspaceError("无法核实个人工作区的登记或工程路径，请在工程中心核对原记录。") from error
 
 
+def _slot_has_local_children(slot: Path) -> bool:
+    children = slot / "local-projects"
+    with personal_registration_access():
+        if not _registration_exists(children):
+            return False
+        if is_link_like(children) or not children.is_dir():
+            return True
+        return any(children.iterdir())
+
+
+def _bucket_only_inactive_empty_slots(bucket: Path) -> bool:
+    with personal_registration_access():
+        if is_link_like(bucket) or not bucket.is_dir():
+            return False
+        slots = [
+            item
+            for item in bucket.iterdir()
+            if not is_link_like(item) and item.is_dir() and len(item.name) == 24
+        ]
+    return bool(slots) and all(
+        _registration_exists(slot / _DETACHED) and not _slot_has_local_children(slot)
+        for slot in slots
+    )
+
+
 def enclosing_personal_workspace(folder: Path) -> Path | None:
     """Find the existing studio controlling a nested folder without enrolling anything."""
-    return next((parent for parent in folder.resolve().parents if personal_state_root(parent) is not None), None)
+    for parent in folder.resolve().parents:
+        bucket = _path_bucket(parent)
+        if not _registration_exists(bucket):
+            continue
+        try:
+            slot = personal_state_root(parent, include_detached=True)
+        except PersonalRegistrationAccessError:
+            raise
+        except PersonalWorkspaceError as error:
+            if _bucket_only_inactive_empty_slots(bucket):
+                continue
+            raise PersonalWorkspaceError(
+                f"上级目录 {parent} 的原登记状态异常（{error}），请先在工程中心核对或移出上级目录登记。"
+            ) from error
+        if slot is None:
+            continue
+        if not _registration_exists(slot / _DETACHED):
+            return parent
+        if _slot_has_local_children(slot):
+            raise PersonalWorkspaceError(
+                f"上级目录 {parent} 已解除接管但仍保留子工程登记，请先在工程中心核对原父工作空间。"
+            )
+    return None
 
 
 def _check_business_type_stack_compatibility(root: Path, normalized: str) -> None:
@@ -334,6 +382,10 @@ def register_personal_workspace(
                     raise PersonalWorkspaceError("请先确认重新接管，再单独登记业务类型。")
                 require_safe_workspace_path(active, detached, label="解除接管记录")
                 detached.unlink(missing_ok=True)
+                archived = active / _ARCHIVED
+                if os.path.lexists(archived):
+                    require_safe_workspace_path(active, archived, label="归档记录")
+                    archived.unlink(missing_ok=True)
             if normalized_type is not None:
                 register_personal_business_type(root, normalized_type)
             return active
@@ -472,7 +524,7 @@ def rebound_git_identity(slot: Path) -> str:
     return identity
 
 
-def registered_personal_roots() -> tuple[tuple[Path, Path, str], ...]:
+def registered_personal_roots(*, include_archived: bool = False) -> tuple[tuple[Path, Path, str], ...]:
     """List existing local bindings, including unavailable and detached entries."""
     directory = personal_data_directory() / "personal-workspaces"
     if not directory.is_dir():
@@ -480,6 +532,8 @@ def registered_personal_roots() -> tuple[tuple[Path, Path, str], ...]:
     rows = []
     for slot in directory.glob("*/*"):
         if len(slot.parent.name) != 24 or len(slot.name) != 24:
+            continue
+        if not include_archived and _registration_exists(slot / _ARCHIVED):
             continue
         try:
             record = _identity_record(slot)
@@ -507,6 +561,33 @@ def detach_personal_root(root: Path, slot: Path) -> None:
         raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
     flag = require_safe_workspace_path(slot, slot / _DETACHED, label="解除接管记录")
     with flag.open("xb"):
+        pass
+
+
+def archive_personal_root(root: Path, slot: Path) -> None:
+    """Hide a detached or unavailable personal root from the lobby while preserving all ledger files."""
+    if slot.parent != _path_bucket(root) or _identity_record(slot).get("checkout") != os.path.normcase(str(root)):
+        raise PersonalWorkspaceError("所选工程登记已改变，请重新打开工程中心。")
+    if not _registration_exists(slot / _DETACHED):
+        try:
+            active = personal_state_root(root)
+        except PersonalRegistrationAccessError:
+            raise
+        except (OSError, ValueError, RuntimeError):
+            active = None
+        if active == slot:
+            raise PersonalWorkspaceError("此工程仍在接管中，请先解除接管再移出列表。")
+        detached = require_safe_workspace_path(slot, slot / _DETACHED, label="解除接管记录")
+        try:
+            with detached.open("xb"):
+                pass
+        except FileExistsError:
+            pass
+    archived = require_safe_workspace_path(slot, slot / _ARCHIVED, label="归档记录")
+    try:
+        with archived.open("xb"):
+            pass
+    except FileExistsError:
         pass
 
 
