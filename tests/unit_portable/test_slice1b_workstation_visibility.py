@@ -471,7 +471,7 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
         blocked_signing.setattr(
             ApprovalProofService,
             "cockpit_readiness",
-            lambda self: HumanProofReadiness(
+            lambda self, *, detailed=True: HumanProofReadiness(
                 status="BLOCKED",
                 reason="审批暂不可用（模拟测试）。",
                 issue="LOCAL_POLICY",
