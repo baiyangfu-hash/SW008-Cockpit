@@ -127,3 +127,14 @@ def specification_summary(report: SpecificationReport) -> str:
     verification = {"verified": "适用项已核验", "unverified": "有缺项 · 未核验",
                     "not_applicable": "不适用"}[report["verification"]]
     return f"{source} {report['source_id']} · {verification}"
+
+
+def plc_creation_blocker(workspace: str | Path) -> str | None:
+    """Recheck the same required PLC coverage as the project wizard at creation time."""
+    report = inspect_project_specifications(Path(workspace), frozenset({"plc"}))
+    if report["verification"] == "verified":
+        return None
+    return (
+        f"PLC 新建要求已核验的适用规范。{specification_summary(report)}。\n"
+        "请先用 spec vault show 查看规范来源，核对规范登记表和适用文件后重试。"
+    )

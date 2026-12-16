@@ -27,6 +27,7 @@ from rich.console import Console
 from rich.table import Table
 
 from auto_pm.app_context import AppContext
+from auto_pm.application.core.project_specification import plc_creation_blocker
 from auto_pm.core.project_service import ProjectService
 from auto_pm.core.template_service import resolve_template_service
 from auto_pm.domain.plc.language_service import LanguageService
@@ -92,6 +93,9 @@ def cmd_init(
     }
 
     try:
+        tpl_svc.get_template_path(template_name)
+        if blocker := plc_creation_blocker(app_ctx.workspace_root):
+            raise ValueError(blocker)
         tpl_svc.copy_template(template_name, dest_path, data)
         console.print(f"[green]PLC 项目创建成功: {dest_path}[/green]")
         console.print(f"[dim]模式: {mode} | 模板: {template_name}[/dim]")

@@ -48,7 +48,9 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-def _bind_synthetic_spec_vault(base: Path) -> Path:
+def _bind_synthetic_spec_vault(
+    base: Path, *, plc_lifecycle: str = "stable", plc_version: str = "1.0",
+) -> Path:
     vault = base / "synthetic_specs"
     vault.mkdir(parents=True, exist_ok=True)
     (vault / "PLC-SYNTH.md").write_text("---\nspec_id: PLC-SYNTH\nversion: '1.0'\n---\nsynth\n", encoding="utf-8", newline="\n")
@@ -59,8 +61,8 @@ def _bind_synthetic_spec_vault(base: Path) -> Path:
                 "specs": {
                     "PLC-SYNTH": {
                         "domain": "plc",
-                        "lifecycle": "stable",
-                        "version": "1.0",
+                        "lifecycle": plc_lifecycle,
+                        "version": plc_version,
                         "canonical_path": "PLC-SYNTH.md",
                     },
                     "PY-SYNTH": {
@@ -423,6 +425,32 @@ def test_separated_external_template_library_supports_legacy_modes_without_copyi
         ],
     )
     assert blocked_vendor.exit_code != 0 and "Mitsubishi" in blocked_vendor.output
+
+
+@pytest.mark.parametrize(("lifecycle", "version"), [("draft", "1.0"), ("stable", "2.0")])
+def test_plc_creation_requires_verified_coverage_without_consuming_a_number(
+    isolated_env: Path, lifecycle: str, version: str,
+) -> None:
+    workspace = isolated_env / "workspace"
+    workspace.mkdir()
+    vault = _bind_synthetic_spec_vault(isolated_env, plc_lifecycle=lifecycle, plc_version=version)
+    bind_template_library(_build_legacy_style_template_library(isolated_env))
+    original = _snapshot(vault)
+    runner = CliRunner()
+    root = ["-w", str(workspace)]
+    create = [*root, "project", "create", "--stack", "plc", "--auto-id", "--name", "Fixture"]
+    number = ProjectService(str(workspace)).generate_project_code("DJ")
+    preview = runner.invoke(cli, [*create, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert number in preview.output and "不占号" in preview.output and "当前不能创建" in preview.output
+    assert not list(workspace.iterdir())
+    for command in (create, [*root, "plc", "init", number, "--name", "Fixture"]):
+        refused = runner.invoke(cli, command)
+        assert refused.exit_code == 1, refused.output
+        assert "未核验" in refused.output and "spec vault show" in refused.output
+        assert not list(workspace.iterdir())
+        assert ProjectService(str(workspace)).generate_project_code("DJ") == number
+        assert _snapshot(vault) == original
 
 
 def test_bundled_starters_generate_valid_synthetic_python_and_plc_projects(
