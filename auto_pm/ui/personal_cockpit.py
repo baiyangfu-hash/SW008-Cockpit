@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -50,6 +51,7 @@ from auto_pm.application.core.project_center import (
     NO_COMMIT,
     NO_GIT,
     CenterProject,
+    TakeoverPreview,
     archive_project,
     baseline_status,
     center_project_for_path,
@@ -79,6 +81,7 @@ from auto_pm.infrastructure.control_root_guard import require_safe_workspace_pat
 from auto_pm.infrastructure.personal_workspace import (
     GitRebindPlan,
     PersonalWorkspaceError,
+    checkout_identity,
     enclosing_personal_workspace,
     personal_state_root,
     register_personal_workspace,
@@ -95,6 +98,31 @@ from auto_pm.ui.portable_examples import is_archived_example, previous_examples,
 from auto_pm.ui.project_browser import ProjectBrowser
 from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
 from auto_pm.ui.qml.bridges.update_check_bridge import UpdateCheckBridge
+
+
+@dataclass(frozen=True)
+class _PendingOpen:
+    """Bind a retry to the actual creation result, never to the editable lobby selection."""
+
+    project_id: str
+    folder: Path
+    identity: str
+    registration: Path | None
+
+    def checked_registration_id(self, preview: TakeoverPreview) -> str:
+        """An empty ID means this folder still needs an explicit first takeover."""
+        if (preview.folder != self.folder or preview.detected_id != self.project_id
+                or preview.identity != self.identity or preview.registration != self.registration
+                or preview.resumes):
+            raise ValueError("已建工程的目录、编号或登记已变化，请核对原工程。")
+        if self.registration is None:
+            return ""
+        matches = [row for row in center_projects()
+                   if row.folder == row.root == self.folder and row.slot == self.registration
+                   and row.status == "已接管" and not row.team_project]
+        if len(matches) != 1:
+            raise ValueError("原登记无法唯一核验，请在工程中心核对原登记。")
+        return matches[0].project_id
 
 
 def _safe_record_runtime_locator() -> None:
@@ -454,7 +482,9 @@ class PersonalCockpit(QObject):
             self._choosing = True
             QTimer.singleShot(0, self.choose_folder)
 
-    def _new_project(self, parent: QDialog, *, previous: Path | None, previewed: Path | None) -> Path | None:
+    def _new_project(
+        self, parent: QDialog, *, previous: Path | None, previewed: Path | None,
+    ) -> tuple[str, Path] | None:
         # Only open_folder's successful window handoff establishes the numbering workspace.
         # A failed restore and a lobby preview still guard against nesting inside those folders.
         opened = self.workspace
@@ -615,7 +645,7 @@ class PersonalCockpit(QObject):
             if not outcome.success or not outcome.payload:
                 message.setText(outcome.message)
                 return
-            created = Path(outcome.payload["path"])
+            created = outcome.payload["project_id"], Path(outcome.payload["path"])
             dialog.accept()
 
         browse.clicked.connect(browse_parent)
@@ -1130,21 +1160,24 @@ class PersonalCockpit(QObject):
                 status.setText("绑定已恢复，仍未接管。请再次确认重新接管。")
                 return True
 
-            def submit_folder(example: bool = False) -> None:
+            def submit_folder(example: bool = False, *, retry: _PendingOpen | None = None) -> None:
                 try:
                     if example:
                         self.prepare_demo()
                         self.open_folder(self.demo)
                     else:
-                        selected_folder = Path(entry.text())
-                        if self.examples is not None and is_archived_example(selected_folder, self.examples):
+                        selected_folder = retry.folder if retry is not None else Path(entry.text())
+                        if retry is None and self.examples is not None and is_archived_example(selected_folder, self.examples):
                             self.open_folder(selected_folder)
                         else:
                             require_owner_session()
                             project = center_project_for_path(selected_folder)
+                            if retry is not None and project is not None:
+                                raise ValueError("原登记需要单独恢复，请在工程中心核对。")
                             if project and (restore_hidden(project) or resume_detached_root(project)):
                                 return
                             preview = preview_takeover(selected_folder)
+                            registered_id = retry.checked_registration_id(preview) if retry is not None else ""
                             vault = {"ready": "规范库可读，待按工程核验", "unconfigured": "未绑定规范库"}.get(
                                 preview.vault_status, "规范库不可读",
                             )
@@ -1154,18 +1187,22 @@ class PersonalCockpit(QObject):
                             first = preview.registration is None and not preview.resumes
                             if first:
                                 records = "确认后打开只读体检报告。不自动建库、提交或开工。取消不登记。"
+                            action = "沿用原登记。" if registered_id else "在个人数据目录登记工程。"
                             git_state = baseline_status(preview.folder)
                             if not _confirmed(
                                 dialog, "重新接管此工程？" if preview.resumes else "确认打开已有工程",
                                 f"{preview.name} · {preview.stack}\n{preview.folder}\n{identity}\n\n"
                                 f"{git_state}。{vault}。{records}\n"
-                                "在个人数据目录登记工程。工程文件、Git 和工单保持原样。",
+                                f"{action}工程文件、Git 和工单保持原样。",
                             ):
                                 return
                             if (preview_takeover(selected_folder) != preview
                                     or baseline_status(preview.folder) != git_state):
                                 raise ValueError("工程或规范来源在预览后改变，请重新预览。")
-                            self.open_folder(preview.folder, reattach=preview.resumes, reload=preview.resumes)
+                            if registered_id:
+                                self.open_folder(preview.folder, restore=True, selected_project_id=registered_id)
+                            else:
+                                self.open_folder(preview.folder, reattach=preview.resumes, reload=preview.resumes)
                             if first:
                                 self._show_report()
                 except Exception as error:
@@ -1175,18 +1212,51 @@ class PersonalCockpit(QObject):
                 dialog.accept()
 
             def new_project() -> None:
+                if not create.isEnabled():
+                    return
                 previewed = selected()
                 created = self._new_project(
                     dialog, previous=previous, previewed=previewed.folder if previewed else None,
                 )
-                if created is not None:
-                    entry.setText(str(created))
+                if created is None:
+                    return
+                project_id, folder = created
+                create.setEnabled(False)
+                entry.setText(str(folder))
+                identity = ""
+                try:
+                    identity = checkout_identity(folder)
+                    self.open_folder(folder)
+                except Exception as error:
+                    # Selection changes clear the lobby status, so keep the receipt separate.
+                    receipt = QLabel()
+                    receipt.setObjectName("createdProjectReceipt")
+                    receipt.setTextFormat(Qt.TextFormat.PlainText)
+                    receipt.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+                    receipt.setWordWrap(True)
+                    receipt.setText(f"工程已创建，窗口尚未打开。请保留编号和目录，勿重复新建。\n工程编号 {project_id}\n工程目录 {folder}")
+                    layout.insertWidget(layout.indexOf(status), receipt)
+                    create.hide()
                     try:
-                        self.open_folder(created)
-                    except (OSError, RuntimeError, ValueError) as error:
-                        status.setText(f"工程已创建，窗口尚未打开：{error}")
+                        if not identity:
+                            raise ValueError("无法核验创建时的目录身份。")
+                        pending = _PendingOpen(project_id, folder, identity, personal_state_root(folder))
+                    except (OSError, RuntimeError, ValueError) as verification:
+                        status.setText(f"{error} 请保留原目录并核对原登记。{verification}")
                         return
-                    dialog.accept()
+                    guidance = "已有本机登记，打开时沿用原登记。" if pending.registration else "尚未登记，需本人确认接管原目录。"
+                    status.setText(f"{error} {guidance}")
+
+                    def reopen_created() -> None:
+                        entry.setText(str(pending.folder))
+                        submit_folder(retry=pending)
+
+                    reopen = QPushButton("打开已建工程…")
+                    reopen.setObjectName("reopenCreatedProject")
+                    reopen.clicked.connect(reopen_created)
+                    heading.addWidget(reopen)
+                    return
+                dialog.accept()
 
             def recover_project() -> None:
                 try:
