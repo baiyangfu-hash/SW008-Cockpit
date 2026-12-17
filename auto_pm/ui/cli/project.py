@@ -43,6 +43,7 @@ from auto_pm.application.core.paths import (
     resolve_project_destination,
 )
 from auto_pm.application.core.project_scanner import unfindable_project_folder
+from auto_pm.application.core.project_specification import plc_creation_blocker
 from auto_pm.application.core.template_library import TemplateLibraryError
 from auto_pm.contracts.workspace_context import (
     KIND_LABELS,
@@ -377,7 +378,7 @@ def _station_list_error(stations: tuple[str, ...]) -> str:
     multiple=True,
     help="工位名（可重复，最多 8 个，如 --station Station1 --station Station2）；只对 PLC 标准项目有效，不写就是只有 Station1",
 )
-@click.option("--dry-run", is_flag=True, help="仅预览，不实际创建")
+@click.option("--dry-run", is_flag=True, help="仅预览，不创建工程、不占号")
 @click.pass_context
 def cmd_create(
     ctx: click.Context,
@@ -422,7 +423,8 @@ def cmd_create(
         try:
             svc = ProjectService(app_ctx.workspace_root)
             project_id = svc.generate_project_code(bl)
-            console.print(f"[green]自动生成项目编号: {project_id}[/green]")
+            if not dry_run:
+                console.print(f"预计项目编号（尚未占号）: {project_id}")
         except Exception as e:
             console.print(f"[red]错误: 自动生成项目编号失败: {e}[/red]")
             ctx.exit(1)
@@ -496,7 +498,7 @@ def cmd_create(
 
     if dry_run:
         ProjectService(app_ctx.workspace_root).check_project_destination(project_id, dest_path)
-        console.print(f"[yellow][DRY-RUN] 将创建项目: {dest_path}[/yellow]")
+        click.echo(f"[DRY-RUN] 仅预览，不创建工程、不占号。预计位置: {dest_path}")
         console.print(f"  模板: {template_name}")
         console.print(f"  编号: {project_id}")
         console.print(f"  名称: {project_name}")
@@ -511,14 +513,12 @@ def cmd_create(
             console.print(f"  工位: {'、'.join(stations)}")
         if library_name:
             console.print(f"  库名称: {library_name}")
+        if stack == "plc":
+            blocker = plc_creation_blocker(app_ctx.workspace_root)
+            click.echo(f"  当前不能创建：{blocker}" if blocker else "  PLC 适用规范已核验，创建时将重新核验。")
         return
 
     if stack == "plc":
-        from auto_pm.domain.plc.spec_snapshot import load_spec_registry
-
-        if not load_spec_registry(app_ctx.workspace_root):
-            click.echo("PLC 工程创建需要可读且含版本记录的规范登记表。可用 spec vault show 查看当前来源，或用 spec vault set 选择已有库。")
-            ctx.exit(1)
         if (
             plc_vendor
             and not is_siemens_plc_vendor(plc_vendor)
@@ -560,6 +560,8 @@ def cmd_create(
 
     try:
         with ProjectService(app_ctx.workspace_root).reserve_project_destination(project_id, dest_path):
+            if stack == "plc" and (blocker := plc_creation_blocker(app_ctx.workspace_root)):
+                raise ValueError(blocker)
             tpl_svc.copy_template(template_name, dest_path, data)
         # 不再往 PM_SESSION 里写 Spec Snapshot（TD-SW008-583）：PM_SESSION 已退役，读快照的检查也已退役（TD-561）；
         # 以前按 PM_SESSION_<项目号>.md 找文件，共享库模式生成的是 PM_SESSION_<库名>.md，找不到就让建项目退出码 1。

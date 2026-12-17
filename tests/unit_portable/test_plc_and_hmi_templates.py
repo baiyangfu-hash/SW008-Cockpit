@@ -198,6 +198,8 @@ def test_bundled_plc_starter_respects_spec_vault_guard_and_generates_valid_asset
                 "specs": {
                     "LSP-905": {
                         "spec_id": "LSP-905",
+                        "domain": "plc",
+                        "lifecycle": "stable",
                         "version": "1.0.0",
                         "canonical_path": "905_scl.md",
                     }
