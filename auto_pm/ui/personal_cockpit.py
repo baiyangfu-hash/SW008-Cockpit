@@ -454,10 +454,12 @@ class PersonalCockpit(QObject):
             self._choosing = True
             QTimer.singleShot(0, self.choose_folder)
 
-    def _new_project(self, parent: QDialog, opened: Path | None, previewed: Path | None) -> Path | None:
-        # The lobby directory follows the preview and can change without opening a project.
+    def _new_project(self, parent: QDialog, *, previous: Path | None, previewed: Path | None) -> Path | None:
+        # Only open_folder's successful window handoff establishes the numbering workspace.
+        # A failed restore and a lobby preview still guard against nesting inside those folders.
+        opened = self.workspace
         workspace = project_workspace_for_parent(opened.parent) if opened else None
-        protected = tuple(path for path in (opened, previewed) if path is not None)
+        protected = tuple(path for path in (opened, previous, previewed) if path is not None)
 
         def default_parent(stack: str) -> Path:
             if workspace is not None:
@@ -509,16 +511,20 @@ class PersonalCockpit(QObject):
         manual_parent = False
 
         def browse_parent() -> None:
-            nonlocal manual_parent
             chosen = QFileDialog.getExistingDirectory(dialog, "选择工程存放目录", location.text())
             if chosen:
-                manual_parent = True
-                location.setText(chosen)
+                # Choosing the suggested path explicitly may leave the field text unchanged.
+                with QSignalBlocker(location):
+                    location.setText(chosen)
+                edit_parent()
 
         def creation_inputs() -> tuple[Path, str, str, str, str, WorkbenchUseCases, str]:
             directory = Path(location.text().strip())
             project_name = name.text().strip()
             stack = str(stack_picker.currentData() or "")
+            if workspace is None and not manual_parent:
+                scope.setText("尚未确定工作区，编号范围待确认。")
+                raise ValueError("请点「选择目录…」或填写独立的存放目录，再预览工程编号。")
             root = workspace or project_workspace_for_parent(directory) or directory
             scope.setText(f"编号范围：{root}" if root.is_absolute() else "请选择存放目录以核对编号范围。")
             if not stack:
@@ -1170,7 +1176,9 @@ class PersonalCockpit(QObject):
 
             def new_project() -> None:
                 previewed = selected()
-                created = self._new_project(dialog, self.workspace or previous, previewed.folder if previewed else None)
+                created = self._new_project(
+                    dialog, previous=previous, previewed=previewed.folder if previewed else None,
+                )
                 if created is not None:
                     entry.setText(str(created))
                     try:
