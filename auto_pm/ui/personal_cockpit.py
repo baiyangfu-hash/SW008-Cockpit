@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -89,7 +90,7 @@ from auto_pm.infrastructure.personal_workspace import (
 from auto_pm.infrastructure.runtime_locator import RuntimeLocatorError, record_runtime_locator
 from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.boss_qml_window import build_cockpit_bridge, shutdown_cockpit
-from auto_pm.ui.cli.onboard_report import render_report, unavailable_report
+from auto_pm.ui.cli.onboard_report import _DOC, render_report, unavailable_report
 from auto_pm.ui.cli.onboard_summary import checked_guidance
 from auto_pm.ui.connection_recovery import ConnectionRecoveryDialog
 from auto_pm.ui.factories import make_template_service
@@ -163,6 +164,41 @@ def _specification_text(report: SpecificationReport) -> str:
     if report["missing"]:
         lines.append("缺项 " + "、".join(report["missing"]))
     return "\n".join(lines)
+
+
+class _PlcPreviewError(ValueError):
+    """Present the existing verification result without re-reading the vault or exposing paths."""
+
+    def __init__(self, template: str, report: SpecificationReport) -> None:
+        if report["source_status"] == "unbound":
+            source = "未绑定规范库"
+        elif report["source_status"] != "readable":
+            source = "已绑定，登记表不可读" if report["source"] == "external" else "规范来源不可读"
+        else:
+            source = "外部库已绑定" if report["source"] == "external" else "工作区规范库"
+        problems = []
+        for item in report["applicable"]:
+            status = item["status"]
+            if status == "verified":
+                continue
+            # Registry keys are free-form. Show identifiers only, never a path or raw diagnostic.
+            key = item["spec_id"]
+            identifier = key if re.fullmatch(r"[\w-][\w.-]*", key) else "PLC 适用项"
+            reason = _DOC.get(status, "未核验")
+            version = item["version"].strip()
+            if status == "version_mismatch" and re.fullmatch(r"[vV]?\d+(?:\.\d+)+", version):
+                identifier += f"（登记 {version}）"
+            problems.append(f"{reason} · {identifier}")
+        if not problems:
+            missing = report["source_status"] == "readable" and "plc" in report["missing"]
+            problems.append("缺少生效的 PLC 适用项" if missing else "PLC 适用项无法核验")
+        self.problem = problems[0]
+        self.details = "\n".join([
+            f"{source} · PLC 规范未核验", *problems, "",
+            "绑定后仍须核验适用项。可用 spec vault show 查看规范来源。",
+            "请核对本地绑定、规范登记和适用原文，再点「重新核验」。",
+        ])
+        super().__init__(f"PLC 新建要求已核验的规范（{template}） · {source}，适用项未核验")
 
 
 def _handoff_text(report: dict[str, Any]) -> str:
@@ -500,6 +536,7 @@ class PersonalCockpit(QObject):
         dialog.setWindowTitle("新建工程")
         dialog.setMinimumWidth(480)
         form = QFormLayout(dialog)
+        normal_spacing = form.verticalSpacing()
         stack_picker = QComboBox()
         stack_picker.setObjectName("newProjectType")
         stack_picker.setAccessibleName("工程类型")
@@ -524,11 +561,17 @@ class PersonalCockpit(QObject):
         scope.setWordWrap(True)
         form.addRow(scope)
         message = QLabel()
+        message.setObjectName("newProjectMessage")
         message.setTextFormat(Qt.TextFormat.PlainText)
         message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        message.setWordWrap(True)
         form.addRow(message)
         buttons = QHBoxLayout()
+        source = QPushButton("查看规范来源…")
+        source.setAutoDefault(False)
+        buttons.addWidget(source)
+        recheck = QPushButton("重新核验")
+        recheck.setAutoDefault(False)
+        buttons.addWidget(recheck)
         buttons.addStretch()
         cancel = QPushButton("取消")
         cancel.clicked.connect(dialog.reject)
@@ -539,6 +582,40 @@ class PersonalCockpit(QObject):
         form.addRow(buttons)
         created = None
         manual_parent = False
+
+        def show_source() -> None:
+            reader = QDialog(dialog)
+            reader.setWindowTitle("PLC 规范来源与核验结果")
+            reader.resize(460, 210)
+            layout = QVBoxLayout(reader)
+            body = QPlainTextEdit()
+            body.setAccessibleName("PLC 规范来源与核验结果")
+            body.setReadOnly(True)
+            body.setPlainText(source.accessibleDescription())
+            layout.addWidget(body)
+            close = QPushButton("关闭")
+            close.clicked.connect(reader.accept)
+            layout.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+            _exec_picker(reader)
+
+        def show_error(error: Exception) -> None:
+            if not isinstance(error, _PlcPreviewError):
+                message.setText(str(error))
+                return
+            # Reserve two visible lines, even with a wrapping numbering root. The reader
+            # retains every full identifier if the first one needs to be shortened.
+            form.setVerticalSpacing(3)
+            message.setWordWrap(False)
+            action = "。请核对本地绑定和适用项后重新核验。"
+            metrics = message.fontMetrics()
+            margins = form.contentsMargins()
+            width = dialog.minimumWidth() - margins.left() - margins.right() - metrics.horizontalAdvance(action)
+            problem = metrics.elidedText(error.problem, Qt.TextElideMode.ElideRight, width)
+            message.setText(f"{error}\n{problem}{action}")
+            source.setAccessibleDescription(error.details)
+            source.show()
+            recheck.show()
+            create.setEnabled(False)
 
         def browse_parent() -> None:
             chosen = QFileDialog.getExistingDirectory(dialog, "选择工程存放目录", location.text())
@@ -590,7 +667,7 @@ class PersonalCockpit(QObject):
             if stack == "plc":
                 report = inspect_project_specifications(directory, frozenset({"plc"}))
                 if report["verification"] != "verified":
-                    raise ValueError(f"模板 {template}。PLC 新建要求已核验的适用规范。{specification_summary(report)}。")
+                    raise _PlcPreviewError(template, report)
                 prerequisite = "\nPLC 规范 " + "、".join(
                     f"{spec['spec_id']} {spec['version']}" for spec in report["applicable"]
                 )
@@ -608,6 +685,11 @@ class PersonalCockpit(QObject):
 
         def show_preview() -> None:
             scope.clear()
+            form.setVerticalSpacing(normal_spacing)
+            message.setWordWrap(True)
+            source.hide()
+            source.setAccessibleDescription("")
+            recheck.hide()
             try:
                 if not manual_parent:
                     suggested = default_parent(str(stack_picker.currentData() or "python"))
@@ -615,7 +697,7 @@ class PersonalCockpit(QObject):
                         location.setText("" if any(suggested.is_relative_to(p) for p in protected) else str(suggested))
                 *_, preview = creation_inputs()
             except (OSError, ValueError, RuntimeError) as error:
-                message.setText(str(error))
+                show_error(error)
                 create.setEnabled(False)
             else:
                 message.setText(preview)
@@ -640,7 +722,7 @@ class PersonalCockpit(QObject):
                 mode = DEFAULT_PLC_MODE if stack == "plc" else ""
                 outcome = use_cases.create_project(code, project_name, stack, mode, business_line, str(directory))
             except (OSError, ValueError, RuntimeError) as error:
-                message.setText(str(error))
+                show_error(error)
                 return
             if not outcome.success or not outcome.payload:
                 message.setText(outcome.message)
@@ -649,6 +731,8 @@ class PersonalCockpit(QObject):
             dialog.accept()
 
         browse.clicked.connect(browse_parent)
+        source.clicked.connect(show_source)
+        recheck.clicked.connect(show_preview)
         stack_picker.currentIndexChanged.connect(show_preview)
         name.textChanged.connect(show_preview)
         location.textChanged.connect(edit_parent)
