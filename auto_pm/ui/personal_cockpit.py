@@ -39,6 +39,7 @@ from auto_pm.application.core.local_project_registration import (
 )
 from auto_pm.application.core.paths import (
     project_folder_name,
+    project_workspace_for_parent,
     read_workspace_preference,
     resolve_project_destination,
     write_workspace_preference,
@@ -63,6 +64,7 @@ from auto_pm.application.core.project_git_conversion import (
     preview_git_conversion,
     recover_git_binding,
 )
+from auto_pm.application.core.project_scanner import ProjectScanner, unfindable_project_folder
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.project_specification import (
     SpecificationReport,
@@ -73,6 +75,7 @@ from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.application.workbench_use_cases import WorkbenchUseCases
 from auto_pm.domain.spec.core.vault import SpecVaultError, bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 from auto_pm.infrastructure.personal_workspace import (
     GitRebindPlan,
     PersonalWorkspaceError,
@@ -451,7 +454,16 @@ class PersonalCockpit(QObject):
             self._choosing = True
             QTimer.singleShot(0, self.choose_folder)
 
-    def _new_project(self, parent: QDialog, initial_parent: str) -> Path | None:
+    def _new_project(self, parent: QDialog, opened: Path | None, previewed: Path | None) -> Path | None:
+        # The lobby directory follows the preview and can change without opening a project.
+        workspace = project_workspace_for_parent(opened.parent) if opened else None
+        protected = tuple(path for path in (opened, previewed) if path is not None)
+
+        def default_parent(stack: str) -> Path:
+            if workspace is not None:
+                return Path(resolve_project_destination(str(workspace), stack))
+            return Path.home() / "Projects"
+
         dialog = QDialog(parent)
         dialog.setWindowTitle("新建工程")
         dialog.setMinimumWidth(480)
@@ -466,15 +478,22 @@ class PersonalCockpit(QObject):
         name = QLineEdit()
         name.setAccessibleName("工程名称")
         form.addRow("工程名称", name)
-        location = QLineEdit(initial_parent)
+        location = QLineEdit()
         location.setAccessibleName("存放目录")
         row = QHBoxLayout()
         row.addWidget(location)
         browse = QPushButton("选择目录…")
         row.addWidget(browse)
         form.addRow("存放目录", row)
+        scope = QLabel()
+        scope.setObjectName("newProjectNumberingRoot")
+        scope.setTextFormat(Qt.TextFormat.PlainText)
+        scope.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        scope.setWordWrap(True)
+        form.addRow(scope)
         message = QLabel()
         message.setTextFormat(Qt.TextFormat.PlainText)
+        message.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         message.setWordWrap(True)
         form.addRow(message)
         buttons = QHBoxLayout()
@@ -487,20 +506,44 @@ class PersonalCockpit(QObject):
         buttons.addWidget(create)
         form.addRow(buttons)
         created = None
+        manual_parent = False
 
         def browse_parent() -> None:
+            nonlocal manual_parent
             chosen = QFileDialog.getExistingDirectory(dialog, "选择工程存放目录", location.text())
             if chosen:
+                manual_parent = True
                 location.setText(chosen)
 
         def creation_inputs() -> tuple[Path, str, str, str, str, WorkbenchUseCases, str]:
             directory = Path(location.text().strip())
             project_name = name.text().strip()
             stack = str(stack_picker.currentData() or "")
+            root = workspace or project_workspace_for_parent(directory) or directory
+            scope.setText(f"编号范围：{root}" if root.is_absolute() else "请选择存放目录以核对编号范围。")
             if not stack:
                 raise ValueError("请选择工程类型。")
-            if not project_name or not directory.is_absolute() or not directory.is_dir():
+            if not project_name or not directory.is_absolute():
                 raise ValueError("请输入工程名称并选择已存在的存放目录。")
+            if not directory.is_dir() and not (
+                workspace and root.is_dir() and directory == default_parent(stack) and not directory.exists()
+            ):
+                raise ValueError("存放目录不存在。请点「选择目录…」新建或选择已有目录。")
+            directory = require_safe_workspace_path(Path(directory.anchor), directory, label="存放目录")
+            if not directory.is_relative_to(root) or root == Path(root.anchor) or root == Path.home():
+                raise ValueError("无法在原编号范围内核号，请选择工作区内的工程存放目录。")
+            if any(directory.is_relative_to(project) for project in protected):
+                raise ValueError("不能在已有工程内新建，请选择该工程的上级目录。")
+            # Keep the destination reachable by the same four-level scan used to allocate the ID.
+            parts = directory.relative_to(root).parts
+            if len(parts) > 4 or any(unfindable_project_folder(part) for part in parts):
+                raise ValueError("此目录超出编号扫描范围，请改选工作区内可扫描的目录。")
+            scanner = ProjectScanner(str(root))
+            for folder in (directory, *directory.parents):
+                if folder.is_dir() and scanner.try_identify_project(str(folder)) is not None:
+                    raise ValueError("不能在已有工程内新建，请选择该工程的上级目录。")
+                if folder == root:
+                    break
             template_service = make_template_service(str(directory))
             available = template_service.list_templates() if template_service else []
             mode = DEFAULT_PLC_MODE if stack == "plc" else ""
@@ -515,18 +558,25 @@ class PersonalCockpit(QObject):
                 prerequisite = "\nPLC 规范 " + "、".join(
                     f"{spec['spec_id']} {spec['version']}" for spec in report["applicable"]
                 )
-            projects = ProjectService(str(directory))
+            projects = ProjectService(str(root))
             business_line = "DJ" if stack == "plc" else "SW"
             code = projects.generate_project_code(business_line)
-            destination = Path(resolve_project_destination(str(directory), stack, str(directory)))
+            destination = Path(resolve_project_destination(str(root), stack, str(directory)))
             target = destination / project_folder_name(code, project_name)
+            if enclosing_personal_workspace(target) is not None:
+                raise ValueError("此目录属于已接管工作空间，请先核对原登记并选择独立的存放目录。")
             projects.check_project_destination(code, str(target))
             return directory, project_name, stack, business_line, code, WorkbenchUseCases(
                 projects, template_service=template_service,
             ), f"模板 {template}\n创建位置 {target}{prerequisite}"
 
         def show_preview() -> None:
+            scope.clear()
             try:
+                if not manual_parent:
+                    suggested = default_parent(str(stack_picker.currentData() or "python"))
+                    with QSignalBlocker(location):
+                        location.setText("" if any(suggested.is_relative_to(p) for p in protected) else str(suggested))
                 *_, preview = creation_inputs()
             except (OSError, ValueError, RuntimeError) as error:
                 message.setText(str(error))
@@ -534,9 +584,17 @@ class PersonalCockpit(QObject):
             else:
                 message.setText(preview)
                 create.setEnabled(True)
+            message.setToolTip(message.text())
+            scope.setToolTip(scope.text())
+
+        def edit_parent() -> None:
+            nonlocal manual_parent
+            manual_parent = True
+            show_preview()
 
         def create_project() -> None:
             nonlocal created
+            message.setToolTip("")
             try:
                 require_owner_session()
                 directory, project_name, stack, business_line, code, use_cases, preview = creation_inputs()
@@ -557,7 +615,7 @@ class PersonalCockpit(QObject):
         browse.clicked.connect(browse_parent)
         stack_picker.currentIndexChanged.connect(show_preview)
         name.textChanged.connect(show_preview)
-        location.textChanged.connect(show_preview)
+        location.textChanged.connect(edit_parent)
         create.clicked.connect(create_project)
         show_preview()
         name.setFocus()
@@ -1111,10 +1169,8 @@ class PersonalCockpit(QObject):
                 dialog.accept()
 
             def new_project() -> None:
-                parent = entry.text().strip()
-                if initial is not None and parent == str(initial):
-                    parent = str(initial.parent)
-                created = self._new_project(dialog, parent)
+                previewed = selected()
+                created = self._new_project(dialog, self.workspace or previous, previewed.folder if previewed else None)
                 if created is not None:
                     entry.setText(str(created))
                     try:
