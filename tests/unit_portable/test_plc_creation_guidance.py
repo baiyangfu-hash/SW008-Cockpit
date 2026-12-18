@@ -13,7 +13,8 @@ import pytest
 
 @pytest.mark.production_guards
 @pytest.mark.parametrize("case", ["mismatch", "gap", "missing", "unknown", "unbound", "verified"])
-def test_plc_creation_guidance(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize("font", ["default", "wide"])
+def test_plc_creation_guidance(tmp_path: Path, case: str, font: str) -> None:
     import auto_pm
 
     profile = tmp_path / "profile"
@@ -23,7 +24,7 @@ def test_plc_creation_guidance(tmp_path: Path, case: str) -> None:
         env[key] = str(profile)
     child = subprocess.run(
         [sys.executable, "-B", "-X", "utf8", __file__, str(tmp_path),
-         str(Path(auto_pm.__file__).resolve().parents[1]), case],
+         str(Path(auto_pm.__file__).resolve().parents[1]), case, font],
         env=env, capture_output=True, encoding="utf-8", timeout=45,
     )
     assert child.returncode == 0, child.stdout + child.stderr
@@ -32,8 +33,9 @@ def test_plc_creation_guidance(tmp_path: Path, case: str) -> None:
         print(child.stdout, end="")
 
 
-def _exercise(base: Path, case: str) -> None:
+def _exercise(base: Path, case: str, font: str) -> None:
     from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QFont
     from PySide6.QtWidgets import (
         QApplication,
         QComboBox,
@@ -105,6 +107,14 @@ def _exercise(base: Path, case: str) -> None:
             stack = form.findChild(QComboBox, "newProjectType")
             message = form.findChild(QLabel, "newProjectMessage")
             assert stack is not None and message is not None
+            if font == "wide":
+                # Exercise the Windows overflow even on hosts with narrower glyphs.
+                sample = "PLC 新建要求已核验的规范（plc-starter） · 未绑定规范库，适用项未核验"
+                wide = message.font()
+                advance = message.fontMetrics().horizontalAdvance(sample)
+                wide.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(0, 520 - advance) / len(sample))
+                message.setFont(wide)
+                assert message.fontMetrics().horizontalAdvance(sample) > 458
             stack.setCurrentIndex(stack.findData("plc"))
             app.processEvents()
             buttons = {b.text(): b for b in form.findChildren(QPushButton)}
@@ -122,13 +132,16 @@ def _exercise(base: Path, case: str) -> None:
                 assert ("版本不符" in text) == ("PLC-SYNTH（登记 2.0）" in text) == (case == "mismatch")
                 assert "1.0" not in text and "pending" not in text and str(base) not in text
                 widths = [message.fontMetrics().horizontalAdvance(line) for line in text.splitlines()]
-                assert max(widths) <= message.contentsRect().width()
+                assert form.width() == 480
+                assert max(widths) <= message.contentsRect().width(), (widths, message.contentsRect().width())
+                scope = form.findChild(QLabel, "newProjectNumberingRoot")
+                assert scope is not None and scope.height() >= scope.heightForWidth(scope.width())
                 assert message.height() >= message.heightForWidth(message.width())
-                for widget in (message, source, recheck, create, buttons["取消"]):
+                for widget in (scope, message, source, recheck, create, buttons["取消"]):
                     assert widget.isVisible() and widget.visibleRegion().boundingRect() == widget.rect()
                     if widget is not message:
                         assert not widget.geometry().intersects(message.geometry())
-                print(json.dumps({"case": case, "window": form.size().toTuple(), "message": text,
+                print(json.dumps({"case": case, "font": font, "window": form.size().toTuple(), "message": text,
                                   "label": message.geometry().getRect(), "line_px": widths,
                                   "required_height": message.heightForWidth(message.width())}, ensure_ascii=False))
                 QTimer.singleShot(0, read_source)
@@ -139,6 +152,7 @@ def _exercise(base: Path, case: str) -> None:
             app.processEvents()
             assert create.isEnabled() and "python-starter" in message.text()
             assert "PLC" not in message.text() + message.toolTip() and not source.accessibleDescription()
+            assert message.minimumHeight() == 0
             assert not source.isVisible() and not recheck.isVisible()
             assert fields["存放目录"].text() == str(destination)
             buttons["取消"].click()
@@ -172,4 +186,4 @@ def _exercise(base: Path, case: str) -> None:
 
 if __name__ == "__main__":
     sys.path.insert(0, sys.argv[2])
-    _exercise(Path(sys.argv[1]).resolve(), sys.argv[3])
+    _exercise(Path(sys.argv[1]).resolve(), sys.argv[3], sys.argv[4])
