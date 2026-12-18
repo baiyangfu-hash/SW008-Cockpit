@@ -14,6 +14,7 @@ from auto_pm.contracts.continuity import (
     POST_ACCEPTANCE_WORK_STATES,
     TERMINAL_WORK_STATES,
     LeaseItem,
+    RunItem,
     RunState,
     WorkItem,
     WorkState,
@@ -26,7 +27,8 @@ from auto_pm.contracts.continuity_resume import (
 )
 from auto_pm.contracts.intake import IntakeNoteSummary, IntakeSummary
 from auto_pm.contracts.interlock_matrix import exit_hint
-from auto_pm.contracts.mission import Mission, MissionState
+from auto_pm.contracts.lease_reclaim import PARKED_TOKEN_PREFIX
+from auto_pm.contracts.mission import Mission, MissionPark, MissionState
 from auto_pm.contracts.planning_workflow import PlanningWorkflowItem
 from auto_pm.infrastructure.continuity_store import (
     LEASE_RENEWAL_RED_COUNT,
@@ -43,6 +45,29 @@ from .workspace_context_service import WorkspaceContextError, WorkspaceContextSe
 
 class ContinuityResumeError(RuntimeError):
     """Raised when Resume cannot establish a single trustworthy chain."""
+
+
+def checked_run_park(store: ContinuityStore, run: RunItem, lease: LeaseItem) -> MissionPark | None:
+    """A paused Run keeps its old expiry, but only its open park can explain a parked lease."""
+    try:
+        park = store.get_open_park_for_run(run.run_id)
+    except (ValueError, OSError, sqlite3.Error) as error:
+        raise ContinuityStoreError("无法核验原 Run 的停工记录") from error
+    marked = lease.lease_token.startswith(PARKED_TOKEN_PREFIX)
+    if park is None:
+        if marked:
+            raise ContinuityStoreError("原 Run 的租约已暂停但缺少停工记录，请先核对原工单")
+        return None
+    if (
+        not marked
+        or run.state is not RunState.BLOCKED
+        or park.unparked_at is not None
+        or park.run_id != run.run_id
+        or lease.run_id != run.run_id
+        or park.parked_by != lease.owner_id
+    ):
+        raise ContinuityStoreError("停工记录与原 Run 或租约不一致，请先核对原工单")
+    return park
 
 
 class ContinuityResumeService:
@@ -85,6 +110,8 @@ class ContinuityResumeService:
         work = None
         run = None
         checkpoint = None
+        waiting_for_unpark = False
+        candidate_leases: dict[str, LeaseItem] = {}
         lease_view: LeaseView | None = None
         work_candidates: tuple[WorkItem, ...] = ()
         run_candidates: tuple[ResumeRunCandidate, ...] = ()
@@ -160,10 +187,14 @@ class ContinuityResumeService:
                                 key=lambda candidate: candidate.run_id,
                             )
                         )
+                        candidate_leases = {
+                            candidate.run_id: self._store.get_lease(candidate.run_id)
+                            for candidate in runs
+                        }
                         run_candidates = tuple(
                             ResumeRunCandidate(
                                 run=candidate,
-                                lease=self._lease_view(self._store.get_lease(candidate.run_id)),
+                                lease=self._lease_view(candidate_leases[candidate.run_id]),
                             )
                             for candidate in runs
                         )
@@ -179,15 +210,26 @@ class ContinuityResumeService:
                         raise ContinuityResumeError("未知 Work 生命周期状态")
                 if run is not None and work is not None and work.state in EXECUTION_ACTIVE_WORK_STATES:
                     checkpoint = self._store.latest_checkpoint(run.run_id)
-                    candidate_leases = {
-                        candidate.run.run_id: candidate.lease for candidate in run_candidates
-                    }
-                    lease_view = candidate_leases.get(run.run_id)
-                    if lease_view is None:
-                        lease_view = self._lease_view(self._store.get_lease(run.run_id))
+                    lease = candidate_leases.get(run.run_id) or self._store.get_lease(run.run_id)
+                    lease_view = self._lease_view(lease)
+                    park = checked_run_park(self._store, run, lease)
+                    if park is not None:
+                        if (
+                            mission is None
+                            or mission.state not in {MissionState.BLOCKED, MissionState.PARKED}
+                            or park.mission_id != mission.mission_id
+                            or mission.root_work_id != run.work_id
+                            or checkpoint is None
+                            or checkpoint.run_id != run.run_id
+                            or checkpoint.checkpoint_id != park.checkpoint_id
+                        ):
+                            raise ContinuityResumeError("停工记录与原工单或断点不一致，请先核对原单")
+                        waiting_for_unpark = True
+                    elif mission is not None and mission.state is MissionState.PARKED:
+                        raise ContinuityResumeError("搁置工单缺少原 Run 的停工记录，请先核对原单")
                     if (
                         run.run_id in candidate_leases
-                        and not (mission is not None and mission.state is MissionState.PARKED)
+                        and not waiting_for_unpark
                         and datetime.fromisoformat(lease_view.expires_at)
                         <= self._now().astimezone(UTC)
                     ):
@@ -233,7 +275,9 @@ class ContinuityResumeService:
             run.state if run else None,
             checkpoint is not None,
         )
-        if mission is None and work is None and mission_candidates:
+        if waiting_for_unpark:
+            next_action = "AWAIT_USER_UNPARK"
+        elif mission is None and work is None and mission_candidates:
             next_action = "AWAIT_USER_SWITCH"
         if (
             mission is None
