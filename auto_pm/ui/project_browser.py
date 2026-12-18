@@ -5,7 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QModelIndex, QPersistentModelIndex, QRect, QSignalBlocker, QSize, Qt
+from PySide6.QtCore import (
+    QModelIndex,
+    QPersistentModelIndex,
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QComboBox,
@@ -143,6 +151,8 @@ class _ProjectRows(QStyledItemDelegate):
 class ProjectBrowser(QWidget):
     """Keep the original picker as the single item model and selection controller."""
 
+    filtered = Signal()
+
     def __init__(self) -> None:
         super().__init__()
         self.rows: list[Listing] = []
@@ -279,6 +289,10 @@ class ProjectBrowser(QWidget):
         self.status.setCurrentIndex(0)
         self.filter()
 
+    @property
+    def visible_count(self) -> int:
+        return sum(1 for i in range(1, len(self.rows) + 1) if not self.view.isRowHidden(i))
+
     def filter(self) -> None:
         query = self.search.text().strip().casefold()
         visible = 0
@@ -293,6 +307,10 @@ class ProjectBrowser(QWidget):
         if selected > 0 and self.view.isRowHidden(selected):
             self.picker.setCurrentIndex(0)
         self.count.setText(f"已显示 {visible} / {len(self.rows)} 个工程")
-        self.empty.setText("没有匹配的登记\n可清除筛选，再选择工程。" if self.rows else
-                           "尚无已登记的工程\n可接管本地目录，或新建工程。")
+        self.empty.setText(
+            "没有匹配的登记\n请点击「清除筛选」查看全部登记，或点击「接管本地目录…」「新建工程…」。"
+            if self.rows else
+            "尚无已登记的工程\n请点击「新建工程…」或「接管本地目录…」，也可点击「体验示例」（可选）。"
+        )
         self.empty.setVisible(not visible)
+        self.filtered.emit()
