@@ -48,6 +48,7 @@ def _exercise(base: Path, state: str) -> None:
     from click.testing import CliRunner
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLabel, QLineEdit, QPushButton
+    from test_window_snapshot import window_snapshot
 
     from auto_pm import __version__
     from auto_pm.application.core.paths import read_workspace_preference
@@ -94,9 +95,13 @@ def _exercise(base: Path, state: str) -> None:
 
     registrations = personal_data_directory() / "personal-workspaces"
 
-    def snapshot() -> dict[Path, bytes | None]:
-        return {p: p.read_bytes() if p.is_file() else None
-                for folder in (root, other, preview, registrations) for p in folder.rglob("*")}
+    def snapshot() -> dict[Path, object]:
+        folders = [root, other, preview]
+        if registrations.exists():
+            folders.append(registrations)
+        owner = session.bridge._window_session if session.bridge is not None else None
+        assert (owner is not None) == (state == "opened")
+        return window_snapshot(active, owner, *folders)
 
     failures: list[Exception] = []
     session = PersonalCockpit(active, lambda: None, examples=base / "examples")
