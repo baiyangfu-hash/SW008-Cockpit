@@ -198,7 +198,9 @@ class _PlcPreviewError(ValueError):
             "绑定后仍须核验适用项。可用 spec vault show 查看规范来源。",
             "请核对本地绑定、规范登记和适用原文，再点「重新核验」。",
         ])
-        super().__init__(f"PLC 新建要求已核验的规范（{template}） · {source}，适用项未核验")
+        self.requirement = f"PLC 新建要求已核验的规范（{template}）"
+        self.status = f"{source}，适用项未核验"
+        super().__init__(f"{self.requirement} · {self.status}")
 
 
 def _handoff_text(report: dict[str, Any]) -> str:
@@ -602,16 +604,27 @@ class PersonalCockpit(QObject):
             if not isinstance(error, _PlcPreviewError):
                 message.setText(str(error))
                 return
-            # Reserve two visible lines, even with a wrapping numbering root. The reader
-            # retains every full identifier if the first one needs to be shortened.
-            form.setVerticalSpacing(3)
-            message.setWordWrap(False)
-            action = "。请核对本地绑定和适用项后重新核验。"
+            # Budget both lines at the minimum width. Wider fonts need a separate
+            # line for the cause; only the identifier can be shortened (full in reader).
             metrics = message.fontMetrics()
             margins = form.contentsMargins()
-            width = dialog.minimumWidth() - margins.left() - margins.right() - metrics.horizontalAdvance(action)
-            problem = metrics.elidedText(error.problem, Qt.TextElideMode.ElideRight, width)
-            message.setText(f"{error}\n{problem}{action}")
+            width = dialog.minimumWidth() - margins.left() - margins.right()
+            action = "请核对本地绑定和适用项后重新核验。"
+            text = f"{error}\n{error.problem}。{action}"
+            if any(metrics.horizontalAdvance(line) > width for line in text.splitlines()):
+                reason, _, identifier = error.problem.partition(" · ")
+                if identifier:
+                    budget = width - metrics.horizontalAdvance(f"。{action}")
+                    identifier = metrics.elidedText(identifier, Qt.TextElideMode.ElideRight, budget) + "。"
+                text = f"{error.requirement}\n{error.status} · {reason}\n{identifier}{action}"
+                form.setVerticalSpacing(0)
+            else:
+                form.setVerticalSpacing(3)
+            # QFormLayout's minimum assumes a one-line path. A wrapped path would
+            # otherwise take height from the last line of guidance at larger sizes.
+            scope.setMinimumHeight(scope.heightForWidth(width))
+            message.setText(text)
+            message.setMinimumHeight(message.heightForWidth(width))
             source.setAccessibleDescription(error.details)
             source.show()
             recheck.show()
@@ -685,6 +698,8 @@ class PersonalCockpit(QObject):
 
         def show_preview() -> None:
             scope.clear()
+            scope.setMinimumHeight(0)
+            message.setMinimumHeight(0)
             form.setVerticalSpacing(normal_spacing)
             message.setWordWrap(True)
             source.hide()

@@ -38,6 +38,7 @@ def _exercise(base: Path) -> None:
     from click.testing import CliRunner
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton
+    from test_window_snapshot import window_snapshot
 
     from auto_pm.application.core.paths import read_workspace_preference
     from auto_pm.application.core.project_center import preview_takeover
@@ -87,9 +88,9 @@ def _exercise(base: Path) -> None:
         with pytest.raises(ValueError, match="已变化"):
             pending.checked_registration_id(changed)
 
-    def files() -> dict[Path, bytes | None]:
-        return {p: p.read_bytes() if p.is_file() else None
-                for directory in (root, active) for p in directory.rglob("*")}
+    def files() -> dict[Path, object]:
+        assert bridge._window_session is not None
+        return window_snapshot(active, bridge._window_session, root, active)
 
     before = files()
     started, release = Event(), Event()
@@ -190,7 +191,7 @@ def _exercise(base: Path) -> None:
         assert found["project_id"] == code and Path(found["path"]) == folder
         assert files() == before and personal_state_root(folder) is None
         print("CLI create=1, wizard result=1, busy open=1, reopen button=1, additional creates/IDs/registrations=0")
-        print("Fresh process: one original business ID and absolute path. A/B bytes and original window retained.",
+        print("Fresh process: one original business ID and absolute path. A/B file bytes and live lock identity retained.",
               "Agent refusal" if refusal else "Owner confirmation cancelled")
     finally:
         release.set()
