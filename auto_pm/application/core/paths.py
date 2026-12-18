@@ -261,6 +261,16 @@ _PYTHON_RESEARCH_RELATIVE_PATH: Final[tuple[str, ...]] = (
 )
 
 
+def project_workspace_for_parent(directory: Path) -> Path | None:
+    """Identify the numbering root of a standard category, including its subfolders."""
+    for parent in (directory, *directory.parents):
+        if parent.name in (DEFAULT_PROJECTS_DIRNAME, "0100_PLC自动化"):
+            return parent.parent
+        if parent.match(str(Path(*_PYTHON_RESEARCH_RELATIVE_PATH))):
+            return parent.parents[len(_PYTHON_RESEARCH_RELATIVE_PATH) - 1]
+    return None
+
+
 class ProjectDestinationError(ValueError):
     """The place a new project was asked to go is not acceptable; nothing was created."""
 
