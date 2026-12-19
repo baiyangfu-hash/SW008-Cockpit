@@ -184,7 +184,12 @@ class ConnectionRecoveryDialog(QDialog):
             self.report.setEnabled(False)
         self.content.addWidget(_label(message, "connectionUnknown", "notice"))
 
-    def show_detached(self, projects: tuple[CenterProject, ...]) -> None:
+    def show_detached(
+        self,
+        projects: tuple[CenterProject, ...],
+        *,
+        archived: tuple[CenterProject, ...] = (),
+    ) -> None:
         section = _card(self.content, "已解除接管的工程")
         section.addWidget(_label("来源 · 本机登记清单。请返回项目大厅，核对原目录和登记编号后由本人分步确认。", tone="source"))
         entries = [p for p in projects if p.status == "已解除接管" and not p.team_project]
@@ -192,17 +197,51 @@ class ConnectionRecoveryDialog(QDialog):
             section.addWidget(_label("本次未读到已解除接管的登记。"))
         for project in entries:
             state = project.recovery_state
+            missing_dir = not project.folder.is_dir()
             if state == "原登记待恢复":
                 hint = "原绑定待恢复 · 先在大厅选择「恢复原绑定…」，保留原账本"
             elif state == "绑定已恢复，仍未接管":
                 action = "重新接管…" if project.root == project.folder else "重新接管子工程…"
                 hint = f"绑定已恢复，仍未接管 · 须另行确认「{action}」"
+            elif not state and missing_dir:
+                hint = "原目录不存在或无法访问 · 原登记已保留，暂不能重新接管，请先核对原目录"
             elif not state:
-                hint = "已解除接管 · 原绑定未核验，重新接管前请核对原登记"
+                hint = "已解除接管 · 原绑定未核验，重新接管前请核对原登记并点击「重新接管…」"
             else:
                 hint = "原绑定未核验 · 请先核对原目录及 Git 身份"
-            section.addWidget(_label(
+            row = _label(
                 f"{' '.join(project.folder.parent.name.split())}/{' '.join(project.folder.name.split())}    {project.project_id}\n{hint}",
-                "detachedRegistration", "notice" if state else "",
-            ))
+                "detachedRegistration", "notice" if state or missing_dir else "",
+            )
+            row.setToolTip(str(project.folder))
+            section.addWidget(row)
+
+        hidden = _card(self.content, "已移出列表的工程")
+        hidden.addWidget(_label(
+            "来源 · 本机已隐藏登记清单。找回列表与重新接管分两步：先在大厅核对原目录并点击「接管本地目录…」恢复列表显示，再另行确认是否重新接管。",
+            tone="source",
+        ))
+        hidden_entries = [p for p in archived if p.archived and not p.team_project]
+        if not hidden_entries:
+            hidden.addWidget(_label("本次未读到已移出列表的登记。"))
+        for project in hidden_entries:
+            folder = str(project.folder)
+            display = "\u200b".join(folder[i:i + 24] for i in range(0, len(folder), 24))
+            missing_dir = not project.folder.is_dir()
+            status_label = project.display_status
+            if missing_dir:
+                hint = "原目录不存在或无法访问 · 原登记与账本已保留，请先核对原目录位置"
+            elif status_label == "原绑定不可用":
+                hint = "原绑定不可用 · 原登记与账本已保留；如需放回列表核对，请在大厅选择原目录后点击「接管本地目录…」"
+            else:
+                hint = f"{status_label} · 已移出大厅列表，原登记与账本已保留；请在大厅选择原目录后点击「接管本地目录…」恢复列表显示"
+            row = _label(
+                f"{' '.join(project.folder.parent.name.split())}/{' '.join(project.folder.name.split())}    {project.project_id}\n"
+                f"原目录    {display}\n{hint}",
+                "archivedRegistration", "notice" if missing_dir or status_label == "原绑定不可用" else "",
+            )
+            row.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            row.setAccessibleDescription(folder)
+            row.setToolTip(f"<qt>{escape(display).replace(' ', '&nbsp;')}</qt>")
+            hidden.addWidget(row)
         self.content.addStretch()
