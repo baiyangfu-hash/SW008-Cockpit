@@ -17,6 +17,7 @@ Rectangle {
     readonly property bool isVerified: hasSummary && root.summary.ok === true
     readonly property var blockedItems: hasSummary && root.summary.blocked_items ? root.summary.blocked_items : []
     readonly property var warningItems: hasSummary && root.summary.warning_items ? root.summary.warning_items : []
+    readonly property string warningSummary: hasSummary && root.summary.warning_summary ? root.summary.warning_summary : ""
     readonly property bool hasBlocked: blockedItems.length > 0 || (hasSummary && !isVerified)
 
     visible: root.hasProject
@@ -25,7 +26,7 @@ Rectangle {
     radius: Theme.radiusMd
     border.color: hasBlocked ? Theme.error : (warningItems.length > 0 ? Theme.warning : Theme.secondary)
     border.width: 1
-    implicitHeight: visible ? cardBody.implicitHeight + Theme.spacingMd * 2 : 0
+    implicitHeight: visible ? cardBody.implicitHeight + 20 : 0
 
     function reload(targetProjectId) {
         var pid = (typeof targetProjectId === "string") ? targetProjectId : root.projectId
@@ -35,7 +36,7 @@ Rectangle {
         }
         if (typeof pmCockpitBridge === "undefined")
             return
-        summary = pmCockpitBridge.readOnboardingSummary(pid)
+        pmCockpitBridge.requestOnboardingSummary(pid)
     }
 
     function clearReport() {
@@ -45,17 +46,33 @@ Rectangle {
     function openReport() {
         if (!root.projectId || typeof pmCockpitBridge === "undefined")
             return
-        reportPayload = pmCockpitBridge.readOnboardingReport(root.projectId)
+        reportPayload = {
+            title: "只读体检报告",
+            notice: "正在只读核验当前工程，不改文件、不授权 Agent 开工…",
+            markdown: "正在读取只读体检报告…"
+        }
         reportDialog.open()
+        pmCockpitBridge.requestOnboardingReport(root.projectId)
+    }
+
+    Connections {
+        target: typeof pmCockpitBridge !== "undefined" ? pmCockpitBridge : null
+        function onOnboardingSummaryFinished(pid, payload) {
+            if (pid === root.projectId)
+                root.summary = payload
+        }
+        function onOnboardingReportFinished(pid, payload) {
+            if (pid === root.projectId)
+                root.reportPayload = payload
+        }
     }
 
     onProjectIdChanged: {
+        summary = null
         if (reportDialog.visible) {
             clearReport()
             reportDialog.close()
         }
-        if (!projectId)
-            summary = null
     }
 
     function toneColor(tone) {
@@ -76,17 +93,17 @@ Rectangle {
         radius: Theme.radiusSm
         border.color: root.toneColor(chip.tone)
         border.width: 1
-        implicitHeight: chipRow.implicitHeight + 10
-        implicitWidth: cardBody.width > 0 ? Math.min(chipRow.implicitWidth + 16, cardBody.width) : chipRow.implicitWidth + 16
+        implicitHeight: chipRow.implicitHeight + 6
+        implicitWidth: cardBody.width > 0 ? Math.min(chipRow.implicitWidth + 14, cardBody.width) : chipRow.implicitWidth + 14
 
         RowLayout {
             id: chipRow
             anchors.centerIn: parent
-            spacing: 6
+            spacing: 5
             Rectangle {
-                width: 7
-                height: 7
-                radius: 4
+                width: 6
+                height: 6
+                radius: 3
                 color: root.toneColor(chip.tone)
             }
             Text {
@@ -96,7 +113,7 @@ Rectangle {
                 textFormat: Text.PlainText
                 elide: Text.ElideRight
                 maximumLineCount: 1
-                Layout.maximumWidth: cardBody.width > 60 ? cardBody.width - 36 : 420
+                Layout.maximumWidth: cardBody.width > 60 ? cardBody.width - 32 : 420
             }
         }
     }
@@ -104,9 +121,9 @@ Rectangle {
     component WizardButton: Button {
         id: wbtn
         property bool accent: false
-        implicitHeight: 30
-        leftPadding: 12
-        rightPadding: 12
+        implicitHeight: 28
+        leftPadding: 10
+        rightPadding: 10
         contentItem: Text {
             text: wbtn.text
             font.pixelSize: Theme.fontSizeSm
@@ -132,8 +149,10 @@ Rectangle {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: Theme.spacingMd
-        spacing: Theme.spacingSm
+        anchors.leftMargin: 12
+        anchors.rightMargin: 12
+        anchors.topMargin: 10
+        spacing: 5
 
         RowLayout {
             Layout.fillWidth: true
@@ -175,36 +194,40 @@ Rectangle {
             }
         }
 
-        Text {
-            objectName: "onboardingHandoffHeadline"
+        RowLayout {
             Layout.fillWidth: true
-            color: Theme.textPrimary
-            font.pixelSize: Theme.fontSizeMd
-            font.bold: true
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            text: root.hasSummary
-                  ? (root.summary.handoff_summary
-                     + (root.summary.open_counts_text
-                        && root.summary.handoff_summary.indexOf(root.summary.open_counts_text) < 0
-                        ? "  ·  " + root.summary.open_counts_text : ""))
-                  : "正在读取本工程只读体检状态…"
-        }
-
-        Text {
-            objectName: "onboardingNextStep"
-            Layout.fillWidth: true
-            color: root.hasBlocked ? Theme.warning : Theme.secondary
-            font.pixelSize: Theme.fontSizeSm
-            wrapMode: Text.WordWrap
-            textFormat: Text.PlainText
-            text: root.hasSummary ? ("下一步：" + root.summary.next_step) : ""
-            visible: text !== ""
+            spacing: Theme.spacingSm
+            Text {
+                objectName: "onboardingHandoffHeadline"
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeMd
+                font.bold: true
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                text: root.hasSummary
+                      ? (root.summary.handoff_summary
+                         + (root.summary.open_counts_text
+                            && root.summary.handoff_summary.indexOf(root.summary.open_counts_text) < 0
+                            ? "  ·  " + root.summary.open_counts_text : ""))
+                      : "正在读取本工程只读体检状态…"
+            }
+            Text {
+                objectName: "onboardingNextStep"
+                Layout.fillWidth: true
+                color: root.hasBlocked ? Theme.warning : Theme.secondary
+                font.pixelSize: Theme.fontSizeSm
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                maximumLineCount: 1
+                text: root.hasSummary ? ("下一步：" + root.summary.next_step) : ""
+                visible: text !== ""
+            }
         }
 
         Flow {
             Layout.fillWidth: true
-            spacing: Theme.spacingSm
+            spacing: 6
             visible: root.hasSummary
 
             StatusChip {
@@ -241,9 +264,13 @@ Rectangle {
             visible: root.warningItems.length > 0
             color: Theme.warning
             font.pixelSize: Theme.fontSizeSm
-            wrapMode: Text.WordWrap
+            elide: Text.ElideRight
+            maximumLineCount: 1
             textFormat: Text.PlainText
-            text: root.warningItems.map(function(line) { return "提醒 · " + line }).join("\n")
+            text: root.warningSummary || ("提醒 · " + root.warningItems.join("；"))
+            ToolTip.visible: warnHover.hovered && root.warningItems.length > 0
+            ToolTip.text: root.warningItems.join("\n")
+            HoverHandler { id: warnHover }
         }
 
         Text {
@@ -251,7 +278,8 @@ Rectangle {
             Layout.fillWidth: true
             color: Theme.textMuted
             font.pixelSize: Theme.fontSizeSm
-            wrapMode: Text.WordWrap
+            elide: Text.ElideRight
+            maximumLineCount: 1
             textFormat: Text.PlainText
             text: root.hasSummary && root.summary.read_boundary_note
                   ? root.summary.read_boundary_note
@@ -299,7 +327,7 @@ Rectangle {
                     Accessible.name: text
                     onClicked: {
                         root.reload(root.projectId)
-                        root.reportPayload = pmCockpitBridge.readOnboardingReport(root.projectId)
+                        pmCockpitBridge.requestOnboardingReport(root.projectId)
                     }
                 }
                 WizardButton {

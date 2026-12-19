@@ -8,11 +8,16 @@ writing files, touching Git, or requiring GitHub.
 
 from __future__ import annotations
 
+import json
+import os
 import sqlite3
+import stat
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 from auto_pm.application.core.agent_onboard_service import AgentOnboardError, AgentOnboardService
 from auto_pm.application.core.project_center import (
@@ -38,38 +43,83 @@ _BASELINE_GUIDANCE = {
     NO_COMMIT: "暂不能开隔离工位。请本人在本地 Git 工具中逐项核对文件和暂存区，排除敏感及无关文件后单独确认首次提交。",
     HAS_COMMIT: "执行仍须满足原工单、审批和工位条件。",
 }
+_IDENTITY_CHECK_IDS = frozenset({"project_binding", "control_root_identity", "ledger_and_orders"})
+
+
+def _is_regular_file(path: Path) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 
 def read_business_number(
     workspace_root: Path, project_root: Path, project_id: str, *, is_team: bool
 ) -> str:
-    """Read optional business metadata as a display hint only; never fabricate a number."""
+    """Read ONLY an explicitly declared business number; never infer from folder/project names."""
     if is_team:
         return project_id
     try:
         folder = require_safe_workspace_path(workspace_root, project_root, label="工程目录")
-        scanner = ProjectScanner(str(workspace_root))
-        require_safe_workspace_path(
-            folder, folder / scanner.COPIER_ANSWERS_FILE, label="工程元数据"
+
+        # 1. Explicit project_id in .copier-answers.yml (never fall back to dirname extraction).
+        answers_path = require_safe_workspace_path(
+            folder, folder / ProjectScanner.COPIER_ANSWERS_FILE, label="工程元数据"
         )
-        info = scanner.read_copier_answers(str(folder), identity_only=True)
-        if info is None:
-            require_safe_workspace_path(
-                folder, folder / scanner.PLC_JSON_FILE, label="工程元数据"
-            )
-            info = scanner.read_plc_json(str(folder), identity_only=True)
-        if info is None:
-            info = scanner.read_pm_session(str(folder))
-        if info and isinstance(info.project_id, str) and info.project_id.strip():
-            return " ".join(info.project_id.split())
-    except (OSError, RuntimeError, ValueError, TypeError, AttributeError):
+        if _is_regular_file(answers_path):
+            raw_answers = yaml.safe_load(answers_path.read_text(encoding="utf-8"))
+            if isinstance(raw_answers, dict):
+                explicit_id = raw_answers.get("project_id")
+                if isinstance(explicit_id, str) and explicit_id.strip():
+                    return " ".join(explicit_id.split())
+            return ""
+
+        # 2. Explicit project_id in .plc.json (never fall back to project name or folder basename).
+        plc_path = require_safe_workspace_path(
+            folder, folder / ProjectScanner.PLC_JSON_FILE, label="工程元数据"
+        )
+        if _is_regular_file(plc_path):
+            raw_plc = json.loads(plc_path.read_text(encoding="utf-8"))
+            if isinstance(raw_plc, dict):
+                explicit_id = raw_plc.get("project_id")
+                if isinstance(explicit_id, str) and explicit_id.strip():
+                    return " ".join(explicit_id.split())
+            return ""
+
+        # 3. Single unambiguous PM_SESSION_<BUSINESS_ID>.md anchor matching formal ID pattern.
+        anchors = [
+            entry
+            for entry in sorted(os.listdir(folder))
+            if ProjectScanner.is_pm_session_anchor(entry) and _is_regular_file(folder / entry)
+        ]
+        if len(anchors) == 1:
+            candidate = anchors[0][len(ProjectScanner.PM_SESSION_PREFIX) : -len(".md")].strip()
+            if ProjectScanner._PROJECT_ID_RE.fullmatch(candidate):
+                return candidate
+    except (OSError, RuntimeError, ValueError, TypeError, AttributeError, yaml.YAMLError):
         return ""
     return ""
 
 
+def _resolve_baseline_state(control_root: Path, report: dict[str, Any]) -> str:
+    """Reuse the onboard Git check result on the same control root to avoid duplicate Git calls."""
+    if not os.path.lexists(control_root / ".git"):
+        return NO_GIT
+    checks_by_id = {item["id"]: item for item in report.get("checks", ())}
+    git_check = checks_by_id.get("git_isolation_readiness")
+    if isinstance(git_check, dict):
+        status = git_check.get("status")
+        summary = str(git_check.get("summary") or "")
+        if status == "pass":
+            return HAS_COMMIT
+        if "尚无首次提交" in summary:
+            return NO_COMMIT
+    return baseline_status(control_root)
+
+
 def baseline_notice(control_root: Path, report: dict[str, Any]) -> tuple[str, str]:
     """Match Project Center's read-only baseline guidance without mutating Git."""
-    state = baseline_status(control_root)
+    state = _resolve_baseline_state(control_root, report)
     guidance = _BASELINE_GUIDANCE.get(state, "请先核对原控制根与 Git 状态，暂不进入施工。")
     if state != HAS_COMMIT and report["project"]["has_git"]:
         guidance += "  §5 的 Git 检查仅表示检测到仓库标记。"
@@ -114,7 +164,9 @@ def read_verified_onboarding(
     return handoff, report
 
 
-def _open_counts_text(report: dict[str, Any]) -> str:
+def _open_counts_text(report: dict[str, Any], *, identity_conflict: bool) -> str:
+    if identity_conflict:
+        return "账本状态未核验"
     if report.get("zero_orders") is True:
         return "当前工程零工单"
     pointers = report["resume_pointers"]
@@ -170,9 +222,21 @@ def build_onboarding_summary(
             for item in checks
             if item["status"] == "warn"
         ]
+        warning_labels = [item["label"] for item in checks if item["status"] == "warn"]
 
         handoff_summary, next_step = checked_guidance(
             report, bool(blocked_items), blocked_hint="先核对上方阻断项。"
+        )
+        identity_conflict = bool(
+            report["conflicts"]
+            or report.get("stage") == "conflict"
+            or report.get("next_action") == "RESOLVE_CONFLICTS"
+            or report["read_boundary"].get("mode") == "unreadable"
+            or handoff_summary == "无法核验"
+            or any(
+                item["id"] in _IDENTITY_CHECK_IDS and item["status"] == "blocked"
+                for item in checks
+            )
         )
         is_team = project["source"] != "personal-workspace"
         business_id = read_business_number(
@@ -207,8 +271,13 @@ def build_onboarding_summary(
             spec_status = spec_summary
 
         counts = Counter(item["status"] for item in checks)
+        warning_summary = (
+            f"提醒：{'、'.join(warning_labels)}（详见「查看只读体检报告」）"
+            if warning_labels
+            else ""
+        )
         return {
-            "ok": True,
+            "ok": not identity_conflict,
             "read_only": True,
             "project_id": str(project["project_id"]),
             "project_name": name,
@@ -219,10 +288,10 @@ def build_onboarding_summary(
             "stack": str(project["stack"]),
             "stage": str(report["stage"]),
             "next_action": str(report["next_action"]),
-            "zero_orders": report["zero_orders"],
+            "zero_orders": None if identity_conflict else report["zero_orders"],
             "handoff_summary": handoff_summary,
             "next_step": next_step,
-            "open_counts_text": _open_counts_text(report),
+            "open_counts_text": _open_counts_text(report, identity_conflict=identity_conflict),
             "baseline_state": state,
             "git_status": _git_chip(state, report, git_check),
             "git_tone": git_check["status"],
@@ -237,6 +306,7 @@ def build_onboarding_summary(
             "approval_detail": approval_check["summary"],
             "blocked_items": blocked_items,
             "warning_items": warning_items,
+            "warning_summary": warning_summary,
             "counts": {
                 "pass": counts["pass"],
                 "blocked": counts["blocked"],
@@ -245,7 +315,7 @@ def build_onboarding_summary(
             },
             "report_notice": notice,
             "read_boundary_note": _READ_BOUNDARY_NOTE,
-            "problem": "",
+            "problem": "；".join(blocked_items) if identity_conflict else "",
         }
     except AgentOnboardError as error:
         problem = str(error) or "当前工程身份或原账本未核验，请前往工程中心重新核对。"
@@ -284,6 +354,7 @@ def unverified_onboarding_summary(project_id: str, problem: str) -> dict[str, An
         "approval_detail": "",
         "blocked_items": [problem],
         "warning_items": [],
+        "warning_summary": "",
         "counts": {"pass": 0, "blocked": 1, "warn": 0, "unchecked": 0},
         "report_notice": "请在原工程重新核验。查看报告不授权 Agent 开工。",
         "read_boundary_note": _READ_BOUNDARY_NOTE,

@@ -37,18 +37,41 @@ Item {
     property string dailyReceipt: ""
     property bool routingInitialized: false
     property string _watchedProjectId: ""
+    function boardCardKey(card) {
+        return [
+            card.mission_id || "",
+            card.version || 0,
+            card.state_label || "",
+            card.workstation_status || "",
+            card.run_id || "",
+            card.workstation_owner || "",
+            card.workstation_path || "",
+            card.workstation_branch || "",
+            card.note || "",
+            card.acceptance_pending === true ? "1" : "0",
+            card.can_accept === true ? "1" : "0",
+            card.can_focus === true ? "1" : "0"
+        ].join(":")
+    }
     readonly property string onboardingDataFingerprint: (
-        (dailyQueue && dailyQueue.notes ? dailyQueue.notes.length : 0) + "|"
+        (dailyQueue && dailyQueue.notes
+         ? dailyQueue.notes.map(function(n) { return n.note_id || "" }).join(",")
+         : "") + "|"
         + (dailyQueue && dailyQueue.items
-           ? dailyQueue.items.map(function(i) { return (i.item_id || "") + ":" + (i.status || "") }).join(",")
+           ? dailyQueue.items.map(function(i) { return (i.item_id || "") + ":" + (i.status || "") + ":" + (i.route || "") }).join(",")
            : "") + "|"
-        + pendingCards.length + "|"
-        + planningWorkflow.length + "|"
-        + boards.map(function(b) {
-            return (b.project_id || "") + ":"
-                + (b.active ? b.active.length : 0) + ":"
-                + (b.waiting ? b.waiting.length : 0) + ":"
-                + (b.parked ? b.parked.length : 0)
+        + pendingCards.filter(function(c) { return !selectedProjectId || c.project_id === selectedProjectId }).map(function(c) {
+            return (c.request_id || "") + ":" + (c.revision || 0) + ":" + (c.approval_stage || "") + ":" + (c.can_approve === true ? "1" : "0") + ":" + (c.plan_hash || "")
+        }).join(",") + "|"
+        + planningWorkflow.filter(function(w) { return !selectedProjectId || w.project_id === selectedProjectId }).map(function(w) {
+            return (w.request_id || "") + ":" + (w.revision || 0) + ":" + (w.next_action || "")
+        }).join(",") + "|"
+        + boards.filter(function(b) { return !selectedProjectId || b.project_id === selectedProjectId }).map(function(b) {
+            var all = [].concat(b.active || [], b.waiting || [], b.parked || [], b.closed || [])
+            return (b.project_id || "") + ":" + all.map(boardCardKey).join(";")
+        }).join(",") + "|"
+        + cards.filter(function(c) { return !selectedProjectId || c.project_id === selectedProjectId }).map(function(c) {
+            return (c.project_id || "") + ":" + (c.mission_id || "") + ":" + (c.progress || "") + ":" + (c.current_owner || "") + ":" + (c.user_action || "") + ":" + (c.completion_state || "")
         }).join(",")
     )
     onOnboardingDataFingerprintChanged: {
@@ -287,45 +310,6 @@ Item {
             }
 
             GroupBox {
-                title: "GitHub（可选）"
-                Layout.fillWidth: true
-
-                ColumnLayout {
-                    width: parent.width
-                    spacing: Theme.spacingXs
-
-                    RowLayout {
-                        spacing: Theme.spacingSm
-                        Button {
-                            objectName: "githubGoOfflineButton"
-                            text: "进入离线模式"
-                            enabled: !!root.github && root.github.active
-                            onClicked: root.github.setActive(false)
-                        }
-                        Button {
-                            objectName: "githubGoOnlineButton"
-                            text: "尝试上线"
-                            enabled: !!root.github && root.github.state !== "checking"
-                            onClicked: {
-                                if (root.github.active)
-                                    root.github.refresh()
-                                else
-                                    root.github.setActive(true)
-                            }
-                        }
-                    }
-                    Label {
-                        objectName: "githubConnectionStatus"
-                        Layout.fillWidth: true
-                        color: Theme.textSecondary
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.github ? root.github.message : ""
-                    }
-                }
-            }
-
-            GroupBox {
                 title: "提出一件事"
                 Layout.fillWidth: true
 
@@ -488,6 +472,45 @@ Item {
                                   ? "PRE_AUTH · " + root.planningDraft.scope_status : ""
                             color: Theme.textSecondary
                         }
+                    }
+                }
+            }
+
+            GroupBox {
+                title: "GitHub（可选）"
+                Layout.fillWidth: true
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: Theme.spacingXs
+
+                    RowLayout {
+                        spacing: Theme.spacingSm
+                        Button {
+                            objectName: "githubGoOfflineButton"
+                            text: "进入离线模式"
+                            enabled: !!root.github && root.github.active
+                            onClicked: root.github.setActive(false)
+                        }
+                        Button {
+                            objectName: "githubGoOnlineButton"
+                            text: "尝试上线"
+                            enabled: !!root.github && root.github.state !== "checking"
+                            onClicked: {
+                                if (root.github.active)
+                                    root.github.refresh()
+                                else
+                                    root.github.setActive(true)
+                            }
+                        }
+                    }
+                    Label {
+                        objectName: "githubConnectionStatus"
+                        Layout.fillWidth: true
+                        color: Theme.textSecondary
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.github ? root.github.message : ""
                     }
                 }
             }

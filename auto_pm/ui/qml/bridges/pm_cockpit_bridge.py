@@ -202,6 +202,59 @@ class _EvidenceWorker(QRunnable):
             self.done = True
 
 
+class _OnboardingWorker(QRunnable):
+    """Run one read-only onboarding summary or report away from the QML main thread."""
+
+    def __init__(
+        self,
+        kind: str,
+        project_id: str,
+        seq: int,
+        workspace_root: Path,
+        control_root: Path,
+        read_handoff: Any,
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.project_id = project_id
+        self.seq = seq
+        self._workspace_root = workspace_root
+        self._control_root = control_root
+        self._read_handoff = read_handoff
+        self.setAutoDelete(False)
+        self.result: dict[str, Any] | None = None
+        self.done = False
+
+    def run(self) -> None:
+        try:
+            if self.kind == "report":
+                self.result = build_onboarding_report(
+                    self.project_id,
+                    workspace_root=self._workspace_root,
+                    control_root=self._control_root,
+                    read_handoff=self._read_handoff,
+                )
+            else:
+                self.result = build_onboarding_summary(
+                    self.project_id,
+                    workspace_root=self._workspace_root,
+                    control_root=self._control_root,
+                    read_handoff=self._read_handoff,
+                )
+        except Exception:  # noqa: BLE001 - UI must never receive raw exceptions or paths
+            log.exception("Onboarding %s read failed: %s", self.kind, self.project_id)
+            if self.kind == "report":
+                self.result = unverified_onboarding_report(
+                    self.project_id, "当前工程身份或原账本无法核验"
+                )
+            else:
+                self.result = unverified_onboarding_summary(
+                    self.project_id, "当前工程身份或原账本未核验，请前往工程中心重新核对。"
+                )
+        finally:
+            self.done = True
+
+
 class PmCockpitBridge(QObject):
     """Expose the planning draft and explicit user confirmations to QML."""
 
@@ -212,6 +265,8 @@ class PmCockpitBridge(QObject):
     evidenceFinished = Signal(cast(type[object], "QVariant"))
     closureFinished = Signal(str, bool, str)
     scopeApprovalFinished = Signal(str, bool, str)
+    onboardingSummaryFinished = Signal(str, cast(type[object], "QVariant"))
+    onboardingReportFinished = Signal(str, cast(type[object], "QVariant"))
 
     def __init__(
         self,
@@ -268,6 +323,12 @@ class PmCockpitBridge(QObject):
         self._evidence_poll_timer = QTimer(self)
         self._evidence_poll_timer.setInterval(50)
         self._evidence_poll_timer.timeout.connect(self._poll_evidence_worker)
+        self._onboarding_workers: list[_OnboardingWorker] = []
+        self._onboarding_summary_seq = 0
+        self._onboarding_report_seq = 0
+        self._onboarding_poll_timer = QTimer(self)
+        self._onboarding_poll_timer.setInterval(40)
+        self._onboarding_poll_timer.timeout.connect(self._poll_onboarding_workers)
         self._snapshot_poll_timer = QTimer(self)
         self._snapshot_poll_timer.setInterval(50)
         self._snapshot_poll_timer.timeout.connect(self._poll_snapshot_worker)
@@ -592,6 +653,62 @@ class PmCockpitBridge(QObject):
             return {"problem": str(error)}
         except (RuntimeError, OSError, ValueError, sqlite3.Error, KeyError, TypeError):
             return {"problem": "变更来源或单据未核验，请核对原登记和文件。"}
+
+    @Slot(str)
+    def requestOnboardingSummary(self, project_id: str) -> None:
+        """Queue one read-only onboarding summary inspection off the QML main thread."""
+        pid = project_id.strip()
+        self._onboarding_summary_seq += 1
+        seq = self._onboarding_summary_seq
+        if self._closing or not self._snapshot_delivery_enabled:
+            return
+        if not pid or (self._daily_project and pid != self._daily_project):
+            self.onboardingSummaryFinished.emit(
+                pid, unverified_onboarding_summary(pid, "当前工程与选择不符，未核验。请重新选择工程。")
+            )
+            return
+        self._start_onboarding_worker("summary", pid, seq)
+
+    @Slot(str)
+    def requestOnboardingReport(self, project_id: str) -> None:
+        """Queue one read-only Markdown onboarding report off the QML main thread."""
+        pid = project_id.strip()
+        self._onboarding_report_seq += 1
+        seq = self._onboarding_report_seq
+        if self._closing or not self._snapshot_delivery_enabled:
+            return
+        if not pid or (self._daily_project and pid != self._daily_project):
+            self.onboardingReportFinished.emit(
+                pid, unverified_onboarding_report(pid, "当前工程与选择不符，未核验")
+            )
+            return
+        self._start_onboarding_worker("report", pid, seq)
+
+    def _start_onboarding_worker(self, kind: str, project_id: str, seq: int) -> None:
+        worker = _OnboardingWorker(
+            kind,
+            project_id,
+            seq,
+            self._workspace_root,
+            self._studio_root,
+            self.project_handoff,
+        )
+        self._onboarding_workers.append(worker)
+        try:
+            self._thread_pool.start(worker)
+        except RuntimeError:
+            self._onboarding_workers.remove(worker)
+            if kind == "report":
+                self.onboardingReportFinished.emit(
+                    project_id, unverified_onboarding_report(project_id, "体检任务未能进入后台")
+                )
+            else:
+                self.onboardingSummaryFinished.emit(
+                    project_id, unverified_onboarding_summary(project_id, "体检任务未能进入后台，请重试。")
+                )
+            return
+        if not self._onboarding_poll_timer.isActive():
+            self._onboarding_poll_timer.start()
 
     @Slot(str, result="QVariant")
     def readOnboardingSummary(self, project_id: str) -> dict[str, Any]:
@@ -935,6 +1052,25 @@ class PmCockpitBridge(QObject):
             "message": "",
         })
 
+    def _poll_onboarding_workers(self) -> None:
+        still_running: list[_OnboardingWorker] = []
+        for worker in self._onboarding_workers:
+            if not worker.done:
+                still_running.append(worker)
+                continue
+            if not self._snapshot_delivery_enabled or self._closing:
+                continue
+            if self._daily_project and worker.project_id != self._daily_project:
+                continue
+            if worker.kind == "report":
+                if worker.seq == self._onboarding_report_seq and worker.result is not None:
+                    self.onboardingReportFinished.emit(worker.project_id, worker.result)
+            elif worker.seq == self._onboarding_summary_seq and worker.result is not None:
+                self.onboardingSummaryFinished.emit(worker.project_id, worker.result)
+        self._onboarding_workers = still_running
+        if not self._onboarding_workers:
+            self._onboarding_poll_timer.stop()
+
     def pending_tasks(self) -> tuple[str, ...]:
         """Names of the background tasks that have been started and have not finished."""
         workers: list[_StartWorker | _CloseWorker | _ScopeApprovalWorker | _SnapshotWorker | _EvidenceWorker | None] = [
@@ -956,10 +1092,11 @@ class PmCockpitBridge(QObject):
             if not self._thread_pool.waitForDone(timeout_ms):
                 return False
         else:
-            while self.pending_tasks():
+            while self.pending_tasks() or any(not w.done for w in self._onboarding_workers):
                 if time.monotonic() >= deadline:
                     return False
                 time.sleep(0.02)
+        self._onboarding_workers.clear()
         # Reap the cancelled optional GitHub probe child without blocking normal local operations.
         while self._github.pending():
             if time.monotonic() >= deadline:
@@ -971,6 +1108,7 @@ class PmCockpitBridge(QObject):
     def _disable_snapshot_delivery(self, *_args: object) -> None:
         self._start_poll_timer.stop()
         self._evidence_poll_timer.stop()
+        self._onboarding_poll_timer.stop()
         self._close_poll_timer.stop()
         self._approve_poll_timer.stop()
         self.stopSnapshotRefresh()
