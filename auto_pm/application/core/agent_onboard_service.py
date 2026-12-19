@@ -459,8 +459,11 @@ class AgentOnboardService:
             "1. 获取正式报告时，仅将末行参数数组最后的 --json 换成 --report，保留项目、身份和其余参数。"
             "直接交付驾驶舱输出的 Markdown 正文，不改写。模型解读另列，不改变事实或授权。"
             "机器读取保留 --json。仅读取此项目的体检结果与列出的文档，停下等我提需求；\n"
-            "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。"
-            "凡涉及新增/修改文件或起草待批范围卡的变更需求，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
+            "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。\n"
+            "   - 若体检报告 §2 确认存在唯一已批准活跃工单且续办动作为 RESUME_WORKSTATION / FIX_AND_RESUBMIT，"
+            "经我明确确认沿该原单继续后，直接按 §2 给出的原工位、原批准范围、原验收标准与最近断点续办未完步骤，"
+            "不要新建工单、不要重做已完成断点，无需对该原单重跑新需求澄清闸门；\n"
+            "   - 凡提出新变更需求、扩大原批准范围或起草新待批范围卡，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
             + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
             "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
@@ -495,8 +498,14 @@ class AgentOnboardService:
         context, project_root, _slot, base_identity = self._resolve_single_project(
             project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
-        identity, _, _ = self._handoff_identity(
+        identity, team_store, _team_ledger_present = self._handoff_identity(
             base_identity, team_project=context.subject.source != "personal-workspace", expected=expect_identity.strip(),
+        )
+        active_approved_mission = self._read_single_resumable_mission(
+            context.subject_project_id,
+            has_conflicts=bool(context.conflicts) or self._workspace_root != self._control_root,
+            store=team_store,
+            workspace_ledger=identity.startswith("team-workspace:"),
         )
         assessment = assess_requirement_clarity(
             objective,
@@ -565,11 +574,65 @@ class AgentOnboardService:
             "specifications": specifications,
             "questions": questions,
             "validated_scope_paths": validated_scopes,
+            **(
+                {"active_approved_mission": active_approved_mission}
+                if active_approved_mission is not None
+                else {}
+            ),
             "protocol": {
                 "must_ask_user_before_scope_card": True,
                 "no_edits_before_scope_approval": True,
                 "no_run_lease_worktree_before_approval": True,
             },
+        }
+
+    def _read_single_resumable_mission(
+        self,
+        project_id: str,
+        *,
+        has_conflicts: bool,
+        store: IntakeStore | None = None,
+        workspace_ledger: bool = False,
+    ) -> dict[str, Any] | None:
+        """Read-only lookup of a single verified resumable active mission (never creates a ledger)."""
+        if has_conflicts:
+            return None
+        ledger_present, orders, ledger_err = self._inspect_ledger(
+            project_id, store=store, workspace_ledger=workspace_ledger
+        )
+        if not ledger_present or ledger_err or orders["parked_missions"]:
+            return None
+        active_missions = orders["active_missions"]
+        if len(active_missions) != 1:
+            return None
+        m = active_missions[0]
+        if (
+            m["resume_action"] not in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
+            or not m["run_id"]
+            or not m["checkpoint_id"]
+            or not m["workstation_path"]
+            or not m["scope_paths"]
+        ):
+            return None
+        if m["approved_specifications"] and m["specification_verification"] == "unverified":
+            return None
+        return {
+            "mission_id": m["mission_id"],
+            "request_id": m["request_id"],
+            "change_id": m["change_id"],
+            "run_id": m["run_id"],
+            "checkpoint_id": m["checkpoint_id"],
+            "checkpoint_summary": m["checkpoint_summary"],
+            "workstation_path": m["workstation_path"],
+            "workstation_owner": m["workstation_owner"],
+            "scope_paths": m["scope_paths"],
+            "declared_dirty_paths": m["declared_dirty_paths"],
+            "acceptance_criteria": m["acceptance_criteria"],
+            "resume_action": m["resume_action"],
+            "note": (
+                "当前工程存在唯一已批准活跃工单；若本次仅经负责人确认沿原单原批准范围在原工位续办未完步骤，"
+                "无需重走新需求澄清或新建工单；若要提出新需求或扩大修改范围，请继续按本澄清闸门补齐问题。"
+            ),
         }
 
     def _inspect_ledger(
@@ -727,10 +790,16 @@ class AgentOnboardService:
                     spec_verification, approved_specifications = order_specification_status(
                         self._control_root, card.spec_sources, card.spec_content_sha256,
                     )
+                approved_scope_paths = list(mission.authority.scope_paths)
+                declared_dirty_paths = list(mission.authority.routing.declared_dirty_paths)
+                approved_acceptance = list(mission.acceptance_criteria)
                 if check_station and issue:
                     ws_status = issue
                     resume_action = "REVIEW_HANDOFF_EVIDENCE"
                     workstation_path = workstation_branch = ""
+                    approved_scope_paths = []
+                    declared_dirty_paths = []
+                    approved_acceptance = []
                 elif (approved_specifications and spec_verification == "unverified"
                       and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT",
                                             "RESUME_PARKED"}):
@@ -747,6 +816,9 @@ class AgentOnboardService:
                     "checkpoint_summary": checkpoint.summary if checkpoint else "",
                     "approved_specifications": approved_specifications,
                     "specification_verification": spec_verification,
+                    "scope_paths": approved_scope_paths,
+                    "declared_dirty_paths": declared_dirty_paths,
+                    "acceptance_criteria": approved_acceptance,
                     "workstation_path": workstation_path,
                     "workstation_branch": workstation_branch,
                     "workstation_owner": workstation_owner,
@@ -1201,6 +1273,9 @@ class AgentOnboardService:
                     "checkpoint_summary": m["checkpoint_summary"],
                     "approved_specifications": m["approved_specifications"],
                     "specification_verification": m["specification_verification"],
+                    "scope_paths": m["scope_paths"],
+                    "declared_dirty_paths": m["declared_dirty_paths"],
+                    "acceptance_criteria": m["acceptance_criteria"],
                     "workstation_path": m["workstation_path"],
                     "workstation_owner": m["workstation_owner"],
                     "workstation_status": m["workstation_status"],

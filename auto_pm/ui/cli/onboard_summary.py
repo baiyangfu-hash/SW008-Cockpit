@@ -335,6 +335,10 @@ def render_onboard_text(report: dict[str, Any]) -> str:
                     details.append(f"  历史断点引用：『{checkpoint_summary}』")
             if show_station(handoff, row):
                 details.append(f"  原工位 {row['workstation_path']}")
+                if row.get("scope_paths"):
+                    details.append("  原批准范围 " + "、".join(str(p) for p in row["scope_paths"]))
+                if row.get("acceptance_criteria"):
+                    details.append("  原验收标准 " + "；".join(str(a) for a in row["acceptance_criteria"]))
         for note in pointers["open_notes"]:
             details.append(f"  待澄清原话 {note['note_id']} · 请求 {note['request_id']}")
         for item in pointers["open_triage_items"]:

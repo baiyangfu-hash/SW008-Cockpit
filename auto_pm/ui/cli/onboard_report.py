@@ -178,6 +178,37 @@ def _render(r: dict[str, Any]) -> str:
             lines.append(f"  - 历史断点引用 {_quote(row['checkpoint_summary'])}")
         if show_station(handoff, row):
             lines.append(f"  - 原工位 {_quote(row['workstation_path'])}")
+            scope_paths = row.get("scope_paths") or ()
+            declared_dirty = row.get("declared_dirty_paths") or ()
+            acceptance = row.get("acceptance_criteria") or ()
+            if scope_paths:
+                lines.append(
+                    "  - 原批准范围 " + "、".join(_quote(str(p)) for p in scope_paths)
+                )
+            if declared_dirty:
+                lines.append(
+                    "  - 原申报改动清单 " + "、".join(_quote(str(p)) for p in declared_dirty)
+                )
+            if acceptance:
+                lines.append(
+                    "  - 原验收标准 " + "；".join(_quote(str(a)) for a in acceptance)
+                )
+            if row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
+                lines.append(
+                    "  - 续办指引：经本人确认沿此原单继续后，直接在上方原工位内仅修改原批准范围文件完成未完步骤，"
+                    "不新建工单、不重做已完成断点，无需对此原单重走 `agent clarify`。"
+                )
+                owner = str(row.get("workstation_owner") or "manual:<provider>")
+                checkpoint_cmd = (
+                    f"continuity checkpoint create --checkpoint-id <新断点ID>"
+                    f" --run-id {row['run_id']} --owner {owner} --lease-wallet"
+                    " --summary <摘要> --evidence <证据> --idempotency-key <幂等键>"
+                )
+                lines.append(
+                    f"  - 断点与交件边界：阶段完成后可用 {_quote(checkpoint_cmd)} 记录新断点；"
+                    "正式交件需执行 `agent desk submit`（需本机已配置 `AUTO_PM_AGENT` 与 `AUTO_PM_DESK_CREDENTIAL_FILE`，"
+                    "凭据永不写入剪贴板；若本会话未配置凭据，完成原工位改动并记录新断点后停在现场说明缺少凭据环境变量即可）。"
+                )
     lines.extend(
         [
             "",
