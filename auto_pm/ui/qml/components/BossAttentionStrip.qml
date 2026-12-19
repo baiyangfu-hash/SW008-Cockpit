@@ -134,7 +134,7 @@ Rectangle {
                 projectId: note.project_id || root.selectedProjectId || "",
                 projectName: note.project_id || root.selectedProjectId || "当前工程",
                 title: note.title || note.original_words || note.note_id || "未整理原话",
-                detail: "请在下方收件箱点「继续分诊」完成整理",
+                detail: "请在下方收件箱点「载入原需求」回填表单，补齐后点「继续提交分诊」",
                 actionable: false,
                 blockedReason: ""
             })

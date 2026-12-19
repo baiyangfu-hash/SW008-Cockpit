@@ -35,7 +35,13 @@ Item {
     property var dailyScope: null
     property string rawNoteId: ""
     property string dailyReceipt: ""
+    property string dailyReceiptTone: "info"
     property bool routingInitialized: false
+    property bool _mutatingDailyForm: false
+    property var _pendingReloadNote: null
+    property string _pendingDiscardKind: ""
+    property var _pendingDiscardFields: []
+    readonly property var _dailyRouteLabels: ({DISCUSSION: "讨论", LOG: "轻改日志", CARD: "轻卡", FORMAL: "正式范围卡"})
     property string _watchedProjectId: ""
     function boardCardKey(card) {
         return [
@@ -101,12 +107,176 @@ Item {
     }
 
     function clearDailyInput() {
-        rawNoteId = ""
-        planningObjective.clear()
-        planningAcceptance.clear()
-        optionsOpen.checked = false
-        routingInitialized = false
-        planningKind.currentIndex = -1
+        _mutatingDailyForm = true
+        try {
+            rawNoteId = ""
+            planningObjective.clear()
+            planningAcceptance.clear()
+            optionsOpen.checked = false
+            routingInitialized = false
+            planningKind.currentIndex = -1
+        } finally {
+            _mutatingDailyForm = false
+        }
+    }
+
+    function markDailyEdited() {
+        if (_mutatingDailyForm)
+            return
+        if (dailyReceipt !== "") {
+            dailyReceipt = ""
+            dailyReceiptTone = "info"
+        }
+    }
+
+    function unsavedDailyInputs() {
+        var filled = []
+        if (!rawNoteId && planningObjective.text.trim())
+            filled.push("需求原话")
+        if (!rawNoteId && planningKind.currentIndex >= 0)
+            filled.push("类别")
+        if (planningAcceptance.text.trim())
+            filled.push("验收条件")
+        var advanced = routing.item
+        if (advanced) {
+            if (advanced.route && advanced.route !== "AUTO")
+                filled.push("办理方式")
+            if (advanced.domain && advanced.domain.trim())
+                filled.push("技术域")
+            if (advanced.files && advanced.files.trim())
+                filled.push("拟改文件")
+            var currentKind = (planningKind.currentValue || "iteration").toUpperCase()
+            if (currentKind === "CHANGE" && advanced.changeAction && advanced.changeAction !== "MODIFY")
+                filled.push("变更动作")
+            if (currentKind === "URGENT" && advanced.urgentCriterion)
+                filled.push("紧急原因")
+        }
+        return filled
+    }
+
+    function applyResumeNote(note) {
+        if (!note)
+            return
+        _mutatingDailyForm = true
+        try {
+            clearDailyInput()
+            _mutatingDailyForm = true
+            rawNoteId = note.note_id
+            planningObjective.text = note.original_words
+            planningKind.currentIndex = planningKind.indexOfValue((note.kind_hint || "iteration").toLowerCase())
+            planningAcceptance.clear()
+            optionsOpen.checked = true
+            dailyReceiptTone = "info"
+            dailyReceipt = "已载入原话 " + note.note_id + " 到上方表单（尚未提交）。补齐信息后请点「继续提交分诊」。"
+            entryScroll.contentY = 0
+        } finally {
+            _mutatingDailyForm = false
+        }
+    }
+
+    function requestResumeNote(note) {
+        var filled = unsavedDailyInputs()
+        if (filled.length > 0) {
+            _pendingReloadNote = note
+            _pendingDiscardKind = "reload"
+            _pendingDiscardFields = filled
+            discardDailyDialog.open()
+            return
+        }
+        applyResumeNote(note)
+    }
+
+    function requestClearDaily() {
+        var filled = unsavedDailyInputs()
+        if (filled.length > 0) {
+            _pendingReloadNote = null
+            _pendingDiscardKind = "clear"
+            _pendingDiscardFields = filled
+            discardDailyDialog.open()
+            return
+        }
+        clearDailyInput()
+        dailyReceipt = ""
+        dailyReceiptTone = "info"
+    }
+
+    Dialog {
+        id: discardDailyDialog
+        objectName: "discardDailyDialog"
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(520, parent ? parent.width - 48 : 480)
+        modal: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        padding: Theme.spacingLg
+        palette.button: "#203047"
+        palette.buttonText: Theme.textPrimary
+        palette.window: Theme.surface
+        palette.windowText: Theme.textPrimary
+        background: Rectangle {
+            color: Theme.background
+            radius: Theme.radiusLg
+            border.color: Theme.warning
+            border.width: 1
+        }
+        onClosed: {
+            root._pendingReloadNote = null
+            root._pendingDiscardKind = ""
+            root._pendingDiscardFields = []
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spacingMd
+            Text {
+                text: root._pendingDiscardKind === "reload" ? "确认重新载入原需求？" : "确认清空并另提一件事？"
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeLg
+                font.bold: true
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+            }
+            Text {
+                objectName: "discardDailyMessage"
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSizeSm
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                Layout.fillWidth: true
+                text: root._pendingDiscardKind === "reload" && root._pendingReloadNote
+                      ? ("载入原话 " + root._pendingReloadNote.note_id
+                         + " 将清空当前表单里尚未提交的补填内容：" + root._pendingDiscardFields.join("、")
+                         + "。\n\n如要提交当前补填内容，请点「取消（保留已填）」返回表单，然后点击「继续提交分诊」。")
+                      : ("切换到新事项将清空当前表单里尚未提交的补填内容：" + root._pendingDiscardFields.join("、")
+                         + "。\n已保留的原话仍会留在下方收件箱，不会丢失。")
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                Button {
+                    objectName: "discardDailyCancel"
+                    text: "取消（保留已填）"
+                    Accessible.name: text
+                    onClicked: discardDailyDialog.close()
+                }
+                Button {
+                    objectName: "discardDailyConfirm"
+                    text: root._pendingDiscardKind === "reload" ? "清空并载入" : "清空并另提"
+                    Accessible.name: text
+                    onClicked: {
+                        var kind = root._pendingDiscardKind
+                        var note = root._pendingReloadNote
+                        discardDailyDialog.close()
+                        if (kind === "reload" && note) {
+                            root.applyResumeNote(note)
+                        } else {
+                            root.clearDailyInput()
+                            root.dailyReceipt = ""
+                            root.dailyReceiptTone = "info"
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Components.ChangeReviewDialog {
@@ -115,9 +285,12 @@ Item {
     }
 
     onSelectedProjectIdChanged: {
+        if (discardDailyDialog.visible)
+            discardDailyDialog.close()
         dailyQueue = {notes:[], items:[]}
         dailyScope = null
         dailyReceipt = ""
+        dailyReceiptTone = "info"
         clearDailyInput()
         pmCockpitBridge.watchDailyQueue(selectedProjectId)
         _watchedProjectId = selectedProjectId
@@ -132,22 +305,35 @@ Item {
             planningAcceptance.text, advanced ? advanced.domain : "",
             advanced ? advanced.changeAction : "MODIFY", advanced ? advanced.urgentCriterion : "")
         if (!outcome.success) {
-            rawNoteId = outcome.note_id || rawNoteId
-            dailyReceipt = (rawNoteId ? rawNoteId + " · 原话已保留。" : "") + outcome.message
-            optionsOpen.checked = true
+            _mutatingDailyForm = true
+            try {
+                rawNoteId = outcome.note_id || rawNoteId
+                optionsOpen.checked = true
+                dailyReceiptTone = "error"
+                dailyReceipt = (rawNoteId ? rawNoteId + " · 原话已保留（尚未生成分诊单）。" : "") + outcome.message
+            } finally {
+                _mutatingDailyForm = false
+            }
             return
         }
-        dailyReceipt = outcome.item.item_id + " · 已提出分诊建议。请在收件箱核对。"
+        var routeLabel = _dailyRouteLabels[outcome.item.route] || outcome.item.route || ""
         clearDailyInput()
+        dailyReceiptTone = "success"
+        dailyReceipt = outcome.item.item_id + " · 已提出分诊建议"
+            + (routeLabel ? "（" + routeLabel + "）" : "") + "。请在下方收件箱核对并确认或退回。"
     }
 
     function reviewDaily(projectId, itemId, hash, pin, reject) {
         if (projectId !== selectedProjectId) {
+            dailyReceiptTone = "error"
             dailyReceipt = "所选工程已改变，请重新打开原工程的分诊单。"
             return
         }
         var outcome = pmCockpitBridge.decideDailyItem(projectId, itemId, hash, pin, reject)
-        dailyReceipt = outcome.success ? (itemId + (reject ? " · 已退回。" : " · 已确认办理方式。")) : outcome.message
+        dailyReceiptTone = outcome.success ? "success" : "error"
+        dailyReceipt = outcome.success
+            ? (itemId + (reject ? " · 已退回，不会建工单。" : " · 已确认办理方式。"))
+            : outcome.message
         if (outcome.success && !reject && outcome.item.route === "FORMAL")
             showScope(itemId)
     }
@@ -155,7 +341,10 @@ Item {
     function showScope(itemId) {
         var result = pmCockpitBridge.dailyScope(selectedProjectId, itemId)
         dailyScope = result.success ? result.scope : null
-        if (!result.success) dailyReceipt = result.message
+        if (!result.success) {
+            dailyReceiptTone = "error"
+            dailyReceipt = result.message
+        }
     }
     signal copyHandoffRequested(string projectId, string requestId)
     signal planningDraftRequested(string projectId, string objective, string acceptanceText, string kind)
@@ -346,11 +535,33 @@ Item {
                             onClicked: {
                                 var outcome = pmCockpitBridge.copyProjectOnboardHandoff(root.selectedProjectId)
                                 if (outcome.success) {
+                                    root.dailyReceiptTone = "info"
                                     root.dailyReceipt = outcome.message
                                 } else {
                                     root.scopeError(outcome.message || "无法复制项目入门入口。")
                                 }
                             }
+                        }
+                    }
+                    Rectangle {
+                        objectName: "activeRawNoteBanner"
+                        visible: !!root.rawNoteId
+                        Layout.fillWidth: true
+                        color: "#102436"
+                        border.color: Theme.secondary
+                        border.width: 1
+                        radius: Theme.radiusSm
+                        implicitHeight: visible ? activeRawNoteText.implicitHeight + 12 : 0
+                        Text {
+                            id: activeRawNoteText
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            color: Theme.textPrimary
+                            font.pixelSize: Theme.fontSizeSm
+                            wrapMode: Text.WordWrap
+                            textFormat: Text.PlainText
+                            text: "正在补填已保留原话 " + root.rawNoteId
+                                  + " · 补齐信息后请点下方「继续提交分诊」（同一原话不会重复建单）"
                         }
                     }
                     ComboBox {
@@ -369,25 +580,41 @@ Item {
                         ]
                         textRole: "label"
                         valueRole: "value"
-                        onActivated: root.draftInputChanged()
+                        onActivated: { root.draftInputChanged(); root.markDailyEdited() }
                     }
                     TextArea {
                         id: planningObjective
                         objectName: "planningObjective"
                         Layout.fillWidth: true
+                        color: Theme.textPrimary
+                        placeholderTextColor: Theme.textMuted
                         placeholderText: "请用自己的话写下要办的事"
                         readOnly: !!root.rawNoteId
                         wrapMode: TextEdit.Wrap
-                        onTextChanged: root.draftInputChanged()
+                        background: Rectangle {
+                            color: planningObjective.readOnly ? "#111b2e" : Theme.surface
+                            border.color: planningObjective.activeFocus ? Theme.secondary : Theme.border
+                            border.width: 1
+                            radius: Theme.radiusSm
+                        }
+                        onTextChanged: { root.draftInputChanged(); root.markDailyEdited() }
                     }
                     TextArea {
                         id: planningAcceptance
                         objectName: "planningAcceptance"
                         Layout.fillWidth: true
                         Layout.preferredHeight: 96
+                        color: Theme.textPrimary
+                        placeholderTextColor: Theme.textMuted
                         placeholderText: "已知验收条件（可选，每行一条）"
                         wrapMode: TextEdit.Wrap
-                        onTextChanged: root.draftInputChanged()
+                        background: Rectangle {
+                            color: Theme.surface
+                            border.color: planningAcceptance.activeFocus ? Theme.secondary : Theme.border
+                            border.width: 1
+                            radius: Theme.radiusSm
+                        }
+                        onTextChanged: { root.draftInputChanged(); root.markDailyEdited() }
                     }
                     CheckBox {
                         id: optionsOpen
@@ -411,6 +638,10 @@ Item {
                             kind: (planningKind.currentValue || "iteration").toUpperCase()
                         }
                     }
+                    Connections {
+                        target: routing.item
+                        function onInputEdited() { root.markDailyEdited() }
+                    }
                     RowLayout {
                         Button {
                             objectName: "submitDailyNote"
@@ -428,19 +659,36 @@ Item {
                                 planningKind.currentValue || "")
                         }
                         Button {
+                            objectName: "clearDailyNoteButton"
                             text: "另提一件事"
                             visible: !!root.rawNoteId
-                            onClicked: root.clearDailyInput()
+                            onClicked: root.requestClearDaily()
                         }
                     }
-                    Label {
-                        objectName: "dailyReceipt"
+                    Rectangle {
+                        objectName: "dailyReceiptBanner"
                         visible: !!root.dailyReceipt
-                        color: Theme.textPrimary
-                        text: root.dailyReceipt
-                        textFormat: Text.PlainText
-                        wrapMode: Text.WordWrap
                         Layout.fillWidth: true
+                        radius: Theme.radiusSm
+                        color: root.dailyReceiptTone === "error"
+                               ? "#2c1518"
+                               : (root.dailyReceiptTone === "success" ? "#0f2922" : "#102436")
+                        border.color: root.dailyReceiptTone === "error"
+                                      ? Theme.error
+                                      : (root.dailyReceiptTone === "success" ? Theme.success : Theme.secondary)
+                        border.width: 1
+                        implicitHeight: visible ? dailyReceiptLabel.implicitHeight + 12 : 0
+                        Label {
+                            id: dailyReceiptLabel
+                            objectName: "dailyReceipt"
+                            anchors.fill: parent
+                            anchors.margins: 6
+                            visible: !!root.dailyReceipt
+                            color: Theme.textPrimary
+                            text: root.dailyReceipt
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WordWrap
+                        }
                     }
                     ColumnLayout {
                         visible: root.planningDraft !== null
@@ -566,16 +814,8 @@ Item {
                 notes: root.dailyQueue.notes || []
                 items: root.dailyQueue.items || []
                 scope: root.dailyScope
-                onResumeNote: function(note) {
-                    root.clearDailyInput()
-                    root.rawNoteId = note.note_id
-                    planningObjective.text = note.original_words
-                    planningKind.currentIndex = planningKind.indexOfValue((note.kind_hint || "iteration").toLowerCase())
-                    planningAcceptance.clear()
-                    optionsOpen.checked = true
-                    root.dailyReceipt = "继续分诊 " + note.note_id
-                    entryScroll.contentY = 0
-                }
+                activeNoteId: root.rawNoteId
+                onResumeNote: function(note) { root.requestResumeNote(note) }
                 onDecide: function(item, reject) {
                     root.dailyDecisionRequested(root.selectedProjectId, item.item_id, item.ticket_hash, reject)
                 }
@@ -584,15 +824,19 @@ Item {
                     if (response.success) {
                         root.scopeError("")
                         root.dailyScope = null
+                        root.dailyReceiptTone = "success"
                         root.dailyReceipt = response.card.request_id + " · 已送审 " + response.card.change_id
                     } else {
+                        root.dailyReceiptTone = "error"
                         root.dailyReceipt = response.message
                         root.scopeError(response.message)
                     }
                 }
                 onOpenScope: function(item) { root.showScope(item.item_id) }
                 onCopyScope: function(itemId) {
-                    root.dailyReceipt = pmCockpitBridge.copyDailyScope(root.selectedProjectId, itemId).message
+                    var copyResult = pmCockpitBridge.copyDailyScope(root.selectedProjectId, itemId)
+                    root.dailyReceiptTone = copyResult.success ? "info" : "error"
+                    root.dailyReceipt = copyResult.message
                 }
             }
 

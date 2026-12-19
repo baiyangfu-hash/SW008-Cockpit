@@ -550,8 +550,27 @@ class PmCockpitBridge(QObject):
             self._daily_project = project_id
             self._refresh_daily()
 
-    def _refresh_daily(self) -> None:
+    def _refresh_daily(self, *, emit_now: bool = False, project_id: str = "") -> None:
         self._daily_revision += 1
+        target = project_id or self._daily_project
+        if (
+            emit_now
+            and target
+            and target == self._daily_project
+            and self._snapshot_delivery_enabled
+            and not self._closing
+        ):
+            try:
+                queue = self._daily.queue(target)
+                self.dailyQueueChanged.emit(
+                    target,
+                    {"success": True, "queue": queue, "message": ""},
+                )
+            except (ValueError, RuntimeError, OSError) as error:
+                self.dailyQueueChanged.emit(
+                    target,
+                    {"success": False, "queue": None, "message": str(error)},
+                )
         self.requestSnapshot()
 
     @Slot(str, str, str, str, str, str, str, str, str, str, result="QVariant")
@@ -577,9 +596,11 @@ class PmCockpitBridge(QObject):
                 change_action=change_action, domain=domain.strip(), urgent_criterion=urgent,
             )
         except (RuntimeError, ValueError, OSError) as error:
+            if note_id:
+                self._refresh_daily(emit_now=True, project_id=project_id)
             return {"success": False, "note_id": note_id, "message": str(error)}
         self._note_key = None
-        self._refresh_daily()
+        self._refresh_daily(emit_now=True, project_id=project_id)
         return {"success": True, "item": item, "note_id": note_id}
 
     @Slot(str, str, str, str, bool, result="QVariant")
@@ -590,7 +611,7 @@ class PmCockpitBridge(QObject):
             item = self._daily.decide(project_id, item_id, ticket_hash, pin=pin, reject=reject)
         except (RuntimeError, ValueError, OSError) as error:
             return {"success": False, "message": str(error)}
-        self._refresh_daily()
+        self._refresh_daily(emit_now=True, project_id=project_id)
         return {"success": True, "item": item}
 
     @Slot(str, str, result="QVariant")
@@ -616,7 +637,7 @@ class PmCockpitBridge(QObject):
             card = self._daily.submit_scope(project_id, item_id, ticket_hash, fields)
         except (ValueError, RuntimeError, OSError) as error:
             return {"success": False, "message": str(error)}
-        self._refresh_daily()
+        self._refresh_daily(emit_now=True, project_id=project_id)
         return {"success": True, "card": card}
 
     @Slot(str, str, result="QVariant")
