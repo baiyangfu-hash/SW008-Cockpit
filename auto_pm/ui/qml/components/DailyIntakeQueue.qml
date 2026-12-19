@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../theme"
 
 ColumnLayout {
     id: root
@@ -24,6 +25,7 @@ ColumnLayout {
     Label {
         visible: root.notes.length > 0 || root.items.length > 0
         text: "本工程收件箱"
+        color: Theme.textPrimary
         font.bold: true
     }
     Repeater {
@@ -34,6 +36,7 @@ ColumnLayout {
             Layout.fillWidth: true
             Label {
                 Layout.fillWidth: true
+                color: Theme.textPrimary
                 text: "待分诊 · " + pendingNote.modelData.note_id + "\n" + pendingNote.modelData.original_words
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
@@ -54,6 +57,7 @@ ColumnLayout {
             Label {
                 objectName: "dailyItemSummary"
                 Layout.fillWidth: true
+                color: Theme.textPrimary
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 text: (root.stages[inboxItem.modelData.status] || inboxItem.modelData.status) + " · "
@@ -95,6 +99,7 @@ ColumnLayout {
             width: parent.width
             Label {
                 Layout.fillWidth: true
+                color: Theme.textSecondary
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 text: root.scope ? root.scope.project_id + " · " + root.scope.request_id + " · 推荐轨道 " + root.scope.track : ""
@@ -111,6 +116,7 @@ ColumnLayout {
                 ] : []
                 delegate: Label {
                     required property var modelData
+                    color: Theme.textPrimary
                     text: modelData[0] + "　" + (modelData[1] || "待补")
                     textFormat: Text.PlainText
                     wrapMode: Text.WordWrap
@@ -119,6 +125,7 @@ ColumnLayout {
             }
             Label {
                 visible: !!root.scope && !!(root.scope.acceptance_criteria || []).length
+                color: Theme.textPrimary
                 text: root.scope ? "已有验收条件　" + (root.scope.acceptance_criteria || []).join("、") : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
@@ -126,6 +133,7 @@ ColumnLayout {
             }
             Label {
                 visible: !!root.scope && !!root.scope.spec_problem
+                color: Theme.warning
                 text: root.scope ? (root.scope.spec_problem || "") : ""
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
@@ -134,6 +142,7 @@ ColumnLayout {
             Label {
                 visible: !!root.scope && !!(root.scope.spec_sources || []).length
                 Layout.fillWidth: true
+                color: Theme.textSecondary
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 text: root.scope ? "适用规范　" + (root.scope.spec_sources || []).map(
@@ -143,6 +152,13 @@ ColumnLayout {
                 id: editScope
                 objectName: "editDailyScope"
                 text: "我来补齐并送审"
+                contentItem: Text {
+                    text: editScope.text
+                    font: editScope.font
+                    color: Theme.textPrimary
+                    verticalAlignment: Text.AlignVCenter
+                    leftPadding: editScope.indicator.width + Math.max(editScope.spacing, 8)
+                }
             }
             Loader {
                 active: editScope.checked && root.scope !== null

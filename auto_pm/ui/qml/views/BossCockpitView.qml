@@ -36,6 +36,48 @@ Item {
     property string rawNoteId: ""
     property string dailyReceipt: ""
     property bool routingInitialized: false
+    property string _watchedProjectId: ""
+    function boardCardKey(card) {
+        return [
+            card.mission_id || "",
+            card.version || 0,
+            card.state_label || "",
+            card.workstation_status || "",
+            card.run_id || "",
+            card.workstation_owner || "",
+            card.workstation_path || "",
+            card.workstation_branch || "",
+            card.note || "",
+            card.acceptance_pending === true ? "1" : "0",
+            card.can_accept === true ? "1" : "0",
+            card.can_focus === true ? "1" : "0"
+        ].join(":")
+    }
+    readonly property string onboardingDataFingerprint: (
+        (dailyQueue && dailyQueue.notes
+         ? dailyQueue.notes.map(function(n) { return n.note_id || "" }).join(",")
+         : "") + "|"
+        + (dailyQueue && dailyQueue.items
+           ? dailyQueue.items.map(function(i) { return (i.item_id || "") + ":" + (i.status || "") + ":" + (i.route || "") }).join(",")
+           : "") + "|"
+        + pendingCards.filter(function(c) { return !selectedProjectId || c.project_id === selectedProjectId }).map(function(c) {
+            return (c.request_id || "") + ":" + (c.revision || 0) + ":" + (c.approval_stage || "") + ":" + (c.can_approve === true ? "1" : "0") + ":" + (c.plan_hash || "")
+        }).join(",") + "|"
+        + planningWorkflow.filter(function(w) { return !selectedProjectId || w.project_id === selectedProjectId }).map(function(w) {
+            return (w.request_id || "") + ":" + (w.revision || 0) + ":" + (w.next_action || "")
+        }).join(",") + "|"
+        + boards.filter(function(b) { return !selectedProjectId || b.project_id === selectedProjectId }).map(function(b) {
+            var all = [].concat(b.active || [], b.waiting || [], b.parked || [], b.closed || [])
+            return (b.project_id || "") + ":" + all.map(boardCardKey).join(";")
+        }).join(",") + "|"
+        + cards.filter(function(c) { return !selectedProjectId || c.project_id === selectedProjectId }).map(function(c) {
+            return (c.project_id || "") + ":" + (c.mission_id || "") + ":" + (c.progress || "") + ":" + (c.current_owner || "") + ":" + (c.user_action || "") + ":" + (c.completion_state || "")
+        }).join(",")
+    )
+    onOnboardingDataFingerprintChanged: {
+        if (selectedProjectId && selectedProjectId === _watchedProjectId)
+            onboardingWizard.reload(selectedProjectId)
+    }
     signal scopeError(string message)
     signal dailyDecisionRequested(string projectId, string itemId, string ticketHash, bool reject)
 
@@ -78,6 +120,8 @@ Item {
         dailyReceipt = ""
         clearDailyInput()
         pmCockpitBridge.watchDailyQueue(selectedProjectId)
+        _watchedProjectId = selectedProjectId
+        onboardingWizard.reload(selectedProjectId)
     }
 
     function captureDaily() {
@@ -259,42 +303,10 @@ Item {
                 }
             }
 
-            GroupBox {
-                title: "GitHub（可选）"
+            Components.OnboardingWizardCard {
+                id: onboardingWizard
                 Layout.fillWidth: true
-
-                ColumnLayout {
-                    width: parent.width
-                    spacing: Theme.spacingXs
-
-                    RowLayout {
-                        spacing: Theme.spacingSm
-                        Button {
-                            objectName: "githubGoOfflineButton"
-                            text: "进入离线模式"
-                            enabled: !!root.github && root.github.active
-                            onClicked: root.github.setActive(false)
-                        }
-                        Button {
-                            objectName: "githubGoOnlineButton"
-                            text: "尝试上线"
-                            enabled: !!root.github && root.github.state !== "checking"
-                            onClicked: {
-                                if (root.github.active)
-                                    root.github.refresh()
-                                else
-                                    root.github.setActive(true)
-                            }
-                        }
-                    }
-                    Label {
-                        objectName: "githubConnectionStatus"
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                        textFormat: Text.PlainText
-                        text: root.github ? root.github.message : ""
-                    }
-                }
+                projectId: root.selectedProjectId
             }
 
             GroupBox {
@@ -381,6 +393,13 @@ Item {
                         id: optionsOpen
                         objectName: "dailyOptions"
                         text: "补充材料或办理方式"
+                        contentItem: Text {
+                            text: optionsOpen.text
+                            font: optionsOpen.font
+                            color: Theme.textPrimary
+                            verticalAlignment: Text.AlignVCenter
+                            leftPadding: optionsOpen.indicator.width + Math.max(optionsOpen.spacing, 8)
+                        }
                         onCheckedChanged: if (checked) root.routingInitialized = true
                     }
                     Loader {
@@ -417,6 +436,7 @@ Item {
                     Label {
                         objectName: "dailyReceipt"
                         visible: !!root.dailyReceipt
+                        color: Theme.textPrimary
                         text: root.dailyReceipt
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap
@@ -452,6 +472,45 @@ Item {
                                   ? "PRE_AUTH · " + root.planningDraft.scope_status : ""
                             color: Theme.textSecondary
                         }
+                    }
+                }
+            }
+
+            GroupBox {
+                title: "GitHub（可选）"
+                Layout.fillWidth: true
+
+                ColumnLayout {
+                    width: parent.width
+                    spacing: Theme.spacingXs
+
+                    RowLayout {
+                        spacing: Theme.spacingSm
+                        Button {
+                            objectName: "githubGoOfflineButton"
+                            text: "进入离线模式"
+                            enabled: !!root.github && root.github.active
+                            onClicked: root.github.setActive(false)
+                        }
+                        Button {
+                            objectName: "githubGoOnlineButton"
+                            text: "尝试上线"
+                            enabled: !!root.github && root.github.state !== "checking"
+                            onClicked: {
+                                if (root.github.active)
+                                    root.github.refresh()
+                                else
+                                    root.github.setActive(true)
+                            }
+                        }
+                    }
+                    Label {
+                        objectName: "githubConnectionStatus"
+                        Layout.fillWidth: true
+                        color: Theme.textSecondary
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: root.github ? root.github.message : ""
                     }
                 }
             }

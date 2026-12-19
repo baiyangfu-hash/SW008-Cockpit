@@ -2,6 +2,7 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../theme"
 
 ColumnLayout {
     id: form
@@ -27,7 +28,7 @@ ColumnLayout {
                 prerequisite_work_ids:isDesk ? lines(prerequisites.text) : []})
     }
 
-    Label { text: "可改文件（每行一个，路径相对工作空间）" }
+    Label { text: "可改文件（每行一个，路径相对工作空间）"; color: Theme.textPrimary }
     TextArea {
         id: paths
         objectName: "dailyScopePaths"
@@ -35,7 +36,7 @@ ColumnLayout {
         text: form.scope.scope.join("\n")
         wrapMode: TextEdit.Wrap
     }
-    Label { text: "申报改动文件（每行一个）" }
+    Label { text: "申报改动文件（每行一个）"; color: Theme.textPrimary }
     TextArea {
         id: declared
         objectName: "dailyScopeDeclared"
@@ -44,7 +45,7 @@ ColumnLayout {
         wrapMode: TextEdit.Wrap
     }
     RowLayout {
-        Label { text: "涉及安全回路" }
+        Label { text: "涉及安全回路"; color: Theme.textPrimary }
         ComboBox {
             id: safety
             objectName: "dailyScopeSafety"
@@ -53,7 +54,7 @@ ColumnLayout {
             displayText: currentIndex < 0 ? "请选择" : currentText
         }
     }
-    Label { text: "验收条件（每行一条）" }
+    Label { text: "验收条件（每行一条）"; color: Theme.textPrimary }
     TextArea {
         id: criteria
         objectName: "dailyScopeCriteria"
@@ -79,7 +80,7 @@ ColumnLayout {
             Layout.fillWidth: true
             placeholderText: "第 " + (checkRow.index + 1) + " 条验收的运行命令"
         }
-        Label { text: "通过退出码" }
+        Label { text: "通过退出码"; color: Theme.textPrimary }
         SpinBox {
             id: code
             from: 0
@@ -109,7 +110,7 @@ ColumnLayout {
         wrapMode: TextEdit.Wrap
     }
     RowLayout {
-        Label { text: "执行方式" }
+        Label { text: "执行方式"; color: Theme.textPrimary }
         ComboBox {
             id: channel
             objectName: "dailyScopeAdapter"
@@ -127,7 +128,7 @@ ColumnLayout {
     ColumnLayout {
         visible: form.isDesk
         Layout.fillWidth: true
-        Label { text: "授权主办" }
+        Label { text: "授权主办"; color: Theme.textPrimary }
         ComboBox {
             id: provider
             objectName: "dailyDeskProvider"
@@ -137,6 +138,7 @@ ColumnLayout {
         }
         Label {
             Layout.fillWidth: true
+            color: Theme.textSecondary
             wrapMode: Text.WordWrap
             text: form.scope.roster_problem || "未列出的 Agent 须先登记。领取工单时会核验该主办的本机凭据。"
         }
