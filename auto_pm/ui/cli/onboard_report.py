@@ -12,6 +12,7 @@ from auto_pm.ui.cli.onboard_summary import (
     _PROJECT_SOURCES,
     checked_guidance,
     matching_stage,
+    resume_hold,
     show_station,
 )
 
@@ -168,7 +169,7 @@ def _render(r: dict[str, Any]) -> str:
             f"- 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])} · {_quote(row['state'])}"
         )
         lines.append(
-            f"  - 交接状态 {_quote(row['workstation_status'])} · 续办动作 {_quote(row['resume_action'])}"
+            f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
         )
         if row["run_id"] or row["checkpoint_id"]:
             lines.append(
@@ -194,11 +195,15 @@ def _render(r: dict[str, Any]) -> str:
                     "  - 原验收标准 " + "；".join(_quote(str(a)) for a in acceptance)
                 )
             if row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
+                hold = resume_hold(r)
+                if hold:
+                    lines.append(f"  - {hold}")
+                    continue
                 lines.append(
-                    "  - 续办指引：经本人确认沿此原单继续后，直接在上方原工位内仅修改原批准范围文件完成未完步骤，"
+                    "  - 续办指引：当前主办和租约已核验。经本人确认后，仅在原工位按原批准范围完成未完步骤，"
                     "不新建工单、不重做已完成断点，无需对此原单重走 `agent clarify`。"
                 )
-                owner = str(row.get("workstation_owner") or "manual:<provider>")
+                owner = row["workstation_owner"]
                 checkpoint_cmd = (
                     f"continuity checkpoint create --checkpoint-id <新断点ID>"
                     f" --run-id {row['run_id']} --owner {owner} --lease-wallet"
@@ -206,8 +211,7 @@ def _render(r: dict[str, Any]) -> str:
                 )
                 lines.append(
                     f"  - 断点与交件边界：阶段完成后可用 {_quote(checkpoint_cmd)} 记录新断点；"
-                    "正式交件需执行 `agent desk submit`（需本机已配置 `AUTO_PM_AGENT` 与 `AUTO_PM_DESK_CREDENTIAL_FILE`，"
-                    "凭据永不写入剪贴板；若本会话未配置凭据，完成原工位改动并记录新断点后停在现场说明缺少凭据环境变量即可）。"
+                    "正式交件使用 `agent desk submit`。执行前若工作室暂停、凭据或租约失效，请停下并重新核验。"
                 )
     lines.extend(
         [

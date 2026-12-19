@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.continuity_execution_service import ContinuityExecutionService
 from auto_pm.application.core.execution_supervisor_service import ExecutionSupervisorService
@@ -48,6 +49,7 @@ from auto_pm.application.core.project_specification import (
     specification_summary,
 )
 from auto_pm.application.core.role_pack_service import RolePackService
+from auto_pm.application.core.studio_state_service import studio_mode
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -460,9 +462,10 @@ class AgentOnboardService:
             "直接交付驾驶舱输出的 Markdown 正文，不改写。模型解读另列，不改变事实或授权。"
             "机器读取保留 --json。仅读取此项目的体检结果与列出的文档，停下等我提需求；\n"
             "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。\n"
-            "   - 若体检报告 §2 确认存在唯一已批准活跃工单且续办动作为 RESUME_WORKSTATION / FIX_AND_RESUBMIT，"
-            "经我明确确认沿该原单继续后，直接按 §2 给出的原工位、原批准范围、原验收标准与最近断点续办未完步骤，"
-            "不要新建工单、不要重做已完成断点，无需对该原单重跑新需求澄清闸门；\n"
+            "   - 原单、原工位与断点仅供只读找回。RESUME_WORKSTATION / FIX_AND_RESUBMIT 是账本记录。"
+            "仅当本次体检无阻断、resume_check 为 VERIFIED（报告 §2 有续办指引）且经我明确确认时，"
+            "才可按原批准范围接续未完步骤。否则停下核验，不改文件、不写断点、不交件。"
+            "原范围内无需对该原单重跑新需求澄清闸门，不新建工单、不重做已完成断点。\n"
             "   - 凡提出新变更需求、扩大原批准范围或起草新待批范围卡，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
             + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
@@ -594,7 +597,7 @@ class AgentOnboardService:
         store: IntakeStore | None = None,
         workspace_ledger: bool = False,
     ) -> dict[str, Any] | None:
-        """Read-only lookup of a single verified resumable active mission (never creates a ledger)."""
+        """Find an original approval and checkpoint, never infer current execution permission."""
         if has_conflicts:
             return None
         ledger_present, orders, ledger_err = self._inspect_ledger(
@@ -630,8 +633,8 @@ class AgentOnboardService:
             "acceptance_criteria": m["acceptance_criteria"],
             "resume_action": m["resume_action"],
             "note": (
-                "当前工程存在唯一已批准活跃工单；若本次仅经负责人确认沿原单原批准范围在原工位续办未完步骤，"
-                "无需重走新需求澄清或新建工单；若要提出新需求或扩大修改范围，请继续按本澄清闸门补齐问题。"
+                "原单和断点仅供只读找回。原批准范围内无需重走新需求澄清或新建工单。"
+                "请先核对原单的当前体检结果，未核验或有阻断时停下等待。新需求或扩大范围仍需澄清。"
             ),
         }
 
@@ -1010,6 +1013,44 @@ class AgentOnboardService:
         role_info["stack_execution_role"] = stack_role_id or "unresolved"
         return stage, next_action, role_info, stack_role_id
 
+    def _resume_check(
+        self, project_id: str, row: dict[str, Any], team_store: IntakeStore | None,
+    ) -> str:
+        """Use the existing read-only desk decision. Never claim, renew or print desk data."""
+        if not all(row[key] for key in (
+            "request_id", "run_id", "workstation_path", "scope_paths", "acceptance_criteria",
+        )):
+            return "UNVERIFIED"
+        try:
+            mode = studio_mode(self._control_root)
+            if mode != "ACTIVE":
+                return "PAUSED" if mode == "PAUSED" else "UNVERIFIED"
+            desk = AgentDeskService(self._control_root)
+            if team_store is not None and desk.store.db_path != team_store.db_path:
+                return "UNVERIFIED"
+            try:
+                current = desk.act("orient", project_id=project_id, request_id=row["request_id"])
+            finally:
+                desk.store.close_read_snapshot()
+            if current.get("next_action") == "REVIEW_EXPIRED_LEASE":
+                return "REVIEW_EXPIRED_LEASE"
+            if (
+                current.get("next_action") == "SUBMIT"
+                and current.get("mission_state") == "ACTIVE"
+                and current.get("run_state") in {"RUNNING", "VERIFYING"}
+                and current.get("project_id") == project_id
+                and current.get("workstation") == row["workstation_path"]
+                and f"manual:{current.get('provider')}" == row["workstation_owner"]
+                and all(current.get(k) == row[k] for k in ("request_id", "mission_id", "run_id"))
+                and all(list(current.get(k, ())) == row[k]
+                        for k in ("scope_paths", "declared_dirty_paths", "acceptance_criteria"))
+            ):
+                return "VERIFIED"
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            # A refused or unavailable session must not hide already verified history.
+            return "UNVERIFIED"
+        return "UNVERIFIED"
+
     def onboard(
         self, *, project_id: str = "", expect_identity: str = "",
         personal_handoff: bool = False, team_handoff: bool = False,
@@ -1227,6 +1268,16 @@ class AgentOnboardService:
             conflicts=conflicts,
             orders=orders,
         )
+        resume_check = ""
+        if next_action == "RESUME_ACTIVE_MISSION":
+            row = orders["active_missions"][0]
+            if row["checkpoint_id"] and row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
+                resume_check = (
+                    "BLOCKED" if any(c["status"] == "blocked" for c in checks)
+                    else self._resume_check(context.subject_project_id, row, team_store)
+                )
+                if resume_check != "VERIFIED":
+                    next_action = "REVIEW_RESUME_CONDITIONS"
 
         read_boundary = (
             {
@@ -1320,6 +1371,7 @@ class AgentOnboardService:
             },
             "stage": stage,
             "next_action": next_action,
+            **({"resume_check": resume_check} if resume_check else {}),
             "zero_orders": orders["zero_orders"],
             "orders": orders,
             "resume_pointers": resume_pointers,

@@ -6,11 +6,14 @@ import json
 import os
 import secrets
 import subprocess
+from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Self
 
 import pytest
 from click.testing import CliRunner
 
+from auto_pm.application.core import agent_desk
 from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.agent_registry import AgentRegistryService
@@ -19,6 +22,8 @@ from auto_pm.application.core.desk_access import DeskCredentialStore
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
 from auto_pm.application.core.mission_switch_service import MissionSwitchService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
+from auto_pm.application.core.studio_state_service import transition
+from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
@@ -71,7 +76,9 @@ def _git(repo: Path, *args: str) -> str:
     return proc.stdout.strip()
 
 
-def _setup_active_resumable_project(base: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, str, str, str, str]:
+def _setup_active_resumable_project(
+    base: Path, monkeypatch: pytest.MonkeyPatch, *, session: str = "unverified",
+) -> tuple[Path, str, str, str, str]:
     vault = base / "spec-vault"
     vault.mkdir(exist_ok=True)
     (vault / "py_spec.md").write_text("# Synthetic Python Spec\n", encoding="utf-8")
@@ -189,6 +196,11 @@ def _setup_active_resumable_project(base: Path, monkeypatch: pytest.MonkeyPatch)
     assert cp_res.exit_code == 0, cp_res.output
     monkeypatch.delenv("AUTO_PM_AGENT", raising=False)
     monkeypatch.delenv("AUTO_PM_DESK_CREDENTIAL_FILE", raising=False)
+    if session == "paused":
+        assert transition(repo, project_id=pid, action="pause", pin=pin)["mode"] == "PAUSED"
+    if session != "unverified":
+        monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
+        monkeypatch.setenv("AUTO_PM_DESK_CREDENTIAL_FILE", str(cred_file))
     return repo, pid, approved.mission_id, run_id, str(station)
 
 
@@ -198,7 +210,7 @@ def test_wbs07_onboard_and_clarify_expose_approved_resume_scope_without_bypassin
     repo, pid, mission_id, run_id, station = _setup_active_resumable_project(isolated_profile, monkeypatch)
     service = AgentOnboardService(repo)
 
-    # 1. Handoff clipboard preserves exact two-line JSON argv contract while exempting verified RESUME_WORKSTATION.
+    # 1. The clipboard keeps both argv arrays. A prior approval alone cannot authorize edits.
     handoff = service.build_handoff(
         pid, cli_argv=["python", "-I", "-B", "-X", "utf8", "-m", "auto_pm", "-w", str(repo)]
     )
@@ -208,6 +220,7 @@ def test_wbs07_onboard_and_clarify_expose_approved_resume_scope_without_bypassin
     assert json.loads(clip.splitlines()[-1]) == handoff["command"]
     assert "RESUME_WORKSTATION" in clip
     assert "无需对该原单重跑新需求澄清闸门" in clip
+    assert "仅供只读找回" in clip and "直接按 §2" not in clip
 
     # 2. Onboard JSON exposes approved scope_paths, declared_dirty_paths, acceptance_criteria consistently.
     raw = service.onboard(project_id=pid, expect_identity=handoff["binding_identity"], personal_handoff=True)
@@ -228,8 +241,8 @@ def test_wbs07_onboard_and_clarify_expose_approved_resume_scope_without_bypassin
     assert "原批准范围 `docs/regression_checklist.md`" in md
     assert "原申报改动清单 `docs/regression_checklist.md`" in md
     assert "步骤1：输入错误提示已记录" in md and "步骤2：行序校验已记录" in md
-    assert "续办指引：" in md and "无需对此原单重走 `agent clarify`" in md
-    assert f"--run-id {run_id}" in md and "AUTO_PM_DESK_CREDENTIAL_FILE" in md
+    assert "仅供只读找回" in md and "续办指引" not in md
+    assert "continuity checkpoint create" not in md and "agent desk submit" not in md
     assert "gemini.cred" not in md
 
     txt = render_onboard_text(raw)
@@ -255,6 +268,74 @@ def test_wbs07_onboard_and_clarify_expose_approved_resume_scope_without_bypassin
     assert active["scope_paths"] == ["docs/regression_checklist.md"]
     assert active["acceptance_criteria"] == ["步骤1：输入错误提示已记录", "步骤2：行序校验已记录"]
     assert "无需重走新需求澄清" in active["note"]
+    assert "仅供只读找回" in active["note"]
+
+
+@pytest.mark.parametrize(
+    ("session", "expected_check", "explanation"),
+    [
+        ("unverified", "UNVERIFIED", "当前会话凭据"),
+        ("paused", "PAUSED", "工作室已暂停"),
+        ("expired", "REVIEW_EXPIRED_LEASE", "原租约已到期或持有人不符"),
+        ("active", "VERIFIED", "本人确认"),
+    ],
+)
+def test_wbs07_copied_onboard_distinguishes_history_from_execution(
+    isolated_profile: Path, monkeypatch: pytest.MonkeyPatch,
+    session: str, expected_check: str, explanation: str,
+) -> None:
+    repo, pid, mission, run, station = _setup_active_resumable_project(
+        isolated_profile, monkeypatch, session=session,
+    )
+    if session == "expired":
+        # Advance only the desk's clock. Keep the original lease and its owner intact.
+        class AfterLease(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> Self:
+                return super().now(tz) + timedelta(seconds=DEFAULT_LEASE_SECONDS + 1)
+
+        monkeypatch.setattr(agent_desk, "datetime", AfterLease)
+
+    handoff = AgentOnboardService(repo).build_handoff(pid, cli_argv=["auto-pm", "-w", str(repo)])
+    command = json.loads(handoff["clipboard_text"].splitlines()[-1])
+    assert command == handoff["command"] and command[-1] == "--json"
+    runner = CliRunner()
+
+    def read(*flags: str) -> str:
+        result = runner.invoke(cli, [*command[1:-1], *flags], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        assert "gemini.cred" not in result.output
+        return result.output
+
+    store = ContinuityStore(repo)
+    source = Path(station) / "docs/regression_checklist.md"
+    before = (source.read_bytes(), store.get_lease(run).expires_at, store.latest_checkpoint(run))
+    raw = json.loads(read("--json"))
+    report, summary = read("--report"), read()
+    assert raw["resume_check"] == expected_check
+    for text in (report, summary):
+        assert all(s in text for s in (mission, run, "CP-UNIT-STEP1", "STEP1-DONE", station,
+                                       "原批准范围", "docs/regression_checklist.md", "原验收标准", explanation))
+    if session == "active":
+        assert raw["next_action"] == "RESUME_ACTIVE_MISSION"
+        assert "续办指引" in report and "无需对此原单重走 `agent clarify`" in report
+        assert f"--run-id {run}" in report and "agent desk submit" in report
+        # Missing verification on an older report, or a blocker, must suppress all action templates.
+        missing = dict(raw)
+        missing.pop("resume_check")
+        assert "仅供只读找回" in render_report(missing)
+        assert "续办指引" not in render_report(missing)
+        approval = next(c for c in raw["checks"] if c["id"] == "approval_proof")
+        approval.update(status="blocked", summary="合成审批状态待核")
+        raw["project"]["approval_readiness"] = "BLOCKED"
+        report, summary = render_report(raw), render_onboard_text(raw)
+        assert "先核对本节阻断项" in report and "先核对上方阻断项" in summary
+    else:
+        assert raw["next_action"] == "REVIEW_RESUME_CONDITIONS"
+    for text in (report, summary):
+        assert "仅供只读找回" in text
+        assert not any(s in text for s in ("续办指引", "continuity checkpoint create", "agent desk submit"))
+    assert (source.read_bytes(), store.get_lease(run).expires_at, store.latest_checkpoint(run)) == before
 
 
 def test_wbs07_clarify_zero_order_does_not_create_db_and_tampered_handoff_hides_scope(
