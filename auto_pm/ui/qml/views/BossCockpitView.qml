@@ -36,6 +36,25 @@ Item {
     property string rawNoteId: ""
     property string dailyReceipt: ""
     property bool routingInitialized: false
+    property string _watchedProjectId: ""
+    readonly property string onboardingDataFingerprint: (
+        (dailyQueue && dailyQueue.notes ? dailyQueue.notes.length : 0) + "|"
+        + (dailyQueue && dailyQueue.items
+           ? dailyQueue.items.map(function(i) { return (i.item_id || "") + ":" + (i.status || "") }).join(",")
+           : "") + "|"
+        + pendingCards.length + "|"
+        + planningWorkflow.length + "|"
+        + boards.map(function(b) {
+            return (b.project_id || "") + ":"
+                + (b.active ? b.active.length : 0) + ":"
+                + (b.waiting ? b.waiting.length : 0) + ":"
+                + (b.parked ? b.parked.length : 0)
+        }).join(",")
+    )
+    onOnboardingDataFingerprintChanged: {
+        if (selectedProjectId && selectedProjectId === _watchedProjectId)
+            onboardingWizard.reload(selectedProjectId)
+    }
     signal scopeError(string message)
     signal dailyDecisionRequested(string projectId, string itemId, string ticketHash, bool reject)
 
@@ -78,6 +97,8 @@ Item {
         dailyReceipt = ""
         clearDailyInput()
         pmCockpitBridge.watchDailyQueue(selectedProjectId)
+        _watchedProjectId = selectedProjectId
+        onboardingWizard.reload(selectedProjectId)
     }
 
     function captureDaily() {
@@ -259,6 +280,12 @@ Item {
                 }
             }
 
+            Components.OnboardingWizardCard {
+                id: onboardingWizard
+                Layout.fillWidth: true
+                projectId: root.selectedProjectId
+            }
+
             GroupBox {
                 title: "GitHub（可选）"
                 Layout.fillWidth: true
@@ -290,6 +317,7 @@ Item {
                     Label {
                         objectName: "githubConnectionStatus"
                         Layout.fillWidth: true
+                        color: Theme.textSecondary
                         wrapMode: Text.WordWrap
                         textFormat: Text.PlainText
                         text: root.github ? root.github.message : ""
@@ -381,6 +409,13 @@ Item {
                         id: optionsOpen
                         objectName: "dailyOptions"
                         text: "补充材料或办理方式"
+                        contentItem: Text {
+                            text: optionsOpen.text
+                            font: optionsOpen.font
+                            color: Theme.textPrimary
+                            verticalAlignment: Text.AlignVCenter
+                            leftPadding: optionsOpen.indicator.width + Math.max(optionsOpen.spacing, 8)
+                        }
                         onCheckedChanged: if (checked) root.routingInitialized = true
                     }
                     Loader {
@@ -417,6 +452,7 @@ Item {
                     Label {
                         objectName: "dailyReceipt"
                         visible: !!root.dailyReceipt
+                        color: Theme.textPrimary
                         text: root.dailyReceipt
                         textFormat: Text.PlainText
                         wrapMode: Text.WordWrap

@@ -44,6 +44,12 @@ from auto_pm.contracts.pm_facade import PmIntent
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 from auto_pm.infrastructure.studio_window import StudioWindowSession
 from auto_pm.ui.agent_handoff import installed_cli_argv
+from auto_pm.ui.onboarding_wizard import (
+    build_onboarding_report,
+    build_onboarding_summary,
+    unverified_onboarding_report,
+    unverified_onboarding_summary,
+)
 from auto_pm.ui.qml.bridges.github_integration_bridge import GithubIntegrationBridge
 from auto_pm.ui.studio_enrollment import MANUAL, enrollment_status, open_enrollment
 
@@ -586,6 +592,32 @@ class PmCockpitBridge(QObject):
             return {"problem": str(error)}
         except (RuntimeError, OSError, ValueError, sqlite3.Error, KeyError, TypeError):
             return {"problem": "变更来源或单据未核验，请核对原登记和文件。"}
+
+    @Slot(str, result="QVariant")
+    def readOnboardingSummary(self, project_id: str) -> dict[str, Any]:
+        """Return a read-only onboarding summary aligned with ``auto-pm agent onboard``."""
+        pid = project_id.strip()
+        if self._closing or not pid or (self._daily_project and pid != self._daily_project):
+            return unverified_onboarding_summary(pid, "当前工程与选择不符，未核验。请重新选择工程。")
+        return build_onboarding_summary(
+            pid,
+            workspace_root=self._workspace_root,
+            control_root=self._studio_root,
+            read_handoff=self.project_handoff,
+        )
+
+    @Slot(str, result="QVariant")
+    def readOnboardingReport(self, project_id: str) -> dict[str, Any]:
+        """Return the read-only Markdown onboarding report for the selected project."""
+        pid = project_id.strip()
+        if self._closing or not pid or (self._daily_project and pid != self._daily_project):
+            return unverified_onboarding_report(pid, "当前工程与选择不符，未核验")
+        return build_onboarding_report(
+            pid,
+            workspace_root=self._workspace_root,
+            control_root=self._studio_root,
+            read_handoff=self.project_handoff,
+        )
 
     def project_handoff(self, project_id: str) -> dict[str, Any]:
         """Read the original window binding without accessing the clipboard."""

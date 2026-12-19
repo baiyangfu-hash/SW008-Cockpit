@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../theme"
 
 ColumnLayout {
     id: root
@@ -12,7 +13,7 @@ ColumnLayout {
     readonly property string urgentCriterion: urgent.currentValue || ""
 
     RowLayout {
-        Label { text: "希望怎样办理" }
+        Label { text: "希望怎样办理"; color: Theme.textPrimary }
         ComboBox {
             id: routeChoice
             objectName: "dailyRoute"
@@ -26,7 +27,7 @@ ColumnLayout {
                 {label:"编制正式范围卡", value:"FORMAL"}
             ]
         }
-        Label { text: "技术域"; visible: root.kind !== "" }
+        Label { text: "技术域"; color: Theme.textPrimary; visible: root.kind !== "" }
         TextField {
             id: domainInput
             objectName: "dailyDomain"
@@ -37,7 +38,7 @@ ColumnLayout {
     }
     RowLayout {
         visible: root.kind === "CHANGE" || root.kind === "URGENT"
-        Label { text: root.kind === "CHANGE" ? "变更动作" : "紧急原因" }
+        Label { text: root.kind === "CHANGE" ? "变更动作" : "紧急原因"; color: Theme.textPrimary }
         ComboBox {
             id: actionChoice
             objectName: "dailyChangeAction"
