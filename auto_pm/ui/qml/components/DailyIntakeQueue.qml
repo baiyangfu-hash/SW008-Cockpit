@@ -9,6 +9,7 @@ ColumnLayout {
     property var notes: []
     property var items: []
     property var scope: null
+    property string activeNoteId: ""
     signal resumeNote(var note)
     signal decide(var item, bool reject)
     signal openScope(var item)
@@ -37,13 +38,18 @@ ColumnLayout {
             Label {
                 Layout.fillWidth: true
                 color: Theme.textPrimary
-                text: "待分诊 · " + pendingNote.modelData.note_id + "\n" + pendingNote.modelData.original_words
+                text: "待整理原话 · " + pendingNote.modelData.note_id
+                      + (root.activeNoteId === pendingNote.modelData.note_id ? "（已在上方表单载入）" : "")
+                      + "\n" + pendingNote.modelData.original_words
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
             }
             Button {
-                text: "继续分诊"
+                text: root.activeNoteId === pendingNote.modelData.note_id ? "重新载入原需求" : "载入原需求"
+                Accessible.name: text
                 objectName: "resumeDailyNote"
+                ToolTip.visible: hovered
+                ToolTip.text: "仅把此条原话回填到上方表单，不会提交；补齐信息后请点表单里的「继续提交分诊」。"
                 onClicked: root.resumeNote(pendingNote.modelData)
             }
         }
