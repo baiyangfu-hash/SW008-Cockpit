@@ -725,8 +725,10 @@ class PmCockpitService:
                 expected_target_version=mission.version,
                 expected_active=("", 0),
             )
-        except (MissionSwitchError, ApprovalProofError, ContinuityStoreError, sqlite3.Error, ValueError, RuntimeError) as error:
-            return result, False, str(error)
+        except Exception as error:
+            # Approval already returned. A read or switch failure cannot tell us whether focus changed.
+            log.warning("Scope approved, focus unconfirmed (%s)", type(error).__name__)
+            return result, False, "选定状态请刷新核对，无需重复批准。"
         return result, True, ""
 
     def _approval_evidence(self, plan_hash: str) -> str:

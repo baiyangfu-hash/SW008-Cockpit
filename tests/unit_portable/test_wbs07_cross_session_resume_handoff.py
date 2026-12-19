@@ -8,7 +8,9 @@ import secrets
 import subprocess
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Self
+from unittest.mock import Mock
 
 import pytest
 from click.testing import CliRunner
@@ -20,10 +22,12 @@ from auto_pm.application.core.agent_registry import AgentRegistryService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
 from auto_pm.application.core.desk_access import DeskCredentialStore
 from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
-from auto_pm.application.core.mission_switch_service import MissionSwitchService
+from auto_pm.application.core.mission_switch_service import MissionSwitchError, MissionSwitchService
+from auto_pm.application.core.pm_cockpit_service import PmCockpitError, PmCockpitService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
 from auto_pm.application.core.studio_state_service import transition
 from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS
+from auto_pm.contracts.mission import MissionState
 from auto_pm.domain.spec.core.vault import bind_spec_vault
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
@@ -380,6 +384,68 @@ def test_wbs07_clarify_zero_order_does_not_create_db_and_tampered_handoff_hides_
 
     clar = service.clarify(project_id=pid, objective="继续完成第二步")
     assert "active_approved_mission" not in clar
+
+
+@pytest.mark.parametrize("stage", ["approval", "readback", "selection", "selection_io", "success", "occupied"])
+def test_scope_focus_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str,
+) -> None:
+    """Use the QML slot and its actual completion signal, with no live authorization or work."""
+    from PySide6.QtCore import QCoreApplication, QThreadPool
+
+    from auto_pm.ui.qml.bridges.pm_cockpit_bridge import PmCockpitBridge
+
+    app = QCoreApplication.instance() or QCoreApplication([])
+    now = datetime.now().astimezone()
+    store = Mock(spec=ContinuityStore)
+    store.get_mission.return_value = SimpleNamespace(
+        state=MissionState.AWAITING_APPROVAL, mission_id="M1", subject_project_id="PROJECT",
+        version=3, authority=SimpleNamespace(
+            routing=SimpleNamespace(allowed_providers=("synthetic",)),
+            valid_from=now - timedelta(hours=1), expires_at=now + timedelta(hours=1),
+        ),
+    )
+    store.list_missions_by_board.return_value = SimpleNamespace(active=("other",) if stage == "occupied" else ())
+    service = PmCockpitService(tmp_path, store=store, now=lambda: now)
+    approval = Mock(return_value=SimpleNamespace(mission_id="M1"))
+    selection = Mock()
+    monkeypatch.setattr(service, "approve_scope", approval)
+    monkeypatch.setattr(MissionSwitchService, "switch", selection)
+    if stage == "approval":
+        approval.side_effect = PmCockpitError("范围未能批准")
+    elif stage == "readback":
+        store.get_mission.side_effect = OSError("synthetic read failure")
+    elif stage == "selection":
+        selection.side_effect = MissionSwitchError("synthetic switch failure")
+    elif stage == "selection_io":
+        selection.side_effect = OSError("synthetic write acknowledgement unavailable")
+
+    pool = QThreadPool()
+    bridge = PmCockpitBridge(str(tmp_path), service=service, facade=Mock(spec=PmFacadeService), thread_pool=pool)
+    events: list[tuple[str, bool, str]] = []
+    bridge.scopeApprovalFinished.connect(lambda req, ok, note: events.append((req, ok, note)))
+    assert bridge.approveScope("R1", "plan", "unit-test", True)["accepted"]
+    worker = bridge._approve_workers["R1"]
+    assert pool.waitForDone(5000)
+    bridge._poll_approve_workers()
+    assert app is not None and worker.done and not worker._approval_pin
+    approval.assert_called_once()
+    assert selection.call_count == int(stage in {"selection", "selection_io", "success"})
+    if selection.called:
+        assert selection.call_args.kwargs["expected_active"] == ("", 0)
+        assert selection.call_args.kwargs["expected_target_version"] == 3
+    (req, ok, message), = events
+    assert req == "R1" and ok is (stage != "approval")
+    if stage == "approval":
+        store.get_mission.assert_not_called()
+        assert "范围未能批准" in message and "范围已批准" not in message
+    elif stage == "success":
+        assert "范围已批准并设为当前办理任务" in message
+    elif stage == "occupied":
+        assert "范围已批准" in message and "并设为当前" not in message
+    else:
+        assert "范围已批准" in message and "选定状态请刷新核对" in message
+        assert not any(word in message for word in ("并设为当前", "未自动设为", "等待领取", "synthetic"))
 
 
 _QT_APPROVE_AND_FOCUS_CHILD = r"""

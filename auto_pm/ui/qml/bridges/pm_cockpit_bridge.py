@@ -123,7 +123,7 @@ class _ScopeApprovalWorker(QRunnable):
                 if focused:
                     self.result = (True, "范围已批准并设为当前办理任务，等待授权的主办领取。")
                 elif focus_note:
-                    self.result = (True, f"范围已批准（未自动设为当前任务：{focus_note}；可稍后手动选定办理）。")
+                    self.result = (True, f"范围已批准。{focus_note}")
                 else:
                     self.result = (True, "范围已批准。工单已就绪，等待领取。")
             else:
