@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION
+from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
 
 _MISSION_STATES = {state.value for state in MissionState}
@@ -221,17 +221,7 @@ def _guidance(
             return "原单已找到，交接无法核验", _ACTIONS["REVIEW_ORDER_SPECIFICATIONS"][1]
         if row["resume_action"] not in resume_actions:
             raise ValueError("原工单续办动作与下一步不一致")
-        missing = [
-            label
-            for key, label in (
-                ("request_id", "请求"),
-                ("mission_id", "工单"),
-                ("run_id", "Run"),
-                ("workstation_path", "工位"),
-                ("checkpoint_id", "断点"),
-            )
-            if not isinstance(row[key], str) or not row[key].strip()
-        ]
+        missing = missing_handoff_evidence(row)
         if missing:
             return "原单已找到，交接无法核验", f"核对原工单缺少的证据（{'、'.join(missing)}）。"
         return f"交接可核验，原工单 {row['mission_id']}", hint

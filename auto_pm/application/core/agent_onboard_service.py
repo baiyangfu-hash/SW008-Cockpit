@@ -94,6 +94,21 @@ _VAGUE_OBJECTIVE_MARKERS = (
 )
 
 
+def missing_handoff_evidence(row: dict[str, Any]) -> list[str]:
+    """Keep the top-level action and both read-only reports on the same evidence requirements."""
+    return [
+        label
+        for key, label in (
+            ("request_id", "请求"),
+            ("mission_id", "工单"),
+            ("run_id", "Run"),
+            ("workstation_path", "工位"),
+            ("checkpoint_id", "断点"),
+        )
+        if not isinstance(row[key], str) or not row[key].strip()
+    ]
+
+
 class AgentOnboardError(RuntimeError):
     """Raised when a single project cannot be safely bound or verified for read-only onboarding."""
 
@@ -1271,13 +1286,17 @@ class AgentOnboardService:
         resume_check = ""
         if next_action == "RESUME_ACTIVE_MISSION":
             row = orders["active_missions"][0]
-            if row["checkpoint_id"] and row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
-                resume_check = (
-                    "BLOCKED" if any(c["status"] == "blocked" for c in checks)
-                    else self._resume_check(context.subject_project_id, row, team_store)
-                )
-                if resume_check != "VERIFIED":
-                    next_action = "REVIEW_RESUME_CONDITIONS"
+            if any(c["status"] == "blocked" for c in checks):
+                resume_check = "BLOCKED"
+            elif (
+                row["resume_action"] not in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
+                or missing_handoff_evidence(row)
+            ):
+                resume_check = "UNVERIFIED"
+            else:
+                resume_check = self._resume_check(context.subject_project_id, row, team_store)
+            if resume_check != "VERIFIED":
+                next_action = "REVIEW_RESUME_CONDITIONS"
 
         read_boundary = (
             {

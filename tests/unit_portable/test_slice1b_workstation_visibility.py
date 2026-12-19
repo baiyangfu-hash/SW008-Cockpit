@@ -430,8 +430,10 @@ def test_cross_conversation_resume_single_run_gui_restart_and_three_states(
     assert card_claimed.workstation_owner == "manual:gemini"
 
     conv3 = AgentOnboardService(repo, control_root=repo).onboard(project_id=pid)
-    assert conv3["next_action"] == "RESUME_ACTIVE_MISSION"
+    assert conv3["next_action"] == "REVIEW_RESUME_CONDITIONS"
+    assert conv3["resume_check"] == "UNVERIFIED"
     resume_m = conv3["resume_pointers"]["missions"][0]
+    assert not resume_m["checkpoint_id"]
     assert resume_m["mission_id"] == approved.mission_id
     assert resume_m["run_id"] == run_id
     assert Path(resume_m["workstation_path"]).resolve() == station.resolve()
