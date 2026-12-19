@@ -303,6 +303,9 @@ class _Lobby(QWidget):
         shell.addLayout(self.content, 1)
         self.footer = QHBoxLayout()
         self.demo = QPushButton("体验示例")
+        self.demo.setObjectName("openDemoExample")
+        self.demo.setAutoDefault(False)
+        self.demo.setToolTip("可选：打开内置演示工程，不影响本机真实工程；新建或接管工程无需先体验示例。")
         self.nav.addWidget(self.demo)
         self.caption = QLabel("仅显示本机已登记的工程")
         self.caption.setObjectName("lobbyCaption")
@@ -932,7 +935,12 @@ class PersonalCockpit(QObject):
                 matches = [item for item in projects if self._current(item)]
                 current = matches[0] if len(matches) == 1 else None
                 browser.populate(projects, current, initial, select_default=select_default)
-                missing = "身份未核验" if self.workspace else "未打开"
+                if self.workspace:
+                    missing = "身份未核验"
+                elif browser.rows:
+                    missing = f"未打开（已有 {len(browser.rows)} 个已登记工程）"
+                else:
+                    missing = "未打开（尚无已登记工程）"
                 title = next((row.title for row in browser.rows if row.project == current), missing)
                 current_label.setText(f"当前工程    {title}" + (f"    {current.project_id}" if current else ""))
                 readable = current is not None and can_read(current)
@@ -970,6 +978,15 @@ class PersonalCockpit(QObject):
                 status.clear()
                 show_project(selected())
 
+            def unselected_detail() -> str:
+                if not browser.rows:
+                    return "尚无已登记工程。请点击「新建工程…」或「接管本地目录…」，也可点击「体验示例」（可选）。"
+                if not browser.visible_count:
+                    return "当前筛选无匹配登记。请点击「清除筛选」查看全部登记，或点击「接管本地目录…」「新建工程…」。"
+                if self.workspace is None:
+                    return "本窗口尚未打开工程。请从工程列表选择已登记工程预览，确认后点击「进入工程」。"
+                return "请从工程列表选择要预览的登记，点击「进入工程」才会切换。"
+
             def show_project(project: CenterProject | None) -> None:
                 nonlocal preview_report
                 preview_report = None
@@ -977,9 +994,14 @@ class PersonalCockpit(QObject):
                                        f"已选 · {browser.rows[picker.currentIndex() - 1].title}\n{project.project_id}")
                 active = project is not None and project.status == "已接管"
                 current = project is not None and self._current(project)
-                hint.setText(("这是当前工程，可直接查看固定体检报告。" if current else
-                              "这里只预览。进入成功后，新需求才归入所选工程，原工程仍保留接管状态。")
-                             if active else "")
+                if not active:
+                    hint.setText("")
+                elif current:
+                    hint.setText("这是当前工程，可直接查看固定体检报告。")
+                elif self.workspace is None:
+                    hint.setText("这里只预览，本窗口尚未打开工程。点击「进入工程」后才会打开所选工程。")
+                else:
+                    hint.setText("这里只预览。进入成功后，新需求才归入所选工程，原工程仍保留接管状态。")
                 recovery = project.recovery_state if project else ""
                 switch.setEnabled(active)
                 refresh_checks.setEnabled(active)
@@ -1016,7 +1038,7 @@ class PersonalCockpit(QObject):
                     recover.setText("转为受管 Git 工程…")
                 if project is None:
                     recover.setEnabled(bool(entry.text().strip()))
-                    detail.setText("请在左侧选择要预览的登记，点击「进入工程」才会切换。")
+                    detail.setText(unselected_detail())
                     spec_detail.setPlainText("选择工程后核验适用规范。")
                     handoff_detail.setPlainText("选择工程后读取原账本。")
                     return
@@ -1458,6 +1480,7 @@ class PersonalCockpit(QObject):
                 status.setText("已移出工程列表，原记录已保留。")
 
             picker.currentIndexChanged.connect(project_selected)
+            browser.filtered.connect(lambda: detail.setText(unselected_detail()) if selected() is None else None)
             entry.textChanged.connect(path_changed)
             bind_vault.clicked.connect(select_spec_vault)
             refresh_checks.clicked.connect(project_selected)
@@ -1488,7 +1511,10 @@ class PersonalCockpit(QObject):
                 entry.setText(str(initial))
             if problem:
                 status.setText(problem)
-            browser.search.setFocus()
+            if browser.rows:
+                browser.search.setFocus()
+            else:
+                cancel.setFocus()
             return _exec_picker(dialog)
         finally:
             self._choosing = False
