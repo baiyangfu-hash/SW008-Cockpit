@@ -1044,18 +1044,44 @@ class PersonalCockpit(QObject):
                     return
                 if recovery == "原登记待恢复":
                     detail.setText("可恢复原绑定，不修改工程文件、Git 或原账本。")
+                    hint.setText("检测到本地 Git。请先点击「恢复原绑定…」，完成后再另行确认重新接管。")
                     spec_detail.setPlainText("规范未核验。请先恢复原绑定。")
                     handoff_detail.setPlainText("交接状态未核验。请先恢复原绑定。")
                     return
                 if recovery == "原绑定不可用":
                     detail.setText("当前工程或 Git 身份无法核验。原登记和记录已保留。")
+                    hint.setText("原目录或 Git 身份与登记不符，不会自动重绑或切到其他工程；请核对原目录或点击「移出列表…」。")
                     spec_detail.setPlainText("规范未核验。请核对原工程。")
                     handoff_detail.setPlainText("交接状态未核验。请核对原工程。")
                     return
                 if recovery == "绑定已恢复，仍未接管":
                     detail.setText("原记录保留。此时不会打开工程，Agent 也不能入门。")
+                    hint.setText("Git 绑定已恢复，仍未接管。请点击「重新接管子工程…」确认。" if child else
+                                 "Git 绑定已恢复，仍未接管。核对原目录和登记编号后，点击「重新接管…」才会恢复接管并打开。")
                     spec_detail.setPlainText("规范未核验。请再次确认重新接管。")
                     handoff_detail.setPlainText("交接状态未核验。请再次确认重新接管。")
+                    return
+                if project.status == "已解除接管" and not project.team_project:
+                    if not project.folder.is_dir():
+                        submit.setEnabled(False)
+                        recover.setEnabled(False)
+                        detail.setText("已解除接管  ·  原工程目录不存在或无法访问")
+                        hint.setText("原目录缺失或无法访问，原登记与记录已保留，暂不能重新接管。请先核对原目录，或点击「移出列表…」。")
+                        spec_detail.setPlainText("规范未核验。原工程目录不存在或无法访问。")
+                        handoff_detail.setPlainText("交接状态未核验。原工程目录不存在或无法访问。")
+                        copy_entry.setEnabled(False)
+                        switch.setEnabled(False)
+                        return
+                    try:
+                        git_status = project.git_status
+                        detail.setText(f"{project.status}  ·  {git_status}")
+                    except (OSError, RuntimeError, ValueError):
+                        detail.setText("已解除接管  ·  Git 状态未核验。")
+                    hint.setText("此工程已解除接管，原登记与记录已保留。核对原目录和登记编号后，点击「重新接管…」才会恢复接管并打开。")
+                    spec_detail.setPlainText("规范未核验。此工程已解除接管，请核对原登记后点击「重新接管…」。")
+                    handoff_detail.setPlainText("交接状态未核验。此工程已解除接管，请核对原登记后点击「重新接管…」。")
+                    copy_entry.setEnabled(False)
+                    switch.setEnabled(False)
                     return
                 try:
                     git_status = project.git_status
@@ -1103,7 +1129,9 @@ class PersonalCockpit(QObject):
                 # Never consult the preview, directory edit or the first row as a fallback.
                 page = ConnectionRecoveryDialog(lobby)
                 try:
-                    projects = center_projects()
+                    all_projects = center_projects(include_archived=True)
+                    projects = tuple(p for p in all_projects if not p.archived)
+                    archived = tuple(p for p in all_projects if p.archived and not p.team_project)
                     if self.workspace is None and self.engine is None:
                         page.show_unknown("尚未进入工程。当前连接、营业与审批状态均未核验。")
                     else:
@@ -1118,7 +1146,7 @@ class PersonalCockpit(QObject):
                             raise ValueError("原登记已改变")
                         page.show_current(project, report, connection)
                         page.report.clicked.connect(lambda: self._show_report(page, project))
-                    page.show_detached(projects)
+                    page.show_detached(projects, archived=archived)
                 except (OSError, RuntimeError, ValueError, KeyError, TypeError):
                     page.deleteLater()
                     page = ConnectionRecoveryDialog(lobby)
@@ -1254,7 +1282,7 @@ class PersonalCockpit(QObject):
                 if bound:
                     if isinstance(plan, GitRebindPlan):
                         show_project(project)
-                        status.setText("Git 绑定已恢复，请使用「打开已有工程／接管…」。")
+                        status.setText("Git 绑定已恢复，请使用「重新接管…」。")
                     elif confirm_original(
                         project, plan, True, "重新接管此子工程？", "确认后从原父工作空间激活原子登记并读取原记录。",
                     ):
