@@ -52,6 +52,15 @@ class Listing:
             head = self.name if self.number else f"{self.name}  ·  无业务编号"
         return f"{head}  ·  {alias.parent.name}/{alias.name}"
 
+    @property
+    def business_label(self) -> str:
+        return self.number or "无业务编号"
+
+    @property
+    def registration_label(self) -> str:
+        prefix = "团队登记" if self.project.team_project else "登记编号"
+        return f"{prefix} {self.project.project_id}"
+
     @classmethod
     def read(cls, project: CenterProject) -> Listing:
         # Business metadata is a display hint only. Never use it as a ledger identifier.
@@ -77,7 +86,7 @@ class Listing:
                    kind_label(project.kind), project.display_status)
 
 
-_COLUMNS = (("工程 / 目录", 42), ("工程编号", 21), ("分类", 14), ("登记状态", 23))
+_COLUMNS = (("工程 / 目录", 39), ("业务 / 登记号", 24), ("分类", 14), ("登记状态", 23))
 
 
 class _ProjectRows(QStyledItemDelegate):
@@ -93,7 +102,7 @@ class _ProjectRows(QStyledItemDelegate):
         if self.browser.cards.isChecked():
             # Reserve the scrollbar before wrapping so its appearance cannot change the column count.
             width = view.maximumViewportSize().width() - view.verticalScrollBar().sizeHint().width() - 2
-            return QSize(width // 2 if width >= max(420, 20 * line) else width, 4 * line + 22)
+            return QSize(width // 2 if width >= max(420, 20 * line) else width, 5 * line + 22)
         return QSize(view.viewport().width(), 2 * line + 10)
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem,
@@ -121,27 +130,29 @@ class _ProjectRows(QStyledItemDelegate):
             visible = QFontMetrics(font).elidedText(text, Qt.TextElideMode.ElideMiddle, box.width())
             painter.drawText(box, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, visible)
 
-        number = row.number or "无业务编号"
         path = str(row.project.folder)
         accent = "#6ee1c9" if current else "#a9ceff"
         if cards:
             box = QRect(area.left() + 10, area.top() + 6, area.width() - 20, line)
-            marker = "当前工程" if current else "正在预览" if selected else ""
-            marker = marker or ("工程编号" if row.number else "登记编号")
-            label(box, f"{marker}   ·   {row.number or row.project.project_id}", accent)
+            marker = "当前工程" if current else "正在预览" if selected else "工程编号"
+            label(box, f"{marker}   ·   {row.business_label}", accent)
             label(box.translated(0, line), row.name, "#f2f6ff", True)
-            label(box.translated(0, 2 * line), path)
-            label(box.translated(0, 3 * line + 4), f"{row.category}   ·   {row.status}", accent)
+            label(box.translated(0, 2 * line), row.registration_label, "#96adc8")
+            label(box.translated(0, 3 * line), path)
+            label(box.translated(0, 4 * line + 4), f"{row.category}   ·   {row.status}", accent)
         else:
             x = area.left()
             title = ("当前  " if current else "") + row.name
-            fields = (title, number, row.category, row.status)
+            fields = (title, row.business_label, row.category, row.status)
             for column, ((_, portion), value) in enumerate(zip(_COLUMNS, fields, strict=True)):
                 width = area.width() * portion // 100
                 cell = QRect(x + 5, area.top() + 4, width - 8, line)
                 if column == 0:
                     label(cell, value, accent if current else "#f2f6ff", True)
                     label(cell.translated(0, line), path)
+                elif column == 1:
+                    label(cell, row.business_label, "#edf5ff" if row.number else "#9bb1ca")
+                    label(cell.translated(0, line), row.project.project_id, "#8fa6c2")
                 else:
                     label(cell.translated(0, line // 2), value)
                 x += width
