@@ -299,3 +299,270 @@ def test_wbs07_clarify_zero_order_does_not_create_db_and_tampered_handoff_hides_
 
     clar = service.clarify(project_id=pid, objective="继续完成第二步")
     assert "active_approved_mission" not in clar
+
+
+_QT_APPROVE_AND_FOCUS_CHILD = r"""
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from click.testing import CliRunner
+from PySide6.QtCore import QObject, QPoint, Qt, QUrl
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQuickControls2 import QQuickStyle
+from PySide6.QtTest import QTest
+
+from auto_pm.application.core.agent_registry import AgentRegistryService
+from auto_pm.application.core.approval_proof_service import ApprovalProofService, make_key
+from auto_pm.application.core.github_integration import save_github_enabled
+from auto_pm.application.core.lease_handover_service import AGENT_MARKERS
+from auto_pm.domain.spec.core.vault import bind_spec_vault
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace
+from auto_pm.ui import boss_qml_window
+from auto_pm.ui.cli.__main__ import cli
+
+base = Path(sys.argv[1])
+for marker in (*AGENT_MARKERS, "GEMINI_CLI", "GEMINI_CLI_SESSION_ID"):
+    os.environ.pop(marker, None)
+for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+    os.environ[key] = str(base / "profile")
+
+vault = base / "spec-vault"
+vault.mkdir()
+(vault / "py_spec.md").write_text("# Synthetic Spec\n", encoding="utf-8")
+(vault / "spec_registry.json").write_text(
+    json.dumps({"specs": {"SYN-PY-001": {"domain": "python", "lifecycle": "stable", "version": "1.0.0", "canonical_path": "py_spec.md"}}}),
+    encoding="utf-8",
+)
+bind_spec_vault(vault)
+
+repo = base / "single-pin-demo"
+(repo / "docs").mkdir(parents=True)
+(repo / "pyproject.toml").write_text('[project]\nname = "single-pin"\nversion = "0.1.0"\n', encoding="utf-8")
+(repo / ".copier-answers.yml").write_text(json.dumps({"project_name": "single-pin", "stack": "python", "business_line": "SW"}), encoding="utf-8")
+(repo / "docs" / "a.md").write_text("# A\n", encoding="utf-8")
+(repo / "docs" / "b.md").write_text("# B\n", encoding="utf-8")
+(repo / "docs" / "c.md").write_text("# C\n", encoding="utf-8")
+
+def git(*args: str) -> None:
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("GIT_", "AUTO_PM_"))}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+        GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",
+        GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid",
+    )
+    subprocess.run(["git", "-C", str(repo), *args], check=True, env=env, capture_output=True)
+
+pin = secrets.token_urlsafe(24)
+git("init", "-q", "-b", "main")
+ApprovalProofService(repo).write_working_keys([make_key("Owner-Trial", pin, n=1024)])
+git("add", ".")
+git("commit", "-qm", "init single-pin demo")
+slot = register_personal_workspace(repo)
+pid = f"LOCAL-{slot.name[:16].upper()}"
+save_github_enabled(repo, False)
+
+store = ContinuityStore(repo)
+store.initialize("2026-12-19T00:00:00Z", "fixture")
+AgentRegistryService(repo).register("gemini")
+runner = CliRunner()
+
+def create_plan(req_id: str, doc_rel: str, title: str) -> None:
+    res = runner.invoke(
+        cli,
+        [
+            "-w", str(repo), "pm", "plan", "--project-id", pid, "--request-id", req_id,
+            "--objective", title, "--original-request", title, "--acceptance", f"{doc_rel} 已更新",
+            "--kind", "iteration", "--scope", doc_rel, "--declared-dirty", doc_rel,
+            "--risk", "仅文档改动", "--non-goal", "不改其他文件", "--allowed-provider", "gemini",
+            "--safety-circuit", "否", "--check", "git -C {worktree} diff --check => 0",
+            "--rollback", f"还原 {doc_rel}",
+        ],
+        catch_exceptions=False,
+    )
+    assert res.exit_code == 0, res.output
+
+# Card 1 on empty board -> user explicitly unchecks auto-focus -> stays AWAITING_APPROVAL
+create_plan("REQ-SP-001", "docs/a.md", "空看板取消勾选仅批准")
+# Card 2 on empty board -> default checked -> single PIN approves AND focuses -> ACTIVE
+create_plan("REQ-SP-002", "docs/b.md", "空看板一次口令批准并选定")
+
+app = QGuiApplication([])
+QQuickStyle.setStyle("Basic")
+engine = QQmlApplicationEngine()
+bridge = boss_qml_window.build_cockpit_bridge(str(repo))
+engine.rootContext().setContextProperty("pmCockpitBridge", bridge)
+qml = Path(boss_qml_window.__file__).parent / "qml" / "boss_main.qml"
+engine.load(QUrl.fromLocalFile(str(qml)))
+window, = engine.rootObjects()
+bridge.open_studio_window()
+
+def find_all(name: str):
+    hits = []
+    def visit(item):
+        if item.objectName() == name and item.isVisible() and item.width() > 0:
+            hits.append(item)
+        for ch in item.childItems():
+            visit(ch)
+    visit(window.contentItem())
+    return hits
+
+def find(name: str):
+    hits = find_all(name)
+    return hits[0] if hits else None
+
+def wait(probe, timeout_s: float = 30.0):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        v = probe()
+        if v:
+            return v
+        QTest.qWait(40)
+        time.sleep(0.02)
+    w_info = {k: (w.done, w.result) for k, w in bridge._approve_workers.items()}
+    raise AssertionError(
+        f"Timed out waiting for {probe}; status={window.property('statusMessage')!r} "
+        f"alert={window.property('actionAlert')!r} approve_workers={w_info!r} "
+        f"missions={[(m.title, m.state.value) for m in store.list_missions(pid)]!r}"
+    )
+
+def click_ctrl(ctrl) -> None:
+    pt = ctrl.mapToScene(ctrl.boundingRect().center())
+    if pt.y() > window.height() - 16 or pt.y() < 40:
+        anc = ctrl.parentItem()
+        while anc and anc.metaObject().indexOfProperty("contentY") < 0:
+            anc = anc.parentItem()
+        if anc:
+            anc.setProperty("contentY", max(0, anc.property("contentY") + pt.y() - window.height() / 2))
+            QTest.qWait(40)
+            pt = ctrl.mapToScene(ctrl.boundingRect().center())
+    QTest.mouseClick(window, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(round(pt.x()), round(pt.y())))
+    QTest.qWait(50)
+
+def click(name: str, index: int = 0) -> None:
+    QTest.qWait(120)
+    ctrl = wait(lambda: btns[index] if len(btns := find_all(name)) > index and btns[index].isEnabled() else None)
+    click_ctrl(ctrl)
+
+results = {}
+try:
+    wait(lambda: window.property("currentProjectId") == pid)
+    wait(lambda: len(find_all("approveScopeButton")) >= 2)
+
+    # Case A: Empty board, uncheck auto-focus checkbox -> approves ONLY (AWAITING_APPROVAL)
+    click("approveScopeButton", 0)
+    cb1 = wait(lambda: find("approveAndFocusCheckBox"))
+    results["caseA_cb_visible"] = bool(cb1.isVisible())
+    results["caseA_cb_default_checked"] = bool(cb1.property("checked"))
+    cb1.setProperty("checked", False)
+    wait(lambda: find("humanProofInput")).setProperty("text", pin)
+    click("humanProofSubmit")
+    wait(lambda: not find("humanProofInput"))
+    wait(lambda: not bridge._approve_workers and len(store.list_missions(pid)) == 1)
+    m1 = store.list_missions(pid)[0]
+    results["caseA_state"] = m1.state.value
+    results["caseA_runs"] = len(store.list_runs(m1.root_work_id, include_terminal=True))
+
+    # Wait for snapshot refresh so pending cards list updates
+    wait(lambda: len(find_all("approveScopeButton")) == 1)
+    QTest.qWait(150)
+
+    # Case B: Still empty active board, keep default checked -> single PIN approves AND focuses to ACTIVE!
+    click("approveScopeButton", 0)
+    cb2 = wait(lambda: find("approveAndFocusCheckBox"))
+    results["caseB_cb_visible"] = bool(cb2.isVisible())
+    results["caseB_cb_default_checked"] = bool(cb2.property("checked"))
+    wait(lambda: find("humanProofInput")).setProperty("text", pin)
+    click("humanProofSubmit")
+    wait(lambda: not find("humanProofInput"))
+    wait(lambda: not bridge._approve_workers and "范围已批准并设为当前办理任务" in str(window.property("statusMessage")))
+    wait(lambda: len(store.list_missions(pid)) == 2)
+    wait(lambda: any(m.state.value == "ACTIVE" for m in store.list_missions(pid)))
+    missions_b = {m.title: m for m in store.list_missions(pid)}
+    m2 = missions_b["空看板一次口令批准并选定"]
+    results["caseB_state"] = m2.state.value
+    results["caseB_runs"] = len(store.list_runs(m2.root_work_id, include_terminal=True))
+    results["caseB_status_msg"] = str(window.property("statusMessage"))
+
+    # Case C: Non-empty active board -> add Card 3 -> checkbox MUST be hidden, active mission untouched!
+    wait(lambda: not bridge.pending_tasks())
+    create_plan("REQ-SP-003", "docs/c.md", "非空看板不抢占现有在办")
+    wait(lambda: bridge.requestSnapshot()["accepted"])
+    wait(lambda: len(find_all("approveScopeButton")) == 1)
+    QTest.qWait(150)
+    click("approveScopeButton", 0)
+    wait(lambda: find("humanProofInput"))
+    results["caseC_cb_hidden_when_active_exists"] = find("approveAndFocusCheckBox") is None
+    find("humanProofInput").setProperty("text", pin)
+    click("humanProofSubmit")
+    wait(lambda: not find("humanProofInput"))
+    wait(lambda: not bridge._approve_workers and len(store.list_missions(pid)) == 3)
+    missions_c = {m.title: m for m in store.list_missions(pid)}
+    results["caseC_m3_state"] = missions_c["非空看板不抢占现有在办"].state.value
+    results["caseC_m2_still_active"] = missions_c["空看板一次口令批准并选定"].state.value == "ACTIVE"
+    results["caseC_total_runs"] = sum(
+        len(store.list_runs(m.root_work_id, include_terminal=True)) for m in store.list_missions(pid)
+    )
+    print("SINGLE_PIN_RESULT:" + json.dumps(results, ensure_ascii=False))
+finally:
+    window.close()
+    assert boss_qml_window.shutdown_cockpit(engine, bridge)
+"""
+
+
+def test_empty_board_single_pin_approve_and_focus_in_cockpit_gui(tmp_path: Path) -> None:
+    import sys
+
+    import auto_pm
+
+    repo_root = Path(auto_pm.__file__).resolve().parent.parent
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("GIT_", "AUTO_PM_", "GEMINI_"))
+    }
+    env.update(
+        QT_QPA_PLATFORM="offscreen",
+        QT_QUICK_BACKEND="software",
+        QML_DISABLE_DISK_CACHE="1",
+        PYTHONIOENCODING="utf-8",
+        PYTHONPATH=str(repo_root),
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", _QT_APPROVE_AND_FOCUS_CHILD, str(tmp_path)],
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Single-PIN Qt test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = None
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith("SINGLE_PIN_RESULT:"):
+            payload = json.loads(line[len("SINGLE_PIN_RESULT:") :])
+            break
+    assert payload is not None, f"Missing SINGLE_PIN_RESULT:\n{proc.stdout}"
+
+    assert payload["caseA_cb_visible"] is True
+    assert payload["caseA_cb_default_checked"] is True
+    assert payload["caseA_state"] == "AWAITING_APPROVAL"
+    assert payload["caseA_runs"] == 0
+
+    assert payload["caseB_cb_visible"] is True
+    assert payload["caseB_cb_default_checked"] is True
+    assert payload["caseB_state"] == "ACTIVE"
+    assert payload["caseB_runs"] == 0
+    assert "范围已批准并设为当前办理任务" in payload["caseB_status_msg"]
+
+    assert payload["caseC_cb_hidden_when_active_exists"] is True
+    assert payload["caseC_m3_state"] == "AWAITING_APPROVAL"
+    assert payload["caseC_m2_still_active"] is True
+    assert payload["caseC_total_runs"] == 0
+

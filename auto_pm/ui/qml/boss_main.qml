@@ -177,11 +177,30 @@ ApplicationWindow {
             : (response.message || "无法读取证据。")
     }
 
-    function submitScope(requestId, planHash, pin) {
+    function canAutoFocusOnApprove(requestId) {
+        var cards = (root.snapshot && root.snapshot.pending_cards) || []
+        var card = null
+        for (var i = 0; i < cards.length; i++) {
+            if (cards[i].request_id === requestId) {
+                card = cards[i]
+                break
+            }
+        }
+        if (!card || !((card.allowed_providers || []).length > 0))
+            return false
+        var boards = (root.snapshot && root.snapshot.boards) || []
+        for (var j = 0; j < boards.length; j++) {
+            if (boards[j].project_id === card.project_id)
+                return !((boards[j].active || []).length > 0)
+        }
+        return true
+    }
+
+    function submitScope(requestId, planHash, pin, focusIfEmpty) {
         if (cockpitView.isApproveBusy(requestId))
             return
         cockpitView.setApproveBusy(requestId, true)
-        var response = pmCockpitBridge.approveScope(requestId, planHash, pin)
+        var response = pmCockpitBridge.approveScope(requestId, planHash, pin, !!focusIfEmpty)
         root.statusMessage = response.message || "范围未能提交批准。"
         if (!response.accepted) {
             cockpitView.setApproveBusy(requestId, false)
@@ -537,6 +556,7 @@ ApplicationWindow {
         property string projectId
         property string targetHash
         property var focusChoice: null
+        property bool canAutoFocus: false
 
         function requestFocus(choice) {
             if (opened)
@@ -553,6 +573,8 @@ ApplicationWindow {
             targetId = id
             targetHash = hash
             projectId = project || ""
+            canAutoFocus = (kind === "scope") && root.canAutoFocusOnApprove(id)
+            approveAndFocusCheckBox.checked = canAutoFocus
             proofInput.clear()
             open()
         }
@@ -565,6 +587,8 @@ ApplicationWindow {
             targetHash = ""
             projectId = ""
             focusChoice = null
+            canAutoFocus = false
+            approveAndFocusCheckBox.checked = false
             focusSummary.clear()
         }
 
@@ -580,9 +604,10 @@ ApplicationWindow {
             var project = projectId
             var choice = focusChoice
             var summary = focusSummary.text.trim()
+            var focusOnEmpty = (kind === "scope") && canAutoFocus && approveAndFocusCheckBox.checked
             close()
             if (kind === "scope")
-                root.submitScope(id, hash, pin)
+                root.submitScope(id, hash, pin, focusOnEmpty)
             else if (kind === "triage" || kind === "rejectTriage")
                 cockpitView.reviewDaily(project, id, hash, pin, kind === "rejectTriage")
             else if (kind === "accept")
@@ -634,6 +659,24 @@ ApplicationWindow {
                 textFormat: Text.PlainText
                 Layout.maximumWidth: 400
                 wrapMode: Text.Wrap
+            }
+            CheckBox {
+                id: approveAndFocusCheckBox
+                objectName: "approveAndFocusCheckBox"
+                visible: proofDialog.action === "scope" && proofDialog.canAutoFocus
+                checked: false
+                text: "当前无在办任务：批准后同时设为当前办理任务（一次口令，不自动开工或建 Run）"
+                Accessible.name: text
+                Layout.fillWidth: true
+                Layout.maximumWidth: 420
+                contentItem: Text {
+                    text: approveAndFocusCheckBox.text
+                    font: approveAndFocusCheckBox.font
+                    color: approveAndFocusCheckBox.palette.windowText
+                    wrapMode: Text.WordWrap
+                    verticalAlignment: Text.AlignVCenter
+                    leftPadding: approveAndFocusCheckBox.indicator.width + Math.max(approveAndFocusCheckBox.spacing, 8)
+                }
             }
             Label {
                 text: "请输入本人的批准口令。"
