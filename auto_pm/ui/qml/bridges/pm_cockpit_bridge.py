@@ -92,11 +92,20 @@ class _StartWorker(QRunnable):
 class _ScopeApprovalWorker(QRunnable):
     """Approve one exact scope off the QML thread. Dispatch is a separate action."""
 
-    def __init__(self, request_id: str, plan_hash: str, service: PmCockpitService, approval_pin: str = "") -> None:
+    def __init__(
+        self,
+        request_id: str,
+        plan_hash: str,
+        service: PmCockpitService,
+        approval_pin: str = "",
+        *,
+        focus_if_empty: bool = False,
+    ) -> None:
         super().__init__()
         self._request_id = request_id
         self._plan_hash = plan_hash
         self._approval_pin = approval_pin
+        self._focus_if_empty = focus_if_empty
         self._service = service
         self.setAutoDelete(False)
         self.result: tuple[bool, str] | None = None
@@ -104,11 +113,25 @@ class _ScopeApprovalWorker(QRunnable):
 
     def run(self) -> None:
         try:
-            self._service.approve_scope(
-                self._request_id, self._plan_hash,
-                **({"approval_pin": self._approval_pin} if self._approval_pin else {}),
-            )
-            self.result = (True, "范围已批准。工单已就绪，等待领取。")
+            if self._focus_if_empty and hasattr(self._service, "approve_scope_with_focus"):
+                _approved, focused, focus_note = self._service.approve_scope_with_focus(
+                    self._request_id,
+                    self._plan_hash,
+                    approval_pin=self._approval_pin,
+                    focus_if_empty=True,
+                )
+                if focused:
+                    self.result = (True, "范围已批准并设为当前办理任务，等待授权的主办领取。")
+                elif focus_note:
+                    self.result = (True, f"范围已批准。{focus_note}")
+                else:
+                    self.result = (True, "范围已批准。工单已就绪，等待领取。")
+            else:
+                self._service.approve_scope(
+                    self._request_id, self._plan_hash,
+                    **({"approval_pin": self._approval_pin} if self._approval_pin else {}),
+                )
+                self.result = (True, "范围已批准。工单已就绪，等待领取。")
         except PmCockpitError as error:
             self.result = (False, str(error) or "范围未能批准，已保留现场。")
         except Exception:
@@ -895,7 +918,10 @@ class PmCockpitBridge(QObject):
 
     @Slot(str, str, result="QVariant")
     @Slot(str, str, str, result="QVariant")
-    def approveScope(self, request_id: str, plan_hash: str, approval_pin: str = "") -> dict[str, Any]:
+    @Slot(str, str, str, bool, result="QVariant")
+    def approveScope(
+        self, request_id: str, plan_hash: str, approval_pin: str = "", focus_if_empty: bool = False
+    ) -> dict[str, Any]:
         """Queue the user's scope decision. No executor is started here."""
         request_id, plan_hash = request_id.strip(), plan_hash.strip()
         if not request_id or not plan_hash:
@@ -904,7 +930,9 @@ class PmCockpitBridge(QObject):
             return {"accepted": False, "busy": False, "message": "驾驶舱正在关闭。"}
         if self._approve_workers:
             return {"accepted": False, "busy": True, "message": "正在办理范围批准，请勿重复操作。"}
-        worker = _ScopeApprovalWorker(request_id, plan_hash, self._service, approval_pin)
+        worker = _ScopeApprovalWorker(
+            request_id, plan_hash, self._service, approval_pin, focus_if_empty=bool(focus_if_empty)
+        )
         self._approve_workers[request_id] = worker
         try:
             self._thread_pool.start(worker)

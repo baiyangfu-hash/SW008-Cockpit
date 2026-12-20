@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.continuity_execution_service import ContinuityExecutionService
 from auto_pm.application.core.execution_supervisor_service import ExecutionSupervisorService
@@ -48,6 +49,7 @@ from auto_pm.application.core.project_specification import (
     specification_summary,
 )
 from auto_pm.application.core.role_pack_service import RolePackService
+from auto_pm.application.core.studio_state_service import studio_mode
 from auto_pm.application.core.workspace_context_service import (
     WorkspaceContextError,
     WorkspaceContextService,
@@ -90,6 +92,21 @@ _VAGUE_OBJECTIVE_MARKERS = (
     "调整一下",
     "帮我做",
 )
+
+
+def missing_handoff_evidence(row: dict[str, Any]) -> list[str]:
+    """Keep the top-level action and both read-only reports on the same evidence requirements."""
+    return [
+        label
+        for key, label in (
+            ("request_id", "请求"),
+            ("mission_id", "工单"),
+            ("run_id", "Run"),
+            ("workstation_path", "工位"),
+            ("checkpoint_id", "断点"),
+        )
+        if not isinstance(row[key], str) or not row[key].strip()
+    ]
 
 
 class AgentOnboardError(RuntimeError):
@@ -459,8 +476,12 @@ class AgentOnboardService:
             "1. 获取正式报告时，仅将末行参数数组最后的 --json 换成 --report，保留项目、身份和其余参数。"
             "直接交付驾驶舱输出的 Markdown 正文，不改写。模型解读另列，不改变事实或授权。"
             "机器读取保留 --json。仅读取此项目的体检结果与列出的文档，停下等我提需求；\n"
-            "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。"
-            "凡涉及新增/修改文件或起草待批范围卡的变更需求，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
+            "2. 纯只读盘点或架构问答（严格零写盘、不建工单、不开工位）可在仅读取本项目文件后直接回答。\n"
+            "   - 原单、原工位与断点仅供只读找回。RESUME_WORKSTATION / FIX_AND_RESUBMIT 是账本记录。"
+            "仅当本次体检无阻断、resume_check 为 VERIFIED（报告 §2 有续办指引）且经我明确确认时，"
+            "才可按原批准范围接续未完步骤。否则停下核验，不改文件、不写断点、不交件。"
+            "原范围内无需对该原单重跑新需求澄清闸门，不新建工单、不重做已完成断点。\n"
+            "   - 凡提出新变更需求、扩大原批准范围或起草新待批范围卡，必须先运行只读澄清闸门命令（填写 --objective / --acceptance / --scope）：\n"
             + json.dumps(clarify_argv, ensure_ascii=False)
             + "\n   若返回 ASK_CLARIFYING_QUESTIONS，先向我追问。若返回 REVIEW_SCOPE_SPECIFICATIONS，报告规范缺项并停在范围卡阶段；\n"
             "3. 若体检报绑定身份不符、缺项阻断或冲突，原样报告并停下，不猜测或切到其他项目。\n"
@@ -495,8 +516,14 @@ class AgentOnboardService:
         context, project_root, _slot, base_identity = self._resolve_single_project(
             project_id, expect_identity=expect_identity, personal_handoff=personal_handoff, team_handoff=team_handoff,
         )
-        identity, _, _ = self._handoff_identity(
+        identity, team_store, _team_ledger_present = self._handoff_identity(
             base_identity, team_project=context.subject.source != "personal-workspace", expected=expect_identity.strip(),
+        )
+        active_approved_mission = self._read_single_resumable_mission(
+            context.subject_project_id,
+            has_conflicts=bool(context.conflicts) or self._workspace_root != self._control_root,
+            store=team_store,
+            workspace_ledger=identity.startswith("team-workspace:"),
         )
         assessment = assess_requirement_clarity(
             objective,
@@ -565,11 +592,65 @@ class AgentOnboardService:
             "specifications": specifications,
             "questions": questions,
             "validated_scope_paths": validated_scopes,
+            **(
+                {"active_approved_mission": active_approved_mission}
+                if active_approved_mission is not None
+                else {}
+            ),
             "protocol": {
                 "must_ask_user_before_scope_card": True,
                 "no_edits_before_scope_approval": True,
                 "no_run_lease_worktree_before_approval": True,
             },
+        }
+
+    def _read_single_resumable_mission(
+        self,
+        project_id: str,
+        *,
+        has_conflicts: bool,
+        store: IntakeStore | None = None,
+        workspace_ledger: bool = False,
+    ) -> dict[str, Any] | None:
+        """Find an original approval and checkpoint, never infer current execution permission."""
+        if has_conflicts:
+            return None
+        ledger_present, orders, ledger_err = self._inspect_ledger(
+            project_id, store=store, workspace_ledger=workspace_ledger
+        )
+        if not ledger_present or ledger_err or orders["parked_missions"]:
+            return None
+        active_missions = orders["active_missions"]
+        if len(active_missions) != 1:
+            return None
+        m = active_missions[0]
+        if (
+            m["resume_action"] not in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
+            or not m["run_id"]
+            or not m["checkpoint_id"]
+            or not m["workstation_path"]
+            or not m["scope_paths"]
+        ):
+            return None
+        if m["approved_specifications"] and m["specification_verification"] == "unverified":
+            return None
+        return {
+            "mission_id": m["mission_id"],
+            "request_id": m["request_id"],
+            "change_id": m["change_id"],
+            "run_id": m["run_id"],
+            "checkpoint_id": m["checkpoint_id"],
+            "checkpoint_summary": m["checkpoint_summary"],
+            "workstation_path": m["workstation_path"],
+            "workstation_owner": m["workstation_owner"],
+            "scope_paths": m["scope_paths"],
+            "declared_dirty_paths": m["declared_dirty_paths"],
+            "acceptance_criteria": m["acceptance_criteria"],
+            "resume_action": m["resume_action"],
+            "note": (
+                "原单和断点仅供只读找回。原批准范围内无需重走新需求澄清或新建工单。"
+                "请先核对原单的当前体检结果，未核验或有阻断时停下等待。新需求或扩大范围仍需澄清。"
+            ),
         }
 
     def _inspect_ledger(
@@ -727,10 +808,16 @@ class AgentOnboardService:
                     spec_verification, approved_specifications = order_specification_status(
                         self._control_root, card.spec_sources, card.spec_content_sha256,
                     )
+                approved_scope_paths = list(mission.authority.scope_paths)
+                declared_dirty_paths = list(mission.authority.routing.declared_dirty_paths)
+                approved_acceptance = list(mission.acceptance_criteria)
                 if check_station and issue:
                     ws_status = issue
                     resume_action = "REVIEW_HANDOFF_EVIDENCE"
                     workstation_path = workstation_branch = ""
+                    approved_scope_paths = []
+                    declared_dirty_paths = []
+                    approved_acceptance = []
                 elif (approved_specifications and spec_verification == "unverified"
                       and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT",
                                             "RESUME_PARKED"}):
@@ -747,6 +834,9 @@ class AgentOnboardService:
                     "checkpoint_summary": checkpoint.summary if checkpoint else "",
                     "approved_specifications": approved_specifications,
                     "specification_verification": spec_verification,
+                    "scope_paths": approved_scope_paths,
+                    "declared_dirty_paths": declared_dirty_paths,
+                    "acceptance_criteria": approved_acceptance,
                     "workstation_path": workstation_path,
                     "workstation_branch": workstation_branch,
                     "workstation_owner": workstation_owner,
@@ -937,6 +1027,44 @@ class AgentOnboardService:
             role_info["business_execution_role"] = business_role_id
         role_info["stack_execution_role"] = stack_role_id or "unresolved"
         return stage, next_action, role_info, stack_role_id
+
+    def _resume_check(
+        self, project_id: str, row: dict[str, Any], team_store: IntakeStore | None,
+    ) -> str:
+        """Use the existing read-only desk decision. Never claim, renew or print desk data."""
+        if not all(row[key] for key in (
+            "request_id", "run_id", "workstation_path", "scope_paths", "acceptance_criteria",
+        )):
+            return "UNVERIFIED"
+        try:
+            mode = studio_mode(self._control_root)
+            if mode != "ACTIVE":
+                return "PAUSED" if mode == "PAUSED" else "UNVERIFIED"
+            desk = AgentDeskService(self._control_root)
+            if team_store is not None and desk.store.db_path != team_store.db_path:
+                return "UNVERIFIED"
+            try:
+                current = desk.act("orient", project_id=project_id, request_id=row["request_id"])
+            finally:
+                desk.store.close_read_snapshot()
+            if current.get("next_action") == "REVIEW_EXPIRED_LEASE":
+                return "REVIEW_EXPIRED_LEASE"
+            if (
+                current.get("next_action") == "SUBMIT"
+                and current.get("mission_state") == "ACTIVE"
+                and current.get("run_state") in {"RUNNING", "VERIFYING"}
+                and current.get("project_id") == project_id
+                and current.get("workstation") == row["workstation_path"]
+                and f"manual:{current.get('provider')}" == row["workstation_owner"]
+                and all(current.get(k) == row[k] for k in ("request_id", "mission_id", "run_id"))
+                and all(list(current.get(k, ())) == row[k]
+                        for k in ("scope_paths", "declared_dirty_paths", "acceptance_criteria"))
+            ):
+                return "VERIFIED"
+        except (RuntimeError, OSError, ValueError, sqlite3.Error):
+            # A refused or unavailable session must not hide already verified history.
+            return "UNVERIFIED"
+        return "UNVERIFIED"
 
     def onboard(
         self, *, project_id: str = "", expect_identity: str = "",
@@ -1155,6 +1283,20 @@ class AgentOnboardService:
             conflicts=conflicts,
             orders=orders,
         )
+        resume_check = ""
+        if next_action == "RESUME_ACTIVE_MISSION":
+            row = orders["active_missions"][0]
+            if any(c["status"] == "blocked" for c in checks):
+                resume_check = "BLOCKED"
+            elif (
+                row["resume_action"] not in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}
+                or missing_handoff_evidence(row)
+            ):
+                resume_check = "UNVERIFIED"
+            else:
+                resume_check = self._resume_check(context.subject_project_id, row, team_store)
+            if resume_check != "VERIFIED":
+                next_action = "REVIEW_RESUME_CONDITIONS"
 
         read_boundary = (
             {
@@ -1201,6 +1343,9 @@ class AgentOnboardService:
                     "checkpoint_summary": m["checkpoint_summary"],
                     "approved_specifications": m["approved_specifications"],
                     "specification_verification": m["specification_verification"],
+                    "scope_paths": m["scope_paths"],
+                    "declared_dirty_paths": m["declared_dirty_paths"],
+                    "acceptance_criteria": m["acceptance_criteria"],
                     "workstation_path": m["workstation_path"],
                     "workstation_owner": m["workstation_owner"],
                     "workstation_status": m["workstation_status"],
@@ -1245,6 +1390,7 @@ class AgentOnboardService:
             },
             "stage": stage,
             "next_action": next_action,
+            **({"resume_check": resume_check} if resume_check else {}),
             "zero_orders": orders["zero_orders"],
             "orders": orders,
             "resume_pointers": resume_pointers,

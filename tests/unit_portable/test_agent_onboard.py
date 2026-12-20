@@ -1167,6 +1167,58 @@ def _team_fixture_project(root: Path, pid: str) -> None:
     _git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Fixture")
 
 
+@pytest.mark.parametrize("action", ["RESUME_WORKSTATION", "FIX_AND_RESUBMIT"])
+def test_onboard_missing_checkpoint_requires_review_in_all_formats(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    """Only project the historical row. Do not create a mission, session or approval."""
+    root, pid = tmp_path / "team", "SW-2099-881"
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / "profile"))
+    _team_fixture_project(root, pid)
+    IntakeStore(root).initialize(datetime.now(UTC).isoformat(), "synthetic")
+    handoff = AgentOnboardService(root).build_handoff(pid, cli_argv=["auto-pm", "-w", str(root)])
+    command = json.loads(handoff["clipboard_text"].splitlines()[-1])
+    assert command == handoff["command"] and command[-1] == "--json"
+    row = {
+        "mission_id": "MIS-SYN", "request_id": "REQ-SYN", "change_id": "CHG-SYN",
+        "state": "ACTIVE", "run_id": "RUN-SYN", "checkpoint_id": "", "checkpoint_summary": "",
+        "approved_specifications": [], "specification_verification": "unverified",
+        "scope_paths": ["fixture/README.md"], "declared_dirty_paths": ["fixture/README.md"],
+        "acceptance_criteria": ["Check README"], "workstation_path": "synthetic/station",
+        "workstation_owner": "manual:synthetic", "workstation_status": "工位已开", "resume_action": action,
+    }
+    inspect = AgentOnboardService._inspect_ledger
+
+    def project(service: AgentOnboardService, project_id: str, **kwargs: Any) -> tuple[bool, dict[str, Any], str]:
+        present, orders, error = inspect(service, project_id, **kwargs)
+        assert project_id == pid and present and not error and orders["zero_orders"]
+        orders.update(zero_orders=False, active_missions=[row.copy()])
+        return present, orders, error
+
+    monkeypatch.setattr(AgentOnboardService, "_inspect_ledger", project)
+    runner = CliRunner()
+
+    def read(*flags: str) -> str:
+        result = runner.invoke(cli, [*command[1:-1], *flags], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    before = _snapshot_tree(root)
+    raw = json.loads(read("--json"))
+    report = read("--report")
+    for text in (report, read()):
+        assert "核对原工单缺少的证据（断点）" in text and "MIS-SYN" in text and "RUN-SYN" in text
+        assert not any(s in text for s in ("续办指引", "continuity checkpoint create", "agent desk submit"))
+    assert _snapshot_tree(root) == before
+    assert raw["project"]["binding_identity"] == handoff["binding_identity"]
+    assert raw["resume_pointers"]["missions"] == [row]
+    assert raw["next_action"] == "REVIEW_RESUME_CONDITIONS"
+    assert raw["next_action"] in report and "RESUME_ACTIVE_MISSION" not in report
+    blocked = any(check["status"] == "blocked" for check in raw["checks"])
+    assert raw["resume_check"] == ("BLOCKED" if blocked else "UNVERIFIED")
+
+
 def _create_team_fixture_order(store: IntakeStore, pid: str, mission_id: str, now: datetime) -> None:
     from auto_pm.application.core.mission_service import MissionService
 
@@ -1811,7 +1863,9 @@ def test_stage_and_confirmed_assignment_role_resolution_and_plan_hash_invalidati
 
         s3 = onboard.onboard(project_id=pid)
         assert s3["stage"] == "active_execution"
-        assert s3["next_action"] == "RESUME_ACTIVE_MISSION"
+        assert not s3["resume_pointers"]["missions"][0]["checkpoint_id"]
+        assert s3["next_action"] == "REVIEW_RESUME_CONDITIONS"
+        assert s3["resume_check"] == "UNVERIFIED"
         assert s3["role"]["role_id"] == "fullstack-engineer"
         assert s3["role"]["selection_basis"] == "confirmed_execution_intent"
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION
+from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
 
 _MISSION_STATES = {state.value for state in MissionState}
@@ -31,6 +31,7 @@ _ACTIONS = {
     "CLAIM_ORDER": ("mission_waiting", "只读核对原工单和领单条件。"),
     "RETRY_ORIGINAL_CLAIM": ("active_execution", "核对原工单的领单条件。"),
     "RESUME_ACTIVE_MISSION": ("active_execution", "先只读核对原工单和最近断点。"),
+    "REVIEW_RESUME_CONDITIONS": ("active_execution", "先只读核对原工单和最近断点。"),
     "AWAIT_SCOPE_APPROVAL": ("scope_review", "等本人核对并批准原范围卡。"),
     "REVIEW_WAITING_MISSION": ("mission_waiting", "核对原工单的等待原因。"),
     "CLARIFY_OR_PREPARE_SCOPE": ("clarification", "请确认原需求及可核验的验收条件。"),
@@ -76,6 +77,22 @@ def show_station(handoff: str, row: dict[str, Any]) -> bool:
     return handoff == f"交接可核验，原工单 {row['mission_id']}" or (
         handoff == _READY_HANDOFF and row["state"] == "ACTIVE"
     )
+
+
+def resume_hold(report: dict[str, Any]) -> str:
+    """An empty reason requires a positive current-session check, even for older reports."""
+    status = report.get("resume_check")
+    if any(check["status"] == "blocked" for check in report["checks"]):
+        reason = "请先核对体检阻断项。"
+    elif status == "VERIFIED" and report["next_action"] == "RESUME_ACTIVE_MISSION":
+        return ""
+    elif status == "PAUSED":
+        reason = "工作室已暂停，请等待负责人恢复营业后重新体检。"
+    elif status == "REVIEW_EXPIRED_LEASE":
+        reason = "原租约已到期或持有人不符，请负责人核对原 Run 和租约后重新体检。"
+    else:
+        reason = "请原主办核验工作室状态、当前会话凭据和原租约后重新体检。"
+    return f"原单和断点仅供只读找回。{reason}核清前不改文件、不写断点、不交件。"
 
 
 def _pending_claim(
@@ -184,8 +201,8 @@ def _guidance(
     if action == "AWAIT_REQUIREMENT":
         return "无交接，当前工程零工单", hint
 
-    if action in {"RESUME_ACTIVE_MISSION", "RESUME_OR_NEW_REQUIREMENT"}:
-        state = "ACTIVE" if action == "RESUME_ACTIVE_MISSION" else "PARKED"
+    if action in {"RESUME_ACTIVE_MISSION", "REVIEW_RESUME_CONDITIONS", "RESUME_OR_NEW_REQUIREMENT"}:
+        state = "PARKED" if action == "RESUME_OR_NEW_REQUIREMENT" else "ACTIVE"
         if len(candidates) != 1 or candidates[0]["state"] != state:
             raise ValueError("原工单阶段或候选数量与下一步不一致")
         row = candidates[0]
@@ -204,17 +221,7 @@ def _guidance(
             return "原单已找到，交接无法核验", _ACTIONS["REVIEW_ORDER_SPECIFICATIONS"][1]
         if row["resume_action"] not in resume_actions:
             raise ValueError("原工单续办动作与下一步不一致")
-        missing = [
-            label
-            for key, label in (
-                ("request_id", "请求"),
-                ("mission_id", "工单"),
-                ("run_id", "Run"),
-                ("workstation_path", "工位"),
-                ("checkpoint_id", "断点"),
-            )
-            if not isinstance(row[key], str) or not row[key].strip()
-        ]
+        missing = missing_handoff_evidence(row)
         if missing:
             return "原单已找到，交接无法核验", f"核对原工单缺少的证据（{'、'.join(missing)}）。"
         return f"交接可核验，原工单 {row['mission_id']}", hint
@@ -335,6 +342,12 @@ def render_onboard_text(report: dict[str, Any]) -> str:
                     details.append(f"  历史断点引用：『{checkpoint_summary}』")
             if show_station(handoff, row):
                 details.append(f"  原工位 {row['workstation_path']}")
+                if row.get("scope_paths"):
+                    details.append("  原批准范围 " + "、".join(str(p) for p in row["scope_paths"]))
+                if row.get("acceptance_criteria"):
+                    details.append("  原验收标准 " + "；".join(str(a) for a in row["acceptance_criteria"]))
+                if row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
+                    details.append("  " + (resume_hold(report) or "当前会话已核验，待本人确认沿原单办理。"))
         for note in pointers["open_notes"]:
             details.append(f"  待澄清原话 {note['note_id']} · 请求 {note['request_id']}")
         for item in pointers["open_triage_items"]:

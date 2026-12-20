@@ -12,6 +12,7 @@ from auto_pm.ui.cli.onboard_summary import (
     _PROJECT_SOURCES,
     checked_guidance,
     matching_stage,
+    resume_hold,
     show_station,
 )
 
@@ -168,7 +169,7 @@ def _render(r: dict[str, Any]) -> str:
             f"- 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])} · {_quote(row['state'])}"
         )
         lines.append(
-            f"  - 交接状态 {_quote(row['workstation_status'])} · 续办动作 {_quote(row['resume_action'])}"
+            f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
         )
         if row["run_id"] or row["checkpoint_id"]:
             lines.append(
@@ -178,6 +179,40 @@ def _render(r: dict[str, Any]) -> str:
             lines.append(f"  - 历史断点引用 {_quote(row['checkpoint_summary'])}")
         if show_station(handoff, row):
             lines.append(f"  - 原工位 {_quote(row['workstation_path'])}")
+            scope_paths = row.get("scope_paths") or ()
+            declared_dirty = row.get("declared_dirty_paths") or ()
+            acceptance = row.get("acceptance_criteria") or ()
+            if scope_paths:
+                lines.append(
+                    "  - 原批准范围 " + "、".join(_quote(str(p)) for p in scope_paths)
+                )
+            if declared_dirty:
+                lines.append(
+                    "  - 原申报改动清单 " + "、".join(_quote(str(p)) for p in declared_dirty)
+                )
+            if acceptance:
+                lines.append(
+                    "  - 原验收标准 " + "；".join(_quote(str(a)) for a in acceptance)
+                )
+            if row["resume_action"] in {"RESUME_WORKSTATION", "FIX_AND_RESUBMIT"}:
+                hold = resume_hold(r)
+                if hold:
+                    lines.append(f"  - {hold}")
+                    continue
+                lines.append(
+                    "  - 续办指引：当前主办和租约已核验。经本人确认后，仅在原工位按原批准范围完成未完步骤，"
+                    "不新建工单、不重做已完成断点，无需对此原单重走 `agent clarify`。"
+                )
+                owner = row["workstation_owner"]
+                checkpoint_cmd = (
+                    f"continuity checkpoint create --checkpoint-id <新断点ID>"
+                    f" --run-id {row['run_id']} --owner {owner} --lease-wallet"
+                    " --summary <摘要> --evidence <证据> --idempotency-key <幂等键>"
+                )
+                lines.append(
+                    f"  - 断点与交件边界：阶段完成后可用 {_quote(checkpoint_cmd)} 记录新断点；"
+                    "正式交件使用 `agent desk submit`。执行前若工作室暂停、凭据或租约失效，请停下并重新核验。"
+                )
     lines.extend(
         [
             "",

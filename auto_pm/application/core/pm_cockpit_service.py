@@ -685,6 +685,52 @@ class PmCockpitService:
         except PmFacadeError as error:
             raise PmCockpitError(str(error)) from error
 
+    def approve_scope_with_focus(
+        self,
+        request_id: str,
+        plan_hash: str,
+        *,
+        approval_pin: str = "",
+        focus_if_empty: bool = False,
+    ) -> tuple[PlanningApprovalResult, bool, str]:
+        """Approve one scope and, when requested on an empty active board, also focus the manual ticket using the same PIN.
+
+        Creates no Run, worktree, or lease; never pre-empts an existing active mission.
+        """
+        result = self.approve_scope(request_id, plan_hash, approval_pin=approval_pin)
+        if not focus_if_empty or not approval_pin:
+            return result, False, ""
+        try:
+            mission = self._store.get_mission(result.mission_id)
+            if (
+                mission.state is not MissionState.AWAITING_APPROVAL
+                or not mission.authority.routing.allowed_providers
+                or not mission.authority.valid_from <= self._now() < mission.authority.expires_at
+            ):
+                return result, False, ""
+            if self._capability_notice() != _CAPABILITY_DECLARED:
+                return result, False, _CAPABILITY_UNVERIFIED
+            switcher = MissionSwitchService(self._control_root, store=self._store, now=self._now)
+            board = switcher.board(mission.subject_project_id)
+            if board.active:
+                return result, False, ""
+            switcher.switch(
+                project_id=mission.subject_project_id,
+                to_mission_id=mission.mission_id,
+                reason=f"空看板批准范围并选定当前任务 {mission.mission_id}",
+                summary="",
+                as_owner="",
+                approval_evidence_ref="",
+                approval_pin=approval_pin,
+                expected_target_version=mission.version,
+                expected_active=("", 0),
+            )
+        except Exception as error:
+            # Approval already returned. A read or switch failure cannot tell us whether focus changed.
+            log.warning("Scope approved, focus unconfirmed (%s)", type(error).__name__)
+            return result, False, "选定状态请刷新核对，无需重复批准。"
+        return result, True, ""
+
     def _approval_evidence(self, plan_hash: str) -> str:
         """Deterministic, secret-free reference to this cockpit click, so a retry is idempotent."""
 
