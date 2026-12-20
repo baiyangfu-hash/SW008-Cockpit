@@ -165,12 +165,23 @@ def _echo_status_json(state: str, problem: str, approvers: list[dict[str, str]],
 
 
 @approver_pin_group.command(name="status")
+@click.option(
+    "--diagnostic-json", is_flag=True,
+    help="只读脱敏 JSON，分列已提交来源、暂存、工作区与审批状态。核验不明时请本人检查原控制根，勿覆盖。",
+)
 @click.option("--json", "as_json", is_flag=True, help="输出 JSON，给界面和脚本读（只含批准人名和口令编号，不含口令或校验值）")
 @click.pass_context
-def approver_pin_status(ctx: click.Context, as_json: bool) -> None:
+def approver_pin_status(ctx: click.Context, as_json: bool, diagnostic_json: bool) -> None:
     """只读：批准口令是否已生效（以 Git 已提交的登记文件为准）。"""
 
     service = ApprovalProofService(control_root(ctx))
+    if diagnostic_json:
+        from auto_pm.application.core.approval_registry_diagnostics import registration_diagnostic
+
+        app_ctx: AppContext = ctx.find_root().obj
+        view = registration_diagnostic(service, Path(app_ctx.workspace_root))
+        click.echo(json.dumps(view, ensure_ascii=False))
+        return
     try:
         committed, problem, enclosing = service._read_policy()
     except ApprovalProofError as error:
