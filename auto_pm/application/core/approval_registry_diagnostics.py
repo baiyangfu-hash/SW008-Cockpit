@@ -18,6 +18,7 @@ from auto_pm.application.core.approval_proof_service import (
 from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.studio_state_service import _committed_roster
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
+from auto_pm.contracts.planning_workflow import HumanProofReadiness
 from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
 
 
@@ -172,6 +173,123 @@ def inspect_registration(
 
 
 _READ_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
+
+
+class _Snapshot(NamedTuple):
+    """Local comparison only. Never serialize Git IDs or file metadata."""
+
+    revision: bytes
+    shallow: bool
+    history: bytes
+    head: bool
+    staged: bytes
+    working: tuple[int, ...] | None
+
+
+def _registration_snapshot(service: ApprovalProofService) -> _Snapshot:
+    def git(*args: str) -> bytes:
+        result = service._git(*args)
+        if result.returncode or result.stderr:
+            raise ValueError("Git metadata unavailable")
+        return result.stdout.strip()
+
+    path = require_safe_workspace_path(service._root, service.registry_path, label="批准登记")
+    rel = REGISTRY_RELATIVE_PATH
+    depth = git("rev-parse", "--is-shallow-repository")
+    if depth not in (b"true", b"false"):
+        raise ValueError("Unknown history depth")
+    ref = service._git("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    if ref.stderr or (ref.returncode and (ref.returncode != 1 or not _initial_branch(service))):
+        raise ValueError("Unknown HEAD")
+    revision = ref.stdout.strip()
+    head = bool(revision and git("ls-tree", "--name-only", revision.decode("ascii"), "--", rel))
+    history = b"" if head else git("rev-list", "-1", "--all", "--reflog", "--", rel)
+    index = git("ls-files", "--stage", "-z", "--", rel)
+    if index:
+        header, _, name = index.partition(b"\t")
+        mode, _, stage = header.split()
+        if name != rel.encode() + b"\0" or stage != b"0" or mode not in (b"100644", b"100755"):
+            raise ValueError("Index entry cannot be verified")
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        working = None
+    else:
+        if not path.is_file() or stat.st_nlink != 1:
+            raise ValueError("Unexpected registry file")
+        working = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _Snapshot(revision, depth == b"true", history, head, index, working)
+
+
+def _source_label(policy: HumanProofReadiness, registration: str) -> str:
+    """Describe the original policy only. This is never a decision to permit an action."""
+    if policy.status == "PIN_REQUIRED" and policy.issue is None and registration == "head_present":
+        return "committed_head"
+    return "unverified"
+
+
+def registration_diagnostic(service: ApprovalProofService, selected: Path) -> dict[str, object]:
+    """Redacted evidence for status only. Read neither working nor staged file contents."""
+    view: dict[str, object] = {
+        "schema_version": "approval-registration-diagnostic.v1",
+        "source_rule": "HEAD:" + REGISTRY_RELATIVE_PATH,
+        "state": "unverified",
+        "issue": None,
+        "source": "unverified",
+        "registration": "unverified",
+        "observation": "unavailable",
+        "head_present": None,
+        "index_present": None,
+        "working_present": None,
+    }
+    try:
+        root = service._root
+        if selected.resolve(strict=True) != root:
+            view["observation"] = "root_mismatch"
+            return view
+        if not (root / ".git").exists():
+            view["observation"] = "not_git_root"
+            return view
+        top = service._git("rev-parse", "--show-toplevel")
+        if top.returncode or top.stderr or not top.stdout.strip():
+            return view
+        if Path(os.fsdecode(top.stdout.rstrip(b"\r\n"))).resolve(strict=True) != root:
+            view["observation"] = "root_mismatch"
+            return view
+        before = _registration_snapshot(service)
+        policy = service.cockpit_readiness(detailed=False)
+        if before != _registration_snapshot(service):
+            view["observation"] = "changed_during_read"
+            return view
+    except _READ_ERRORS:
+        return view
+
+    registration = "not_seen"
+    if before.shallow:
+        registration = "unverified"
+    elif before.head:
+        registration = "head_present"
+    elif before.history:
+        registration = "history_missing"
+    elif before.staged:
+        registration = "staged_uncommitted"
+    elif before.working:
+        registration = "working_only"
+    view.update(
+        state={
+            "PIN_REQUIRED": "enforced",
+            "LEGACY_CONFIRMATION": "not_enabled",
+            "BLOCKED": "suspended",
+        }[policy.status],
+        issue=policy.issue,
+        observation="shallow" if before.shallow else "stable",
+        source=_source_label(policy, registration),
+        registration=registration,
+        head_present=before.head,
+        index_present=bool(before.staged),
+        working_present=before.working is not None,
+    )
+    return view
 
 
 def _scope(root: Path) -> str:
