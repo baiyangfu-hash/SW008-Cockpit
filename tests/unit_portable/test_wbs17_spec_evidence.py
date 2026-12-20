@@ -13,11 +13,15 @@ from click.testing import CliRunner
 
 from auto_pm.application.core import project_specification as specs
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+from auto_pm.application.core.pm_session_service import select_pm_session
 from auto_pm.infrastructure.intake_store import IntakeStore
+from auto_pm.infrastructure.personal_workspace import register_personal_workspace
 from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.onboarding_wizard import read_business_number
 from auto_pm.ui.personal_cockpit import _handoff_text, _specification_text
 from tests.unit_portable.test_agent_onboard import (
     _bind_synthetic_spec_vault,
+    _git,
     _snapshot_tree,
     _team_fixture_project,
 )
@@ -84,6 +88,73 @@ def test_local_registration_uses_only_matching_project_metadata(tmp_path: Path, 
     (project / ".plc.json").write_text('{"name":"SW-2099-882"}', encoding="utf-8")
     ambiguous = specs.project_baseline(project, project, local_id)
     assert ambiguous["source"] == "none" and ambiguous["status"] == "unverified" and not ambiguous["items"]
+
+
+@pytest.mark.parametrize("case", [
+    "folder_only", "plc_name_only", "plc_conflict", "copier_conflict", "plc_template", "plc_explicit",
+])
+def test_local_baseline_requires_consistent_explicit_identity(
+    tmp_path: Path, library: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    """The matching file must not become its own proof of identity."""
+    pid = "SW-2099-881" if case == "folder_only" else "DJ-2099-881"
+    other = "DJ-2099-882"
+    root = tmp_path / f"{pid}_Synthetic"
+    root.mkdir()
+    _git(root, "init", "-b", "main")
+    if case == "folder_only":
+        (root / ".copier-answers.yml").write_text("project_name: Synthetic\nstack: python\n", encoding="utf-8")
+    else:
+        if case in {"plc_template", "copier_conflict"}:
+            # plc-starter emits the same number as Copier project_id and PLC name.
+            (root / ".copier-answers.yml").write_text(
+                f"_src_path: templates/plc-starter\nproject_id: {pid}\nproject_name: Synthetic\nstack: plc\n",
+                encoding="utf-8",
+            )
+        plc = {"name": pid}
+        if case in {"plc_conflict", "copier_conflict"}:
+            plc["project_id"] = other
+        if case == "plc_explicit":
+            plc = {"project_id": pid}
+        (root / ".plc.json").write_text(json.dumps(plc), encoding="utf-8")
+    table = "## Spec Snapshot\n| spec_id | version |\n| --- | --- |\n| PY-101 | 1.0 |\n"
+    (root / f"PM_SESSION_{pid}.md").write_text(table, encoding="utf-8")
+    if case in {"plc_conflict", "copier_conflict"}:
+        (root / f"PM_SESSION_{other}.md").write_text(table.replace("1.0", "9.0"), encoding="utf-8")
+    slot = register_personal_workspace(root)
+    local_id = f"LOCAL-{slot.name[:16].upper()}"
+    lookups = []
+
+    def record_lookup(project: Path, project_id: str) -> Path:
+        lookups.append(project_id)
+        return select_pm_session(project, project_id)
+
+    monkeypatch.setattr(specs, "select_pm_session", record_lookup)
+    before = _snapshot_tree(tmp_path)
+    visible = read_business_number(root, root, local_id, is_team=False)
+    runner = CliRunner()
+    command = ["-w", str(root), "agent", "onboard", "--project-id", local_id]
+
+    def read(*flags: str) -> str:
+        result = runner.invoke(cli, [*command, *flags], catch_exceptions=False)
+        assert result.exit_code == 0, result.output
+        return result.output
+
+    report = json.loads(read("--json"))["specifications"]
+    baseline = report["baseline"]
+    texts = (read(), read("--report"), _specification_text(report))
+    assert _snapshot_tree(tmp_path) == before
+    if case in {"plc_template", "plc_explicit"}:
+        assert visible == pid and lookups == [pid] * 3
+        assert baseline["status"] == "passed" and baseline["items"][0]["version"] == "1.0"
+        assert all("版本一致" in text and "历史正文未核验" in text for text in texts)
+        assert baseline["historical_content_verification"] == "unverified"
+    else:
+        if case in {"folder_only", "plc_name_only"}:
+            assert not visible
+        assert not lookups
+        assert baseline == {"source": "none", "status": "unverified", "items": []}
+        assert all("工程基线未核验" in text and "工程编号" in text and "PY-101 9.0" not in text for text in texts)
 
 
 @pytest.mark.parametrize(("case", "reason"), [

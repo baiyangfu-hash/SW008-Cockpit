@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any, NotRequired, TypedDict
 
 from auto_pm.application.core.pm_session_service import select_pm_session
+from auto_pm.application.core.project_scanner import ProjectScanner
 from auto_pm.contracts.business_type import get_business_type
+from auto_pm.contracts.project_id import is_project_id
 from auto_pm.domain.plc.spec_snapshot import check_project_snapshot
 from auto_pm.domain.spec.core.vault import (
     SpecDocumentError,
@@ -19,6 +21,10 @@ from auto_pm.domain.spec.core.vault import (
     read_agent_spec_documents,
     read_vault_registry,
     resolve_spec_vault,
+)
+from auto_pm.infrastructure.control_root_guard import (
+    ControlRootGuardError,
+    require_safe_workspace_path,
 )
 
 
@@ -33,6 +39,7 @@ class ProjectBaseline(TypedDict):
     source: str
     status: str
     items: list[dict[str, str]]
+    historical_content_verification: NotRequired[str]
 
 
 class SpecificationReport(TypedDict):
@@ -151,22 +158,40 @@ def order_specification_evidence(
     }
 
 
+def _local_baseline_number(workspace: Path, project: Path) -> str:
+    """Only an explicit business ID can select a personal checkout's historical reference."""
+    try:
+        folder = require_safe_workspace_path(workspace, project, label="工程目录")
+        scanner = ProjectScanner(str(folder))
+        for marker in (scanner.COPIER_ANSWERS_FILE, scanner.PLC_JSON_FILE):
+            require_safe_workspace_path(folder, folder / marker, label="工程元数据")
+        copier = scanner.read_copier_answers(str(folder), identity_only=True)
+        plc = scanner.read_plc_json(str(folder), identity_only=True)
+    except (ControlRootGuardError, OSError, ValueError, TypeError, AttributeError):
+        return ""
+    # Scanner project_id can be inferred. Its extra fields preserve the actual declarations.
+    metadata = copier or plc
+    if scanner.numbering_incomplete or metadata is None:
+        return ""
+    number = metadata.extra.get("project_id")
+    if not isinstance(number, str) or number.startswith("LOCAL-") or not is_project_id(number):
+        return ""
+    if plc:
+        # plc-starter mirrors Copier project_id in name. It may corroborate, never supply, the ID.
+        if "project_id" in plc.extra and plc.extra["project_id"] != number:
+            return ""
+        if plc.extra.get("name", plc.extra.get("project_id")) != number:
+            return ""
+    return number
+
+
 def project_baseline(workspace: Path, project: Path, project_id: str) -> ProjectBaseline:
     """Read the selected project's explicit snapshot as a reference, never as order authority."""
+    if project_id.startswith("LOCAL-"):
+        project_id = _local_baseline_number(workspace, project)
+    if not project_id:
+        return {"source": "none", "status": "unverified", "items": []}
     try:
-        if project_id.startswith("LOCAL-"):
-            # Personal registration IDs differ from the original metadata inside that checkout.
-            from auto_pm.application.core.project_scanner import ProjectScanner
-
-            scanner = ProjectScanner(str(project))
-            identities = {entry.project_id for entry in (
-                scanner.read_copier_answers(str(project), identity_only=True),
-                scanner.read_plc_json(str(project), identity_only=True),
-            ) if entry and entry.project_id}
-            if scanner.numbering_incomplete or len(identities) > 1:
-                return {"source": "none", "status": "unverified", "items": []}
-            if identities:
-                project_id, = identities
         session = select_pm_session(project, project_id)
         result = check_project_snapshot(workspace, session, apply=False)
     except FileNotFoundError:
@@ -181,7 +206,8 @@ def project_baseline(workspace: Path, project: Path, project_id: str) -> Project
         version = check.snapshot_version
         items.append({"spec_id": check.spec_id, "status": check.status,
                       "version": version if re.fullmatch(r"[vV]?\d+(?:\.\d+)+", version) else ""})
-    return {"source": "pm_session", "status": result.status, "items": items}
+    return {"source": "pm_session", "status": result.status, "items": items,
+            "historical_content_verification": "unverified"}
 
 
 _REASONS = {
@@ -210,10 +236,15 @@ def baseline_notes(report: SpecificationReport) -> list[str]:
         lines.append(f"外部只读规范库 {report['source_id']} 已绑定，登记表不可读。")
     if not baseline["items"]:
         reason = "未找到与当前编号对应的记录" if baseline["status"] == "not_recorded" else "记录无法核对"
+        if baseline["source"] == "none" and baseline["status"] == "unverified":
+            reason = "工程编号未明确或来源冲突，请核对工程元数据"
         return [*lines, f"工程基线未核验（{reason}），不推定采用登记版本。"]
     for item in baseline["items"]:
         status = item["status"]
-        note = "版本一致" if status == "passed" else "未核验 · " + _REASONS.get(status, "请复核原记录")
+        note = (
+            "仅版本一致，历史正文未核验" if status == "passed"
+            else "未核验 · " + _REASONS.get(status, "请复核原记录")
+        )
         lines.append(f"工程基线（PM_SESSION 历史参考）{item['spec_id']} {item['version'] or '版本未知'} · {note}")
     return lines
 
