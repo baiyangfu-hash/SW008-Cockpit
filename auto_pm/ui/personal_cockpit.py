@@ -71,7 +71,9 @@ from auto_pm.application.core.project_scanner import ProjectScanner, unfindable_
 from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.project_specification import (
     SpecificationReport,
+    baseline_notes,
     inspect_project_specifications,
+    order_specification_note,
     specification_summary,
 )
 from auto_pm.application.core.studio_state_service import require_owner_session
@@ -158,11 +160,12 @@ def _confirmed(parent: QDialog, title: str, message: str) -> bool:
 def _specification_text(report: SpecificationReport) -> str:
     lines = [specification_summary(report)]
     lines.extend(
-        f"{spec['spec_id']} · {spec['version'] or '版本未知'}"
+        f"登记 {spec['spec_id']} · {spec['version'] or '版本未知'} · {_DOC.get(spec['status'], '未核验')}"
         for spec in report["applicable"]
     )
     if report["missing"]:
         lines.append("缺项 " + "、".join(report["missing"]))
+    lines.extend(baseline_notes(report))
     return "\n".join(lines)
 
 
@@ -228,8 +231,7 @@ def _handoff_text(report: dict[str, Any]) -> str:
             lines.append("工单规范 " + "、".join(
                 f"{spec['spec_id']} {spec['version']}" for spec in mission["approved_specifications"]
             ))
-            if mission["specification_verification"] == "unverified":
-                lines.append("工单规范当前未核验")
+        lines.append(order_specification_note(mission))
     for entry in pointers["pending_scope_cards"]:
         lines.append(f"{entry['request_id']} · 范围卡第 {entry['revision']} 版")
     for entry in (*pointers["open_notes"], *pointers["open_triage_items"]):

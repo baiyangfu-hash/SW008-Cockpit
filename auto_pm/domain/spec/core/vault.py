@@ -85,11 +85,11 @@ class SpecVault:
                 raise SpecVaultError(f"无法核实旧规范库绝对路径：{canonical_path}")
             path_type = PureWindowsPath if PureWindowsPath(recorded).drive or "\\" in recorded else PurePosixPath
             old_root = path_type(recorded)
-            old_path = path_type(raw)
+            recorded_path = path_type(raw)
             prefix = old_root / LEGACY_VAULT_DIR
-            if not old_root.is_absolute() or not old_path.is_relative_to(prefix):
+            if not old_root.is_absolute() or not recorded_path.is_relative_to(prefix):
                 raise SpecVaultError(f"绝对路径不在登记表记录的旧规范库内：{canonical_path}")
-            parts = PureWindowsPath(*old_path.relative_to(prefix).parts)
+            parts = PureWindowsPath(*recorded_path.relative_to(prefix).parts)
         elif parts.parts and parts.parts[0] == LEGACY_VAULT_DIR:
             parts = PureWindowsPath(*parts.parts[1:])
         if not parts.parts or any(
@@ -234,16 +234,19 @@ def read_agent_spec_documents(
     for spec_id, approved_path, version in spec_sources:
         entry = entries.get(spec_id)
         if not entry or entry.get("version") != version or entry.get("lifecycle") not in ("active", "stable"):
-            raise SpecVaultError(f"规范 {spec_id} 已变更或停用，请复核这张工单的规范版本。")
+            reason = "registration_changed" if entry else "missing_spec"
+            if entry and entry.get("lifecycle") not in ("active", "stable"):
+                reason = "inactive"
+            raise SpecDocumentError(reason, f"规范 {spec_id} 已变更或停用，请复核这张工单的规范版本。")
         path = vault.resolve_document(entry.get("canonical_path", ""))
         approved = (workspace / approved_path).resolve()
         if path != approved or (not vault.bound and not path.is_relative_to(workspace)):
-            raise SpecVaultError(f"规范 {spec_id} 的来源与工单绑定不一致。")
+            raise SpecDocumentError("source_mismatch", f"规范 {spec_id} 的来源与工单绑定不一致。")
         _, _, raw = _read_verified_document(vault, spec_id, entry)
         documents.append({"spec_id": spec_id, "version": version,
                           "text": raw.decode("utf-8-sig"), "sha256": hashlib.sha256(raw).hexdigest()})
     if expected_sha256 is not None and spec_document_hashes(documents) != expected_sha256:
-        raise SpecVaultError("规范原文与范围卡绑定的 SHA256 不一致，请复核规范并重新送审。")
+        raise SpecDocumentError("content_mismatch", "规范原文与范围卡绑定的 SHA256 不一致，请复核规范并重新送审。")
     return documents
 
 

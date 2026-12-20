@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, NotRequired, TypedDict
 
+from auto_pm.application.core.pm_session_service import select_pm_session
 from auto_pm.contracts.business_type import get_business_type
+from auto_pm.domain.plc.spec_snapshot import check_project_snapshot
 from auto_pm.domain.spec.core.vault import (
     SpecDocumentError,
     SpecVault,
@@ -26,6 +29,12 @@ class SpecificationItem(TypedDict):
     status: str
 
 
+class ProjectBaseline(TypedDict):
+    source: str
+    status: str
+    items: list[dict[str, str]]
+
+
 class SpecificationReport(TypedDict):
     source: str
     source_id: str
@@ -33,6 +42,13 @@ class SpecificationReport(TypedDict):
     verification: str
     applicable: list[SpecificationItem]
     missing: list[str]
+    baseline: NotRequired[ProjectBaseline]
+
+
+class OrderSpecifications(TypedDict):
+    approved_specifications: list[dict[str, str]]
+    specification_verification: str
+    specification_evidence: dict[str, str]
 
 
 def scope_spec_domains(stack: str, *, business_type: str = "") -> frozenset[str]:
@@ -107,15 +123,111 @@ def order_specification_status(
     sources: tuple[tuple[str, str, str], ...],
     hashes: tuple[tuple[str, str], ...],
 ) -> tuple[str, list[dict[str, str]]]:
+    evidence = order_specification_evidence(workspace, sources, hashes)
+    return evidence["specification_verification"], evidence["approved_specifications"]
+
+
+def order_specification_evidence(
+    workspace: Path,
+    sources: tuple[tuple[str, str, str], ...],
+    hashes: tuple[tuple[str, str], ...],
+) -> OrderSpecifications:
+    """Preserve the original card even when its exact references are no longer readable."""
     items = [{"spec_id": spec_id, "version": version} for spec_id, _, version in sources]
-    if not items:
-        return "unverified", items
+    verification, reason = "unverified", "no_references"
+    if items:
+        try:
+            read_agent_spec_documents(workspace, sources, expected_sha256=hashes or None)
+        except SpecDocumentError as error:
+            reason = error.status
+        except (SpecVaultError, OSError):
+            reason = "source_unreadable"
+        else:
+            verification = reason = "verified" if hashes else "version_verified"
+    return {
+        "approved_specifications": items,
+        "specification_verification": verification,
+        "specification_evidence": {"source": "scope_card" if items else "none", "reason": reason},
+    }
+
+
+def project_baseline(workspace: Path, project: Path, project_id: str) -> ProjectBaseline:
+    """Read the selected project's explicit snapshot as a reference, never as order authority."""
     try:
-        read_agent_spec_documents(workspace, sources, expected_sha256=hashes or None)
-    except SpecVaultError:
-        return "unverified", items
-    # Old cards without document hashes can confirm their source and version.
-    return ("verified" if hashes else "version_verified"), items
+        if project_id.startswith("LOCAL-"):
+            # Personal registration IDs differ from the original metadata inside that checkout.
+            from auto_pm.application.core.project_scanner import ProjectScanner
+
+            scanner = ProjectScanner(str(project))
+            identities = {entry.project_id for entry in (
+                scanner.read_copier_answers(str(project), identity_only=True),
+                scanner.read_plc_json(str(project), identity_only=True),
+            ) if entry and entry.project_id}
+            if scanner.numbering_incomplete or len(identities) > 1:
+                return {"source": "none", "status": "unverified", "items": []}
+            if identities:
+                project_id, = identities
+        session = select_pm_session(project, project_id)
+        result = check_project_snapshot(workspace, session, apply=False)
+    except FileNotFoundError:
+        return {"source": "none", "status": "not_recorded", "items": []}
+    except (ValueError, OSError):
+        return {"source": "none", "status": "unreadable", "items": []}
+    items = []
+    for check in result.checks:
+        # The legacy table contains free text. Never project its notes, paths or diagnostics.
+        if not re.fullmatch(r"[\w-][\w.-]{0,99}", check.spec_id):
+            return {"source": "pm_session", "status": "unverified", "items": []}
+        version = check.snapshot_version
+        items.append({"spec_id": check.spec_id, "status": check.status,
+                      "version": version if re.fullmatch(r"[vV]?\d+(?:\.\d+)+", version) else ""})
+    return {"source": "pm_session", "status": result.status, "items": items}
+
+
+_REASONS = {
+    "registration_changed": "登记版本与原卡不符",
+    "inactive": "登记项已停用或状态不明",
+    "source_mismatch": "当前原文来源与原卡不符",
+    "content_mismatch": "原文摘要与原卡不符",
+    "source_unreadable": "原规范来源或登记表无法回读",
+    "missing_document": "原文缺失或为空",
+    "unreadable_document": "原文不可读",
+    "unknown_version": "版本未知",
+    "version_mismatch": "版本不符",
+    "id_mismatch": "编号不符",
+    "missing_spec": "登记缺少该规范",
+    "unconfigured": "未配置规范库",
+    "unreadable": "规范库不可读",
+}
+
+
+def baseline_notes(report: SpecificationReport) -> list[str]:
+    baseline = report.get("baseline")
+    if not baseline:
+        return []
+    lines = ["当前登记仅说明适用项，实际工单版本请核对原范围卡。"]
+    if report["source"] == "external" and report["source_status"] == "unreadable":
+        lines.append(f"外部只读规范库 {report['source_id']} 已绑定，登记表不可读。")
+    if not baseline["items"]:
+        reason = "未找到与当前编号对应的记录" if baseline["status"] == "not_recorded" else "记录无法核对"
+        return [*lines, f"工程基线未核验（{reason}），不推定采用登记版本。"]
+    for item in baseline["items"]:
+        status = item["status"]
+        note = "版本一致" if status == "passed" else "未核验 · " + _REASONS.get(status, "请复核原记录")
+        lines.append(f"工程基线（PM_SESSION 历史参考）{item['spec_id']} {item['version'] or '版本未知'} · {note}")
+    return lines
+
+
+def order_specification_note(row: dict[str, Any]) -> str:
+    if not row["approved_specifications"]:
+        return "未列出规范证据，采用版本未核验。"
+    verification = row["specification_verification"]
+    if verification == "verified":
+        return "原范围卡所列来源、版本和原文摘要已核验。"
+    if verification == "version_verified":
+        return "原范围卡仅核对来源和版本，未留原文摘要，内容未核验。"
+    reason = row.get("specification_evidence", {}).get("reason", "")
+    return f"原范围卡规范未核验（{_REASONS.get(reason, '原证据不足')}）。请复核原卡和原文，保留原版本。"
 
 
 def specification_summary(report: SpecificationReport) -> str:

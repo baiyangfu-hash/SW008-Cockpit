@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
+from auto_pm.application.core.project_specification import baseline_notes, order_specification_note
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
 
 _MISSION_STATES = {state.value for state in MissionState}
@@ -370,17 +371,19 @@ def render_onboard_text(report: dict[str, Any]) -> str:
             ):
                 continue
             details.append(f"  [{check['status']}] {check['label']}：{check['summary']}")
-        for key, prefix in (("specifications", ""), ("handoff_specifications", "交接规范 ")):
+        for key, prefix in (("specifications", "当前登记 "), ("handoff_specifications", "交接规范 ")):
             for spec in report[key]["applicable"]:
                 details.append(f"  {prefix}{spec['spec_id']} {spec['version']} · {spec['status']}")
         if report["specifications"]["missing"]:
             details.append("  缺项 " + "、".join(report["specifications"]["missing"]))
+        details.extend("  " + note for note in baseline_notes(report["specifications"]))
         for row in missions:
             for spec in row["approved_specifications"]:
                 details.append(
                     f"  原卡规范（原工单 {row['mission_id']}） {spec['spec_id']} {spec['version']} · "
                     f"{row['specification_verification']}"
                 )
+            details.append(f"  {row['mission_id']} · {order_specification_note(row)}")
         if report["suggested_docs"]:
             details.append("建议优先阅读：" + "、".join(report["suggested_docs"]))
     except (KeyError, TypeError, AttributeError, ValueError) as error:
