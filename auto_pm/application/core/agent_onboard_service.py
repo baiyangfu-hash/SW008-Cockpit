@@ -44,7 +44,8 @@ from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_facade_service import PmFacadeError, PmFacadeService
 from auto_pm.application.core.project_specification import (
     inspect_project_specifications,
-    order_specification_status,
+    order_specification_evidence,
+    project_baseline,
     scope_spec_domains,
     specification_summary,
 )
@@ -793,8 +794,6 @@ class AgentOnboardService:
                     resume_action = "REVIEW_BLOCKED"
                 binding = store.planning_request_for_mission(mission)
                 request_id = binding[0] if binding else ""
-                approved_specifications: list[dict[str, str]] = []
-                spec_verification = "unverified"
                 facade = ledger_facade()
                 check_station = mission.state in {MissionState.ACTIVE, MissionState.PARKED}
                 card, issue = facade.handoff_evidence(mission, latest_run if check_station else None)
@@ -804,10 +803,9 @@ class AgentOnboardService:
                         card = store.get_submitted_planning_scope_card(*binding).card
                     except ContinuityStoreError:
                         card = None
-                if card is not None:
-                    spec_verification, approved_specifications = order_specification_status(
-                        self._control_root, card.spec_sources, card.spec_content_sha256,
-                    )
+                evidence = order_specification_evidence(
+                    self._control_root, card.spec_sources if card else (), card.spec_content_sha256 if card else (),
+                )
                 approved_scope_paths = list(mission.authority.scope_paths)
                 declared_dirty_paths = list(mission.authority.routing.declared_dirty_paths)
                 approved_acceptance = list(mission.acceptance_criteria)
@@ -818,7 +816,7 @@ class AgentOnboardService:
                     approved_scope_paths = []
                     declared_dirty_paths = []
                     approved_acceptance = []
-                elif (approved_specifications and spec_verification == "unverified"
+                elif (evidence["approved_specifications"] and evidence["specification_verification"] == "unverified"
                       and resume_action in {"CLAIM_ORDER", "RETRY_CLAIM", "RESUME_WORKSTATION", "FIX_AND_RESUBMIT",
                                             "RESUME_PARKED"}):
                     resume_action = "REVIEW_ORDER_SPECIFICATIONS"
@@ -832,8 +830,7 @@ class AgentOnboardService:
                     "run_id": run_id,
                     "checkpoint_id": checkpoint.checkpoint_id if checkpoint else "",
                     "checkpoint_summary": checkpoint.summary if checkpoint else "",
-                    "approved_specifications": approved_specifications,
-                    "specification_verification": spec_verification,
+                    **evidence,
                     "scope_paths": approved_scope_paths,
                     "declared_dirty_paths": declared_dirty_paths,
                     "acceptance_criteria": approved_acceptance,
@@ -1260,6 +1257,7 @@ class AgentOnboardService:
         specifications = inspect_project_specifications(
             self._control_root, scope_spec_domains(context.subject.stack, business_type=context.subject.business_type)
         )
+        specifications["baseline"] = project_baseline(self._control_root, project_root, context.subject_project_id)
         handoff_specs = inspect_project_specifications(self._control_root, frozenset({"handoff"}), required=False)
         spec_check: CheckStatus = "unchecked"
         if specifications["verification"] == "verified":
@@ -1343,6 +1341,7 @@ class AgentOnboardService:
                     "checkpoint_summary": m["checkpoint_summary"],
                     "approved_specifications": m["approved_specifications"],
                     "specification_verification": m["specification_verification"],
+                    **({"specification_evidence": m["specification_evidence"]} if "specification_evidence" in m else {}),
                     "scope_paths": m["scope_paths"],
                     "declared_dirty_paths": m["declared_dirty_paths"],
                     "acceptance_criteria": m["acceptance_criteria"],

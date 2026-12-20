@@ -7,6 +7,7 @@ from collections import Counter
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION
+from auto_pm.application.core.project_specification import baseline_notes, order_specification_note
 from auto_pm.ui.cli.onboard_summary import (
     _CHECK_LABELS,
     _PROJECT_SOURCES,
@@ -278,8 +279,9 @@ def _render(r: dict[str, Any]) -> str:
             f"- 审批准备状态 {_quote(project['approval_readiness'])}。登记依据与核对提示见 §5。具体任务仍须核对原审批。",
         ]
     )
-    lines.extend(_specs("工程规范", r["specifications"]))
+    lines.extend(_specs("工程规范（当前登记）", r["specifications"]))
     specs = r["specifications"]
+    lines.extend(f"  - {note}" for note in baseline_notes(specs))
     if specs["source_status"] == "unbound":
         lines.append(
             "  - 建立 Git 仓库不会自动绑定规范库。本人可在工程中心选择「绑定只读规范库…」，该设置由当前用户的工程共用。"
@@ -293,8 +295,7 @@ def _render(r: dict[str, Any]) -> str:
         lines.append("  - 技术栈未确定，实际业务适用域待确认。Python 和 PLC 仅为本次检查范围。")
     lines.extend(_specs("交接规范", r["handoff_specifications"]))
     for row in pointers["missions"]:
-        if not row["approved_specifications"]:
-            lines.append(f"- 原工单 {_quote(row['mission_id'])} 未列出规范证据，适用情况未知。")
+        lines.append(f"- 原工单 {_quote(row['mission_id'])} · {order_specification_note(row)}")
         for spec in row["approved_specifications"]:
             lines.append(
                 f"- 原工单 {_quote(row['mission_id'])} · {_quote(spec['spec_id'])} 版本 {_quote(spec['version'])} · {_DOC[row['specification_verification']]}"
