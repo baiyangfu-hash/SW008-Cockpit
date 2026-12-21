@@ -1,0 +1,203 @@
+"""Read-only planning and first-claim hints on synthetic Git projects."""
+import json
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from test_agent_onboard import _bind_synthetic_spec_vault as python_only
+from test_agent_onboard import _snapshot_tree
+from test_desk_claim_states import REQ, invoke
+from test_installed_role_orient import _bind_synthetic_spec_vault, _init_registered_project
+from test_m2_desk_handoff import PID, PIN
+
+from auto_pm.application.core.agent_desk import AgentDeskService
+from auto_pm.application.core.agent_onboard_service import AgentOnboardService
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.application.core.pm_cockpit_service import PmCockpitService
+from auto_pm.contracts.mission import MissionState
+from auto_pm.contracts.pm_cockpit import PmCockpitSnapshot
+from auto_pm.infrastructure.continuity_store import ContinuityStore
+
+
+@pytest.fixture
+def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.setenv(key, str(tmp_path / "profile"))
+    return tmp_path
+
+
+def plan(root: Path, path: str, *, dry: bool = False, status: int = 0) -> str:
+    return str(invoke(
+        root, "pm", "plan", "--project-id", PID, "--request-id", REQ,
+        "--objective", "Review sample", "--acceptance", "Check value", "--kind", "iteration",
+        "--domain", "SCPT", "--scope", path, "--declared-dirty", path, "--risk", "value",
+        "--non-goal", "network", "--allowed-provider", "codex", "--original-request", "Review sample",
+        "--safety-circuit", "否", "--check", "git -C {worktree} diff --check => 0", "--rollback", "Restore sample",
+        *(["--dry-run"] if dry else []), status=status,
+    ))
+
+
+@pytest.mark.parametrize("case", ["missing-domain", "missing-document", "complete"])
+def test_preview_before_ledger(isolated_env: Path, case: str) -> None:
+    root = isolated_env / "demo"
+    _init_registered_project(root, pid=PID, pin=PIN, stack="unknown")
+    vault = (python_only if case == "missing-domain" else _bind_synthetic_spec_vault)(isolated_env)
+    if case == "missing-document":
+        (vault / "PLC-101.md").unlink()
+    store = ContinuityStore(root)
+    assert not store.ledger_exists()
+    before = _snapshot_tree(root), _snapshot_tree(vault)
+    result = plan(root, f"{PID}/note.txt", dry=True, status=0 if case == "complete" else 1)
+    assert not store.ledger_exists()
+    assert before == (_snapshot_tree(root), _snapshot_tree(vault))
+    if case == "complete":
+        data = json.loads(result)
+        assert data["schema_version"] == "pm-plan-dry-run.v1" and data["ok"] and data["dry_run"]
+    else:
+        assert '"ok": true' not in result and "规范" in result
+        assert ("plc" if case == "missing-domain" else "PLC-101") in result
+    print("plan", case, "no ledger, project and vault unchanged")
+
+
+@pytest.mark.parametrize("stack", ["unknown", "python"])
+def test_first_claim_board(isolated_env: Path, stack: str) -> None:
+    root = isolated_env / "team"
+    _init_registered_project(root, pid=PID, pin=PIN, stack=stack)
+    vault = _bind_synthetic_spec_vault(isolated_env)
+    store = ContinuityStore(root)
+    store.initialize("2026-01-01T00:00:00Z", "fixture")
+    path = f"{PID}/note.txt" if stack == "unknown" else f"{PID}/app.py"
+    submitted = json.loads(plan(root, path))
+    dashboard = PmCockpitService(root)
+
+    def snapshot() -> PmCockpitSnapshot:
+        before = _snapshot_tree(root), _snapshot_tree(vault)
+        view = dashboard.snapshot()
+        assert before == (_snapshot_tree(root), _snapshot_tree(vault))
+        assert len(view.projects) == len(view.boards) == 1, view.notices
+        return view
+
+    pending = snapshot()
+    # Read projections only. No approval, identity, credential, focus or execution is created.
+    assert pending.pending_cards[0].plan_hash == submitted["plan_hash"]
+    before = _snapshot_tree(root), _snapshot_tree(vault)
+    facts = dashboard._snapshot_facts(PID)
+    row: Any = SimpleNamespace(
+        mission_id="SYNTHETIC-VIEW", subject_project_id=PID, title="Sample", root_work_id="",
+        state=MissionState.AWAITING_APPROVAL,
+        authority=SimpleNamespace(routing=SimpleNamespace(allowed_providers=("codex",))),
+    )
+    waiting = dashboard._project_workstation(row, facts)[0]
+    row.state = MissionState.ACTIVE
+    active = dashboard._card(
+        dashboard._mapping(PID), replace(facts, missions=(row,)), ApprovalProofService(root).cockpit_readiness(), (),
+    )
+    desk = AgentDeskService(root)
+    role = desk._resolve_role_guidance(PID, "desk:SYNTHETIC-VIEW")
+    assert before == (_snapshot_tree(root), _snapshot_tree(vault))
+    print(stack, "waiting", waiting, "role", role["status"])
+    if stack == "unknown":
+        assert "暂不能领单" in waiting and "暂不能领单" in active.next_user_action
+    first = desk._first_claim_guidance(role, active=True)
+    queued = desk._first_claim_guidance(role, active=False)
+    if stack == "unknown":
+        assert first["next_action"] == queued["next_action"] == "REVIEW_EXECUTION_STACK"
+        assert first["reason"] == waiting
+        assert role["status"] == "unresolved"
+        for text in (waiting, active.next_user_action, pending.projects[0].verification, pending.pending_cards[0].claim_notice):
+            assert "暂不能领单" in text and "技术栈" in text and "核对" in text
+    else:
+        assert waiting == "待领单"
+        assert first["next_action"] == "CLAIM" and queued["next_action"] == "AWAIT_OWNER_FOCUS"
+        assert role["role_id"] == "fullstack-engineer"
+        assert not pending.pending_cards[0].claim_notice
+        assert active.next_user_action == "等待 codex 领取"
+
+
+@pytest.mark.parametrize("station", ["first", "ready", "running"])
+def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.MonkeyPatch, station: str) -> None:
+    # As in test_onboard_missing_checkpoint_requires_review_in_all_formats, inject only a view row.
+    root = isolated_env / "team"
+    _init_registered_project(root, pid=PID, pin=PIN, stack="unknown")
+    _bind_synthetic_spec_vault(isolated_env)
+    store = ContinuityStore(root)
+    store.initialize("2026-01-01T00:00:00Z", "fixture")
+    inspect = AgentOnboardService._inspect_ledger
+
+    def project(service: AgentOnboardService, project_id: str, **kwargs: Any) -> tuple[bool, dict[str, Any], str]:
+        present, orders, error = inspect(service, project_id, **kwargs)
+        assert present and not error and orders["zero_orders"]
+        orders.update(zero_orders=False, active_missions=[{
+            "mission_id": "MIS-SYN", "request_id": REQ, "state": "ACTIVE", "change_id": "CHG-SYN",
+            "run_id": "", "checkpoint_id": "", "checkpoint_summary": "", "workstation_path": "",
+            "workstation_owner": "", "workstation_branch": "", "workstation_status": "待领单",
+            "approved_specifications": [], "specification_verification": "unverified",
+            "scope_paths": ["note.txt"], "declared_dirty_paths": ["note.txt"],
+            "acceptance_criteria": ["Check text"], "resume_action": "CLAIM_ORDER",
+        }])
+        if station != "first":
+            orders["confirmed_intent_role"] = "fullstack-engineer"
+            orders["active_missions"][0].update(
+                run_id="RUN-SYN", workstation_owner="manual:synthetic", workstation_path="synthetic/station",
+                workstation_branch="synthetic", workstation_status="工位已准备，待领单" if station == "ready" else "工位已开",
+                resume_action="RETRY_CLAIM" if station == "ready" else "RESUME_WORKSTATION",
+            )
+        return present, orders, error
+
+    monkeypatch.setattr(AgentOnboardService, "_inspect_ledger", project)
+    args = ("agent", "onboard", "--project-id", PID)
+    before = _snapshot_tree(root)
+    raw = json.loads(invoke(root, *args, "--json"))
+    human, report = invoke(root, *args), invoke(root, *args, "--report")
+    assert before == _snapshot_tree(root)
+    print("onboard", raw["next_action"])
+    if station != "first":
+        (row,) = raw["resume_pointers"]["missions"]
+        assert row["run_id"] == "RUN-SYN"
+        assert row["resume_action"] == ("RETRY_CLAIM" if station == "ready" else "RESUME_WORKSTATION")
+        assert raw["next_action"] == ("RETRY_ORIGINAL_CLAIM" if station == "ready" else "REVIEW_RESUME_CONDITIONS")
+        assert all("暂不能领单" not in text for text in (human, report))
+        return
+    assert raw["next_action"] == "REVIEW_EXECUTION_STACK"
+    for text in (human, report, json.dumps(raw, ensure_ascii=False)):
+        assert "技术栈" in text and "暂不能领单" in text and REQ in text
+        assert "待领单" not in text and "CLAIM_ORDER" not in text
+
+
+@pytest.mark.parametrize(("stack", "business", "role"), [
+    ("python", "", "fullstack-engineer"), ("plc", "", "plc-electrical-engineer"),
+    ("unknown", "spec_center", "spec-governance"), ("unknown", "", ""),
+])
+def test_claim_role_matches_dispatch(stack: str, business: str, role: str) -> None:
+    from auto_pm.application.core.first_claim import claim_role
+
+    actual, issue = claim_role(stack, business)
+    assert actual == role and bool(issue) == (not role)
+
+
+def test_plan_rechecks_documents_and_keeps_original_binding(isolated_env: Path) -> None:
+    root = isolated_env / "team"
+    _init_registered_project(root, pid=PID, pin=PIN, stack="python")
+    vault = _bind_synthetic_spec_vault(isolated_env)
+    store = ContinuityStore(root)
+    store.initialize("2026-01-01T00:00:00Z", "fixture")
+    path = f"{PID}/app.py"
+    before = _snapshot_tree(root)
+    assert json.loads(plan(root, path, dry=True))["ok"]
+    assert before == _snapshot_tree(root)
+    plan(root, path)
+    original = store.get_planning_draft_specs(REQ)
+    assert original[0][2] == "1.0"
+    policy, index = vault / "PY-101.md", vault / "spec_registry.json"
+    policy.write_text(policy.read_text(encoding="utf-8").replace("1.0", "2.0"), encoding="utf-8")
+    registry = json.loads(index.read_text(encoding="utf-8"))
+    registry["specs"]["PY-101"]["version"] = "2.0"
+    index.write_text(json.dumps(registry), encoding="utf-8")
+    before = _snapshot_tree(root), _snapshot_tree(vault)
+    assert "PY-101" in plan(root, path, dry=True, status=1)
+    assert before == (_snapshot_tree(root), _snapshot_tree(vault))
+    assert "PY-101" in plan(root, path, status=1)
+    assert store.get_planning_draft_specs(REQ) == original
+    assert not store.list_missions(PID)

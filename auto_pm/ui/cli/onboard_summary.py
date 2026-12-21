@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
+from auto_pm.application.core.first_claim import STACK_REVIEW
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
 
 _MISSION_STATES = {state.value for state in MissionState}
@@ -26,6 +27,7 @@ _ACTIONS = {
     "CONFIRM_ORIGINAL_MISSION": ("handoff_review", "请本人从候选中确认要核对的原工单。"),
     "REVIEW_HANDOFF_EVIDENCE": ("handoff_review", "请负责人核对原审批和工位证据，核清前停在原单。"),
     "REVIEW_ORDER_SPECIFICATIONS": ("active_execution", "核对原范围卡绑定的规范和版本。"),
+    "REVIEW_EXECUTION_STACK": ("handoff_review", STACK_REVIEW),
     "REVERIFY_SUBMISSION": ("acceptance_pending", "对照原工单复核交件证据。"),
     "AWAIT_HUMAN_ACCEPTANCE": ("acceptance_pending", "等本人核对原交件并签收。"),
     "CLAIM_ORDER": ("mission_waiting", "只读核对原工单和领单条件。"),
@@ -51,6 +53,7 @@ _MISSION_ACTIONS = {
     "REVIEW_BLOCKED",
     "REVIEW_HANDOFF_EVIDENCE",
     "REVIEW_ORDER_SPECIFICATIONS",
+    "REVIEW_EXECUTION_STACK",
     "CONFIRM_ORIGINAL_MISSION",
 }
 _PENDING_STAGES = {
@@ -194,6 +197,10 @@ def _guidance(
             raise ValueError("候选数量与下一步不一致")
         return "有多个原工单，待本人确认", hint
 
+    if action == "REVIEW_EXECUTION_STACK":
+        if len(candidates) != 1 or candidates[0]["resume_action"] != action or candidates[0]["run_id"]:
+            raise ValueError("原工单领单状态与下一步不一致")
+        return "原单已找到，执行技术栈待核对", hint
     if action in {"REVIEW_HANDOFF_EVIDENCE", "REVIEW_ORDER_SPECIFICATIONS"}:
         if len(candidates) != 1 or candidates[0]["resume_action"] != action:
             raise ValueError("原工单证据与下一步不一致")

@@ -436,7 +436,7 @@ class MissionSwitchService:
                 )
             except (ValueError, RuntimeError) as error:
                 raise MissionSwitchError(prefix + f"工作单尚未切入：{error}") from error
-            return SwitchOutcome(parked, None, "", "", prefix + f"{to_mission_id} 已切入，等待授权主办领取")
+            return SwitchOutcome(parked, None, "", "", prefix + f"{to_mission_id} 已切入，请在看板核对领单条件")
         if target_park is None:
             return SwitchOutcome(
                 parked,
