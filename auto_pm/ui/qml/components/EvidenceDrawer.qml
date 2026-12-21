@@ -139,8 +139,13 @@ Rectangle {
             font.bold: true
         }
         Text {
-            text: (root.resumeInfo.reason || "暂无下一步信息。")
-                + "  （" + root.actionLabel(root.resumeInfo.user_action) + "）"
+            text: {
+                const info = root.resumeInfo
+                const reason = info.reason || "暂无下一步信息。"
+                if (info.state === "NEEDS_REVIEW" && info.user_action === "NONE")
+                    return reason
+                return reason + "  （" + root.actionLabel(info.user_action) + "）"
+            }
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSizeSm
             wrapMode: Text.WordWrap

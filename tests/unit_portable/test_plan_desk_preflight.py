@@ -1,5 +1,8 @@
 """Read-only planning and first-claim hints on synthetic Git projects."""
 import json
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +23,52 @@ from auto_pm.contracts.continuity import RunState, WorkState
 from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.pm_cockpit import PmCockpitSnapshot
 from auto_pm.infrastructure.continuity_store import ContinuityStore
+
+
+def visible_next_step(evidence: dict[str, Any]) -> str:
+    """Open the shipped drawer in a fresh Qt process and read the rendered next-step line."""
+    child = r"""
+import json, sys
+from pathlib import Path
+from PySide6.QtCore import QPointF, QUrl
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickView
+from PySide6.QtTest import QTest
+import auto_pm
+
+app = QGuiApplication([])
+view = QQuickView()
+view.setResizeMode(QQuickView.SizeRootObjectToView)
+view.resize(820, 900)
+qml = Path(auto_pm.__file__).parent / "ui/qml/components/EvidenceDrawer.qml"
+view.setSource(QUrl.fromLocalFile(str(qml)))
+drawer = view.rootObject()
+assert drawer, view.errors()
+drawer.openEvidence(json.load(sys.stdin))
+view.show()
+assert QTest.qWaitForWindowExposed(view)
+QTest.qWait(30)
+items = drawer.childItems()[0].childItems()
+heading, = [i for i, item in enumerate(items) if item.property("text") == "下一步"]
+line = items[heading + 1]
+assert line.isVisible() and not line.property("truncated")
+assert line.height() >= line.property("contentHeight") > 0
+assert line.width() >= line.property("contentWidth") > 0
+pos = line.mapToScene(QPointF())
+assert 0 <= pos.y() <= view.height() - line.height()
+assert 0 <= pos.x() <= view.width() - line.width()
+print(json.dumps(line.property("text")))
+view.close()
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", child],
+        input=json.dumps(evidence), text=True, encoding="utf-8", capture_output=True, timeout=30,
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+    )
+    assert result.returncode == 0, result.stderr
+    text = str(json.loads(result.stdout))
+    print("Qt", evidence["resume"]["state"], text)
+    return text
 
 
 @pytest.fixture
@@ -117,7 +166,9 @@ def test_first_claim_board(isolated_env: Path, stack: str, monkeypatch: pytest.M
         assert role["role_id"] == ("fullstack-engineer" if stack == "python" else "plc-electrical-engineer")
         assert not pending.pending_cards[0].claim_notice
         assert active.next_user_action == "等待 codex 领取"
-        assert dashboard.evidence(PID).resume.state == "MONITORING"
+        detail = dashboard.evidence(PID)
+        assert detail.resume.state == "MONITORING"
+        assert visible_next_step(detail.model_dump(mode="json")) == detail.resume.reason + "  （无需操作）"
     assert before == (_snapshot_tree(root), _snapshot_tree(vault))
 
 
@@ -189,6 +240,7 @@ def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.Mon
     print("same order", card.mission_id, card.next_user_action, detail.resume.state, detail.resume.reason)
     assert card.next_user_action == row["workstation_status"] == detail.resume.reason
     assert detail.resume.state == "NEEDS_REVIEW" and detail.resume.user_action == "NONE"
+    assert visible_next_step(detail.model_dump(mode="json")) == card.next_user_action
 
     # Existing intent or Run must retain its own guidance even on this unknown stack.
     with monkeypatch.context() as patch:
@@ -205,7 +257,19 @@ def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.Mon
         detail = dashboard.evidence(PID)
         assert detail.focus.run_id == run.run_id
         assert detail.resume.state == "MONITORING" and detail.resume.reason.startswith(reason)
+        assert visible_next_step(detail.model_dump(mode="json")) == detail.resume.reason + "  （无需操作）"
     assert before == _snapshot_tree(root)
+
+
+@pytest.mark.parametrize(("state", "action", "label"), [
+    ("NEEDS_REVIEW", "REVIEW_ESCALATION", "需要您查看并决策"),
+    ("WAITING_FOR_USER", "CONFIRM_START", "确认开工"),
+    ("WAITING_FOR_USER", "CONFIRM_ACCEPTANCE", "确认最终验收"),
+    ("NO_ACTIVE_WORK", "NONE", "无需操作"),
+])
+def test_drawer_other_actions(isolated_env: Path, state: str, action: str, label: str) -> None:
+    resume = {"state": state, "user_action": action, "reason": "合成对照"}
+    assert visible_next_step({"resume": resume}) == f"合成对照  （{label}）"
 
 
 @pytest.mark.parametrize(("stack", "business", "role"), [
