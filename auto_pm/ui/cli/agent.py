@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 from pathlib import Path
 
 import click
@@ -140,8 +141,12 @@ def credential(ctx: click.Context, provider: str, output: Path) -> None:
 
     try:
         require_owner_session()
+        store = DeskCredentialStore(_root(ctx))
+        store.require_issue_ready()
         pin = click.prompt("工作室负责人口令", hide_input=True)
-        DeskCredentialStore(_root(ctx)).issue_to_file(provider, pin=pin, destination=output)
+        store.issue_to_file(provider, pin=pin, destination=output)
+    except sqlite3.Error as error:
+        raise click.ClickException("签发未完成，请保留原数据并核对当前工程的账本。") from error
     except (RuntimeError, OSError, ValueError) as error:
         raise click.ClickException(str(error)) from error
     click.echo(json.dumps({"provider": provider, "issued": True, "credential_environment": "AUTO_PM_DESK_CREDENTIAL_FILE"}))
