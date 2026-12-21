@@ -57,6 +57,7 @@ from auto_pm.infrastructure.continuity_store import (  # noqa: E402
 )
 from auto_pm.ui.cli.agent import agent_group  # noqa: E402
 from auto_pm.ui.cli.argv_guard import ARGV_EXIT_CODE, broken_argument_message  # noqa: E402
+from auto_pm.ui.cli.caller_path import check_workspace_selection  # noqa: E402
 from auto_pm.ui.cli.change import change_group  # noqa: E402
 from auto_pm.ui.cli.claim import claim_group  # noqa: E402
 from auto_pm.ui.cli.clean import clean_cmd  # noqa: E402
@@ -132,6 +133,9 @@ class _CliGroup(click.Group):
         # This group has no value options. Click accepts an option terminator
         # between the group and its subcommand (continuity -- restore-backup).
         subcommand = remaining[1:2] if remaining[:1] == ["--"] else remaining[:1]
+        # Other commands, including project show, can write workspace state.
+        ctx.meta["workspace_list_only"] = command is project_group and subcommand == ["list"]
+        ctx.meta["workspace_json"] = "--json" in remaining or "--json-output" in remaining
         if (
             (command is continuity_group and subcommand in (["restore-backup"], ["inspect-backup-copy"]))
             or (command is studio_group and subcommand == ["preview-hooks"])
@@ -179,10 +183,13 @@ def cli(ctx: click.Context, workspace: str | None, control_root: str | None) -> 
         return
     if isinstance(ctx.obj, AppContext):
         app_ctx = ctx.obj
-        app_ctx.paths = WorkspacePaths.resolve(workspace or app_ctx.workspace_root, control_root or "")
+        # A previously discovered fallback is not an explicit selection.
+        inherited = "" if app_ctx.paths.stale_install_preference else app_ctx.workspace_root
+        app_ctx.paths = WorkspacePaths.resolve(workspace or inherited, control_root or "")
     else:
         app_ctx = AppContext(workspace or "", control_root or "")
         ctx.obj = app_ctx
+    check_workspace_selection(ctx, app_ctx.paths)
     # CHG-SCPT-2026-712: the AIs the user registered in this control root's ledger are on the roster (read lazily).
     use_ledger_roster(app_ctx.control_root)
 
