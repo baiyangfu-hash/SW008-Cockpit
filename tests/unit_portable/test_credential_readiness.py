@@ -1,18 +1,18 @@
-"""Credential readiness on disposable Git roots. No PIN, issuance or identity overrides."""
+"""Credential readiness on disposable Git roots. No PIN or issuance."""
 from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 from click.testing import CliRunner
 from test_agent_onboard import _git, _snapshot_tree
 
+from auto_pm.application.core import studio_state_service
 from auto_pm.application.core.desk_access import DeskAccessError, DeskCredentialStore
-from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.infrastructure.continuity_store import ContinuityStore
 from auto_pm.infrastructure.personal_workspace import register_personal_workspace
-from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.ui.cli.__main__ import cli
 
 
@@ -72,22 +72,55 @@ def test_ledger_readiness(project: Path, personal: bool, state: str) -> None:
     assert _snapshot_tree(project.parent) == before
 
 
-def test_credential_stops_before_prompt(project: Path, tmp_path: Path) -> None:
+@pytest.fixture
+def synthetic_owner_session(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """Model only the CLI's upstream session result. Never supply a PIN or allow issuance."""
+    session = Mock(return_value=None)
+    monkeypatch.setattr(studio_state_service, "require_owner_session", session)
+    return session
+
+
+def _stopped_credential(project: Path, output: Path, *, expect_preflight: bool) -> str:
     slot = register_personal_workspace(project)
-    output = tmp_path / "unused"
+    ledger = DeskCredentialStore(project).db_path
+    assert not ledger.exists() and not output.exists()
     before = _snapshot_tree(project), _snapshot_tree(slot)
-    result = CliRunner().invoke(cli, ["-w", str(project), "agent", "credential", "codex", "--output", str(output)])
-    assert result.exit_code == 1 and "工作室负责人口令" not in result.output
-    try:
-        require_owner_session()
-    except StudioStateError as error:
-        assert str(error) in result.output
-        print("CLI: stopped at the existing owner-session check")
+    with (
+        patch("click.prompt", side_effect=AssertionError("unexpected prompt")) as prompt,
+        patch.object(DeskCredentialStore, "issue_to_file", side_effect=AssertionError("unexpected issuance")) as issue,
+        patch.object(
+            DeskCredentialStore, "require_issue_ready", autospec=True,
+            side_effect=DeskCredentialStore.require_issue_ready,
+        ) as preflight,
+    ):
+        result = CliRunner().invoke(cli, ["-w", str(project), "agent", "credential", "codex", "--output", str(output)])
+    prompt.assert_not_called()
+    issue.assert_not_called()
+    if expect_preflight:
+        preflight.assert_called_once()
+        assert preflight.call_args.args[0].db_path == ledger
     else:
-        assert "先正常录入首条需求" in result.output
-        print("CLI: stopped at the missing ledger before prompt")
-    assert not output.exists()
+        preflight.assert_not_called()
+    assert result.exit_code == 1 and "工作室负责人口令" not in result.output
+    assert not ledger.exists() and not output.exists()
     assert before == (_snapshot_tree(project), _snapshot_tree(slot))
+    return result.output
+
+
+def test_credential_stops_before_prompt(project: Path, tmp_path: Path, synthetic_owner_session: Mock) -> None:
+    message = _stopped_credential(project, tmp_path / "unused", expect_preflight=True)
+    synthetic_owner_session.assert_called_once_with()
+    assert "当前工程尚无签发账本" in message and "先正常录入首条需求" in message
+    assert "pm inbox note" in message and "若已有记录，请停止并核对原账本" in message
+
+
+def test_credential_agent_stops_before_ledger(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AUTO_PM_AGENT", "synthetic-agent")
+    message = _stopped_credential(project, tmp_path / "unused", expect_preflight=False)
+    assert "这是 Agent 会话，工作室状态须由本人" in message
+    assert "当前工程尚无签发账本" not in message
 
 
 def test_writer_cannot_create_missing_ledger(project: Path) -> None:
