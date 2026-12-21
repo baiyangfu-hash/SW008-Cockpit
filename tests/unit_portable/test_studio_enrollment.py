@@ -14,6 +14,7 @@ from test_m1_studio_cli import make_project
 
 from auto_pm.application.core.approval_proof_service import (
     REGISTRY_RELATIVE_PATH,
+    UNVERIFIED_SOURCE,
     ApprovalProofService,
     ApproverKey,
     registry_text,
@@ -424,6 +425,40 @@ def test_broken_reference(project):
     assert snapshot(root, root.parent / "profile") == before
     assert not result["canEnroll"] and not result["ready"]
     assert result["kind"] == "damaged"
+    assert result["message"] == "无法核验原 Git 提交，请核对原登记，勿覆盖。"
+    assert result["commitTarget"] == ""
+    readiness = service.cockpit_readiness()
+    assert readiness.status == "BLOCKED" and result["message"] in readiness.reason
+    assert snapshot(root, root.parent / "profile") == before
+
+
+@pytest.mark.parametrize("history", ["unreadable", "healthy"])
+def test_intact_head_registration(project, monkeypatch, history):
+    root, _ = project
+    service = ApprovalProofService(root)
+    service.write_working_keys([ONE])
+    fixture_head(root)
+    before = snapshot(root, root.parent / "profile")
+    if history == "unreadable":
+        original = ApprovalProofService._git
+
+        def unavailable(self, *args):
+            if "rev-list" in args and "--reflog" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"synthetic history unavailable")
+            return original(self, *args)
+
+        monkeypatch.setattr(ApprovalProofService, "_git", unavailable)
+    result = guide._registry(root)
+    readiness = service.cockpit_readiness()
+    assert snapshot(root, root.parent / "profile") == before
+    assert not result["canEnroll"] and result["commitTarget"] == ""
+    if history == "unreadable":
+        assert result["kind"] == "blocked" and not result["ready"]
+        assert result["message"] == UNVERIFIED_SOURCE
+        assert readiness.status == "BLOCKED" and UNVERIFIED_SOURCE in readiness.reason
+    else:
+        assert result["kind"] == "ready" and result["ready"]
+        assert ONE.key_id in result["message"] and readiness.status == "PIN_REQUIRED"
 
 
 def test_conflicted_index(project):

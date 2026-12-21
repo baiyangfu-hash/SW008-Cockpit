@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import NamedTuple
@@ -18,7 +19,12 @@ from auto_pm.application.core.approval_proof_service import (
 from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.studio_state_service import _committed_roster
 from auto_pm.application.core.workspace_context_service import WorkspaceContextService
-from auto_pm.infrastructure.control_root_guard import require_safe_workspace_path
+from auto_pm.infrastructure.control_root_guard import (
+    clean_git_environment,
+    require_control_root,
+    require_safe_workspace_path,
+)
+from auto_pm.infrastructure.git_timeout import run_git_bounded
 
 
 class Registration(NamedTuple):
@@ -29,6 +35,33 @@ class Registration(NamedTuple):
 
 
 _INDEX_WARNING = "暂存登记与工作区不一致或无法核验，请先核对将提交的负责人和编号。"
+_HEAD_UNAVAILABLE = Registration("damaged", "无法核验原 Git 提交，请核对原登记，勿覆盖。")
+
+
+def _head_object_missing(service: ApprovalProofService) -> bool:
+    """Explain only an explicit missing object for a stable HEAD in this primary checkout."""
+    flags = ("--no-optional-locks", "--no-lazy-fetch", "--no-replace-objects")
+    resolve = (*flags, "rev-parse", "--verify", "--quiet", "HEAD")
+    try:
+        root = require_control_root(service._root)
+        depth = service._git(*flags, "rev-parse", "--is-shallow-repository")
+        if depth.returncode or depth.stderr or depth.stdout != b"false\n":
+            return False
+        head = service._git(*resolve)
+        if head.returncode or head.stderr or not re.fullmatch(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?\n", head.stdout):
+            return False
+        # Batch mode positively identifies the missing object without parsing localized errors.
+        check = run_git_bounded(
+            ["git", "-C", str(root), *flags, "cat-file", "--batch-check"],
+            input=head.stdout, capture_output=True, check=False, env=clean_git_environment(),
+            where=root, default_timeout=5, error_cls=ApprovalProofError,
+        )
+        if check.returncode or check.stderr or check.stdout != head.stdout[:-1] + b" missing\n":
+            return False
+        current = service._git(*resolve)
+        return not current.returncode and not current.stderr and current.stdout == head.stdout
+    except _READ_ERRORS:
+        return False
 
 
 def _initial_branch(service: ApprovalProofService) -> bool:
@@ -83,6 +116,8 @@ def inspect_registration(
     if enclosing:
         return Registration("blocked", "上级工作空间管理批准登记，请回原控制根核对。")
     if problem == UNVERIFIED_SOURCE:
+        if _head_object_missing(service):
+            return _HEAD_UNAVAILABLE
         return Registration("blocked", UNVERIFIED_SOURCE)
     if keys:
         try:
@@ -121,7 +156,7 @@ def inspect_registration(
     head = service._git("rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     if head.returncode or head.stderr:
         if head.returncode != 1 or head.stderr or not _initial_branch(service):
-            return Registration("damaged", "无法核验原 Git 提交，请核对原登记，勿覆盖。")
+            return _HEAD_UNAVAILABLE
     else:
         listed = service._git("ls-tree", "--name-only", "HEAD", "--", service.registry_relative_path)
         if listed.returncode or listed.stderr or listed.stdout.strip():
