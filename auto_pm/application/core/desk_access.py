@@ -23,7 +23,9 @@ from auto_pm.application.core.agent_worktree_service import (
 from auto_pm.application.core.approval_proof_service import ApprovalProof, ApprovalProofService
 from auto_pm.application.core.studio_state_service import require_owner_session
 from auto_pm.contracts.continuity import WorkItem
-from auto_pm.infrastructure.continuity_store import ContinuityStore
+from auto_pm.contracts.mission import Mission
+from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
+from auto_pm.infrastructure.control_root_guard import ControlRootGuardError
 
 
 class DeskAccessError(RuntimeError):
@@ -41,7 +43,117 @@ def owner_proof(root: Path, *, pin: str, purpose: str, subject: str) -> Approval
 
 
 class DeskCredentialStore(ContinuityStore):
+    _issue_source: tuple[str, tuple[str, ...]] | None = None
+    _unverified = "无法核验当前工程的签发账本。请停止签发，保留原数据，核对工程、账本和兼容版本。"
+
+    def _checked_source(self) -> tuple[str, tuple[str, ...]]:
+        try:
+            self._check_binding_unchanged()
+            source = self.handoff_ledger_evidence()
+        except (ContinuityStoreError, ControlRootGuardError, OSError) as error:
+            raise DeskAccessError(self._unverified) from error
+        if self._issue_source is not None and source != self._issue_source:
+            raise DeskAccessError(self._unverified)
+        return source
+
+    def require_issue_ready(self) -> None:
+        """Pin the original ledger across the prompt. Never initialize or migrate it."""
+        try:
+            self._require_control_root()
+            path = self._validated_db_path()
+            if not self.ledger_exists():
+                if self._issue_source is not None or os.path.lexists(path):
+                    raise DeskAccessError(self._unverified)
+                raise DeskAccessError(
+                    "当前工程尚无签发账本。请先核对工程。若为新工程，请先正常录入首条需求"
+                    "（个人工程可用 pm inbox note，团队工程可用 pm inbox add），再由本人签发。"
+                    "若已有记录，请停止并核对原账本。"
+                )
+            source = self._checked_source()
+            with self._read_connection() as conn:
+                self._require_write_format(conn, initializing=False)
+            if source != self._checked_source():
+                raise DeskAccessError(self._unverified)
+            self._issue_source = source
+        except (ContinuityStoreError, ControlRootGuardError, OSError, sqlite3.Error) as error:
+            raise DeskAccessError(self._unverified) from error
+        finally:
+            self.close_read_snapshot()
+
+    def _connect_writer(self, db_path: Path, *, initializing: bool) -> sqlite3.Connection:
+        if initializing:
+            return super()._connect_writer(db_path, initializing=True)
+        # A missing file between preflight and acquiring the writer must not become an empty DB.
+        self._checked_source()
+        return sqlite3.connect(f"{db_path.as_uri()}?mode=rw", uri=True, timeout=0)
+
+    def _require_write_format(self, conn: sqlite3.Connection, *, initializing: bool) -> int:
+        required = super()._require_write_format(conn, initializing=initializing)
+        if not initializing:
+            # Applied both to the read-only snapshot and under the original write lock.
+            self._checked_source()
+            if not self._schema_versions(conn):
+                raise DeskAccessError(self._unverified)
+            self._require_issue_tables(conn)
+        return required
+
+    @classmethod
+    def _require_issue_tables(cls, conn: sqlite3.Connection) -> None:
+        """Check only metadata on the snapshot and again inside the writer transaction."""
+        # These tables use ordered TEXT columns, one leading primary key and
+        # NOT NULL payloads. The two agent tables are created lazily.
+        tables = {
+            "schema_meta": ("schema_version", "created_at", "tool_version"),
+            "events": (
+                "event_id", "aggregate_type", "aggregate_id", "event_type", "payload_json",
+                "previous_hash", "event_hash", "created_at", "idempotency_key",
+            ),
+            "agent_registry": (
+                "name", "branch_prefix", "status", "registered_by", "registered_at",
+                "source_ref", "retired_by", "retired_at",
+            ),
+            "desk_provider_credentials": ("provider", "digest", "owner_key"),
+        }
+        for table, names in tables.items():
+            entry = conn.execute(
+                "SELECT type FROM sqlite_master WHERE name=? COLLATE NOCASE", (table,)
+            ).fetchone()
+            if entry is None and table in {"agent_registry", "desk_provider_credentials"}:
+                continue
+            if entry is None or entry[0] != "table":
+                raise DeskAccessError(cls._unverified)
+            columns = conn.execute(
+                'SELECT name, type, "notnull", pk, hidden FROM pragma_table_xinfo(?) ORDER BY cid',
+                (table,),
+            ).fetchall()
+            if tuple(row[0] for row in columns) != names:
+                raise DeskAccessError(cls._unverified)
+            for pos, (_, kind, required, pk, hidden) in enumerate(columns):
+                if kind != "TEXT" or hidden or pk != int(pos == 0) or (pos > 0 and not required):
+                    raise DeskAccessError(cls._unverified)
+
+            # INSERT OR REPLACE must only match the provider key. Event hashes
+            # and idempotency keys each require their own unconditional index.
+            expected = {names[0]}
+            if table == "events":
+                expected.update(("event_hash", "idempotency_key"))
+                conn.execute("SELECT rowid FROM events LIMIT 0")  # used for append order
+            indexed = set()
+            for index, partial in conn.execute(
+                'SELECT name, partial FROM pragma_index_list(?) WHERE "unique"=1', (table,)
+            ):
+                keys = conn.execute(
+                    'SELECT name, coll FROM pragma_index_xinfo(?) WHERE "key"=1', (index,)
+                ).fetchall()
+                if partial or len(keys) != 1 or keys[0][1] != "BINARY":
+                    raise DeskAccessError(cls._unverified)
+                indexed.add(keys[0][0])
+            if indexed != expected:
+                raise DeskAccessError(cls._unverified)
+
     def issue_to_file(self, provider: str, *, pin: str, destination: Path) -> None:
+        require_owner_session()
+        self.require_issue_ready()
         root = self.workspace_root
         if provider not in {**BUILTIN_ROSTER, **registered_roster(root)}:
             raise DeskAccessError("须先登记该主办 Agent")
@@ -52,15 +164,17 @@ class DeskCredentialStore(ContinuityStore):
             raise DeskAccessError("请选择工程外的绝对路径用于本机私密凭据文件")
         if any(os.path.lexists(parent / ".git") for parent in dest.parents):
             raise DeskAccessError("凭据文件不得写进 Git 工作区")
-        secret = secrets.token_urlsafe(36)
-        digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
-        descriptor = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        created = False
         try:
-            with os.fdopen(descriptor, "w", encoding="ascii") as handle:
-                handle.write(secret)
-                handle.flush()
-                os.fsync(handle.fileno())
             with self._transaction() as conn:
+                secret = secrets.token_urlsafe(36)
+                digest = hashlib.sha256(secret.encode("ascii")).hexdigest()
+                descriptor = os.open(dest, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                created = True
+                with os.fdopen(descriptor, "w", encoding="ascii") as handle:
+                    handle.write(secret)
+                    handle.flush()
+                    os.fsync(handle.fileno())
                 conn.execute("CREATE TABLE IF NOT EXISTS desk_provider_credentials("
                              "provider TEXT PRIMARY KEY, digest TEXT NOT NULL, owner_key TEXT NOT NULL)")
                 conn.execute("INSERT OR REPLACE INTO desk_provider_credentials VALUES (?,?,?)",
@@ -68,8 +182,10 @@ class DeskCredentialStore(ContinuityStore):
                 self._append_event(conn, provider, "DESK_CREDENTIAL_ISSUED", {
                     "provider": provider, "owner_key": proof.key_id, "approval": proof.evidence_ref,
                 }, "desk-access:" + secrets.token_hex(16), self._utc_now().isoformat(), aggregate_type="agent_registry")
+                self._checked_source()
         except BaseException:
-            dest.unlink(missing_ok=True)
+            if created:
+                dest.unlink(missing_ok=True)
             raise
 
     def session(self, *, expected_provider: str = "") -> tuple[str, str]:
@@ -114,11 +230,15 @@ def order_run_id(mission_id: str) -> str:
     return f"RUN-DESK-{digest[:24]}"
 
 
-def validate_work_order(store: ContinuityStore, mission, work, actor: str, *, check_dependencies: bool = True):
+def validate_work_order(
+    store: ContinuityStore, mission: Mission, work: WorkItem, actor: str, *, check_dependencies: bool = True,
+) -> None:
     _validate_work_order(store.get_work, mission, work, actor, check_dependencies=check_dependencies)
 
 
-def _validate_work_order(get_work: Callable[[str], WorkItem], mission, work, actor: str, *, check_dependencies: bool = True):
+def _validate_work_order(
+    get_work: Callable[[str], WorkItem], mission: Mission, work: WorkItem, actor: str, *, check_dependencies: bool = True,
+) -> None:
     from datetime import UTC, datetime
 
     from auto_pm.contracts.continuity import WorkState
