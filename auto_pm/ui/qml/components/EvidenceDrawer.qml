@@ -21,7 +21,9 @@ Rectangle {
             return "确认最终验收"
         if (action === "REVIEW_ESCALATION")
             return "需要您查看并决策"
-        return "无需操作"
+        if (action === "RETRY_SYNC")
+            return "重试同步"
+        return ""
     }
 
     function focusText() {
@@ -142,9 +144,8 @@ Rectangle {
             text: {
                 const info = root.resumeInfo
                 const reason = info.reason || "暂无下一步信息。"
-                if (info.state === "NEEDS_REVIEW" && info.user_action === "NONE")
-                    return reason
-                return reason + "  （" + root.actionLabel(info.user_action) + "）"
+                const label = root.actionLabel(info.user_action)
+                return label ? reason + "  （" + label + "）" : reason
             }
             color: Theme.textSecondary
             font.pixelSize: Theme.fontSizeSm

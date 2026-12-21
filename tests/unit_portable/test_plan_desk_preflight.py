@@ -140,6 +140,11 @@ def test_first_claim_board(isolated_env: Path, stack: str, monkeypatch: pytest.M
         authority=SimpleNamespace(decision_id="", change_id="", routing=SimpleNamespace(allowed_providers=("codex",))),
     )
     waiting = dashboard._project_workstation(row, facts)[0]
+    projected = replace(facts, missions=(row,))
+    monkeypatch.setattr(dashboard, "_facts", lambda project_id: projected)
+    selection = dashboard.evidence(PID)
+    assert selection.resume.state == "WAITING_FOR_USER" and selection.resume.user_action == "NONE"
+    assert visible_next_step(selection.model_dump(mode="json")) == "工单已批准，等待负责人在任务看板选择。"
     row.state = MissionState.ACTIVE
     active = dashboard._card(
         dashboard._mapping(PID), replace(facts, missions=(row,)), ApprovalProofService(root).cockpit_readiness(), (),
@@ -152,8 +157,6 @@ def test_first_claim_board(isolated_env: Path, stack: str, monkeypatch: pytest.M
         assert "暂不能领单" in waiting and "暂不能领单" in active.next_user_action
     first = desk._first_claim_guidance(role, active=True)
     queued = desk._first_claim_guidance(role, active=False)
-    projected = replace(facts, missions=(row,))
-    monkeypatch.setattr(dashboard, "_facts", lambda project_id: projected)
     if stack == "unknown":
         assert first["next_action"] == queued["next_action"] == "REVIEW_EXECUTION_STACK"
         assert first["reason"] == waiting
@@ -168,7 +171,7 @@ def test_first_claim_board(isolated_env: Path, stack: str, monkeypatch: pytest.M
         assert active.next_user_action == "等待 codex 领取"
         detail = dashboard.evidence(PID)
         assert detail.resume.state == "MONITORING"
-        assert visible_next_step(detail.model_dump(mode="json")) == detail.resume.reason + "  （无需操作）"
+        assert visible_next_step(detail.model_dump(mode="json")) == "已授权，等待执行或验证流转，无需操作。"
     assert before == (_snapshot_tree(root), _snapshot_tree(vault))
 
 
@@ -248,7 +251,10 @@ def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.Mon
         assert dashboard.evidence(PID).resume.state == "MONITORING"
     work: Any = SimpleNamespace(work_id="WORK-SYN", title="Sample", state=WorkState.IN_PROGRESS, owner="synthetic")
     mission.root_work_id = work.work_id
-    for state, reason in ((RunState.READY, "尚无启动确认。"), (RunState.RUNNING, "执行已启动")):
+    for state, reason in (
+        (RunState.READY, "尚无启动确认。"),
+        (RunState.RUNNING, "执行已启动，驾驶舱正在处理，无需操作。"),
+    ):
         run: Any = SimpleNamespace(run_id="RUN-SYN", state=state)
         facts = replace(
             facts, works=(work,), runs_by_work={work.work_id: (run,)},
@@ -256,20 +262,24 @@ def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.Mon
         )
         detail = dashboard.evidence(PID)
         assert detail.focus.run_id == run.run_id
-        assert detail.resume.state == "MONITORING" and detail.resume.reason.startswith(reason)
-        assert visible_next_step(detail.model_dump(mode="json")) == detail.resume.reason + "  （无需操作）"
+        assert detail.resume.state == "MONITORING" and detail.resume.reason == reason
+        assert visible_next_step(detail.model_dump(mode="json")) == reason
     assert before == _snapshot_tree(root)
 
 
 @pytest.mark.parametrize(("state", "action", "label"), [
+    ("MONITORING", "NONE", ""),
+    ("WAITING_FOR_USER", "NONE", ""),
+    ("NEEDS_REVIEW", "NONE", ""),
+    ("NO_ACTIVE_WORK", "NONE", ""),
     ("NEEDS_REVIEW", "REVIEW_ESCALATION", "需要您查看并决策"),
     ("WAITING_FOR_USER", "CONFIRM_START", "确认开工"),
     ("WAITING_FOR_USER", "CONFIRM_ACCEPTANCE", "确认最终验收"),
-    ("NO_ACTIVE_WORK", "NONE", "无需操作"),
+    ("WAITING_FOR_USER", "RETRY_SYNC", "重试同步"),
 ])
 def test_drawer_other_actions(isolated_env: Path, state: str, action: str, label: str) -> None:
     resume = {"state": state, "user_action": action, "reason": "合成对照"}
-    assert visible_next_step({"resume": resume}) == f"合成对照  （{label}）"
+    assert visible_next_step({"resume": resume}) == "合成对照" + (f"  （{label}）" if label else "")
 
 
 @pytest.mark.parametrize(("stack", "business", "role"), [
