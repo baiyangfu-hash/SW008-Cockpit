@@ -29,6 +29,7 @@ OLD, NEW = PROTECTED_APPROVER_REGISTRY_PATHS
 _SEAL = "auto-pm-personal-origin"
 _PENDING = _SEAL + ".pending"
 _TEAM = personal.TEAM_REGISTRY.as_posix()
+_DECLARATION = "_auto_pm_personal_birth"
 _ERROR = "无法核实新建个人工程、原 Git 绑定或唯一登记来源。请核对原控制根，勿重新登记。"
 
 
@@ -60,7 +61,7 @@ def _regular(path: Path) -> None:
     _require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1)
 
 
-def _birth(root: Path) -> str:
+def _birth(root: Path, *, creating: bool = False) -> str:
     answers = require_safe_workspace_path(root, root / ".copier-answers.yml", label="工程身份")
     _regular(answers)
     try:
@@ -71,7 +72,41 @@ def _birth(root: Path) -> str:
     if not isinstance(pid, str) or not pid.strip():
         raise personal.PersonalWorkspaceError(_ERROR)
     plain, _ = personal.checkout_identities(root)
-    return _digest("native-v1", os.path.normcase(str(root)), plain, pid)
+    birth = _digest("native-v1", os.path.normcase(str(root)), plain, pid)
+    _require(isinstance(data, dict) and (
+        _DECLARATION not in data if creating else data.get(_DECLARATION) == birth
+    ))
+    return birth
+
+
+def verified_birth(root: Path) -> str | None:
+    """The template declaration can veto legacy classification, never authorize a root."""
+    record = _receipt(root)
+    try:
+        if not _exists(record):
+            answers = root / ".copier-answers.yml"
+            if _exists(answers):
+                _regular(answers)
+                with answers.open("rb") as stream:
+                    key = _DECLARATION.encode() + b":"
+                    _require(not any(line.startswith(key) for line in stream))
+            return None
+        _regular(record)
+        birth = _birth(root)
+        _require(record.read_text("ascii") == birth)
+        return birth
+    except (OSError, ValueError) as error:
+        raise personal.PersonalWorkspaceError(_ERROR) from error
+
+
+def require_initial_source(root: Path) -> bool:
+    """Check before preview and again before publishing Git. Never repair missing evidence."""
+    birth = verified_birth(root)
+    if birth is None:
+        _require(not _exists(root / NEW) and not personal.has_native_slot(root))
+        return False
+    _require(ENABLED and _independent(root) and not _exists(root / NEW))
+    return True
 
 
 def _independent(root: Path) -> bool:
@@ -95,8 +130,9 @@ def reserve_creation(root: Path, template: Path, *, overwrite: bool) -> str | No
     if template not in (builtins / "python-starter", builtins / "plc-starter"):
         return None
     root = require_safe_workspace_path(Path(root.anchor), root, label="新建目录")
-    if not _independent(root) or _exists(_receipt(root)):
+    if not _independent(root):
         return None
+    _require(not _exists(_receipt(root)))
     if personal.personal_state_root(root, include_detached=True) is not None:
         return None
     root.mkdir(parents=True, exist_ok=False)
@@ -109,22 +145,29 @@ def finish_creation(root: Path, identity: str) -> None:
     path = _receipt(root)
     _require(not path.is_relative_to(root) and not root.is_relative_to(path.parent))
     personal.require_no_legacy_ledger(root)
+    birth = _birth(root, creating=True)
+    # Existing generated metadata records the intent even if the external receipt is lost.
+    # It is not a second approver registry or a source of approval authority.
+    with (root / ".copier-answers.yml").open("r+b") as answers:
+        answers.seek(0, os.SEEK_END)
+        answers.write(f"\n{_DECLARATION}: '{birth}'\n".encode("ascii"))
+        answers.flush()
+        os.fsync(answers.fileno())
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open("x", encoding="ascii") as stream:
-        stream.write(_birth(root))
+        stream.write(birth)
 
 
 def _seal(root: Path, git_dir: Path) -> str:
-    record = _receipt(root)
-    _regular(record)
-    birth = _birth(root)
-    _require(record.read_text("ascii") == birth)
+    birth = verified_birth(root)
+    if not birth:
+        raise personal.PersonalWorkspaceError(_ERROR)
     return _digest(birth, personal.checkout_identity(git_dir))
 
 
 def stage_initial_layout(root: Path, git_dir: Path) -> None:
     """Called only in the initialize branch, before publishing the empty Git directory."""
-    if not ENABLED or not _exists(_receipt(root)):
+    if not require_initial_source(root):
         return
     _require(_independent(root) and not _exists(root / ".git") and not _exists(root / NEW))
     slot = personal.personal_state_root(root)
@@ -135,10 +178,11 @@ def stage_initial_layout(root: Path, git_dir: Path) -> None:
 
 def finish_initial_layout(root: Path, slot: Path) -> None:
     """Only the original initialize call may finish. Recovery never completes enrollment."""
-    if not ENABLED or not _exists(_receipt(root)):
-        return
     git_dir = root / ".git"
     pending = git_dir / _PENDING
+    if not require_initial_source(root):
+        _require(not _exists(pending) and not _exists(git_dir / _SEAL))
+        return
     _require(_independent(root) and require_control_root(root) == root)
     _require(
         personal.personal_state_root(root) == slot
@@ -174,7 +218,8 @@ def origin(root: Path, git: Callable[..., subprocess.CompletedProcess[bytes]]) -
     target = require_safe_workspace_path(root, root / NEW, label="个人批准登记")
     receipt = _receipt(root)
     if not _exists(receipt) and not _exists(marker):
-        _require(not _exists(target))
+        _require(not _exists(target) and verified_birth(root) is None)
+        _require(not personal.has_native_slot(root))
         if has_git:
             scope = read("rev-parse", "--show-toplevel", "--is-shallow-repository")
             top, _, depth = scope.removesuffix(b"\n").rpartition(b"\n")

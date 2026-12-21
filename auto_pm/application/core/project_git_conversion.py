@@ -62,6 +62,8 @@ def preview_git_conversion(folder: Path) -> GitConversionPlan:
     if not folder.is_absolute():
         raise PersonalWorkspaceError("请选择工程的绝对路径。")
     root = require_safe_workspace_path(Path(folder.anchor), folder, label="原工程目录")
+    if not os.path.lexists(root / ".git"):
+        native_registry.require_initial_source(root)
     try:
         slot = personal_state_root(root)
     except PersonalWorkspaceError:

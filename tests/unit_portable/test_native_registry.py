@@ -383,3 +383,96 @@ finally:
     assert shutdown_cockpit(session.engine, session.bridge)
     app.processEvents()
 """
+
+
+@pytest.mark.parametrize("stage", ["before-open", "before-conversion", "conflict"])
+def test_incomplete_birth_keeps_original_slot(enabled: Path, stage: str) -> None:
+    """A partial restore is a stopped operation, even before there is a Git seal."""
+    root = _create(enabled, 841)
+    receipt = layout._receipt(root)
+    slot = None if stage == "before-open" else personal.register_personal_workspace(root)
+    if slot is not None:
+        assert preview_git_conversion(root).action == "initialize"
+    if stage == "conflict":
+        receipt.write_text("incomplete", encoding="ascii")
+    else:
+        receipt.rename(receipt.with_suffix(".unavailable"))
+    before = snapshot(enabled), snapshot(personal.personal_data_directory())
+    if slot is not None:
+        with pytest.raises(personal.PersonalWorkspaceError):
+            preview_git_conversion(root)
+        with pytest.raises(personal.PersonalWorkspaceError):
+            personal.personal_state_root(root)
+    with pytest.raises(personal.PersonalWorkspaceError):
+        personal.register_personal_workspace(root)
+    with pytest.raises(ApprovalProofError):
+        ApprovalProofService(root).committed_keys()
+    assert before == (snapshot(enabled), snapshot(personal.personal_data_directory()))
+    assert not any((root / p).exists() for p in (".git", layout.OLD, layout.NEW))
+    print(stage, "refused / project + personal records unchanged")
+
+
+def test_enabled_reopen_fresh_process(enabled: Path) -> None:
+    """Fresh interpreter, same original A. Only the offline test build selects the new layout."""
+    import subprocess
+    import sys
+
+    a = _bound_fixture(enabled, 842)
+    slot = personal.personal_state_root(a)
+    assert slot is not None
+    _commit(a, ".copier-answers.yml")
+    assert ApprovalProofService(a).write_working_keys([ONE]) == a / layout.NEW
+    _commit(a, layout.NEW)
+    before = snapshot(a)
+    original = (slot / "identity.json").read_bytes()
+    probe = enabled.parent / "test_reopen.py"
+    probe.write_text(_ENABLED_REOPEN.replace("EXPECTED_SLOT", slot.name), encoding="utf-8")
+    child = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-m", "pytest", "-q", "-s", "-o", "addopts=",
+         "-p", "no:cacheprovider", str(probe)],
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).parent),
+             "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+        capture_output=True, encoding="utf-8", timeout=75,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr
+    assert "same LOCAL / ready / enforced" in child.stdout
+    assert snapshot(a) == before and not (a / layout.OLD).parent.exists()
+    assert (slot / "identity.json").read_bytes() == original
+    print("enabled fresh Qt + CLI 0 / same LOCAL / ready / enforced / original identity intact")
+
+
+_ENABLED_REOPEN = """
+from pathlib import Path
+
+from PySide6.QtWidgets import QApplication
+from test_agent_onboard import plain_synthetic_path
+from test_native_registry import ONE, _status
+from auto_pm.application.core.approval_proof_service import ApprovalProofService
+from auto_pm.infrastructure import native_registry, personal_workspace
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+from auto_pm.ui.studio_enrollment import _registry
+
+
+def test_reopen(monkeypatch, plain_synthetic_path):
+    monkeypatch.setattr(native_registry, "ENABLED", True)
+    root = Path(__file__).parent / "lab" / "SW-2099-842_Synthetic"
+    slot = personal_workspace.personal_state_root(root)
+    assert slot is not None and slot.name == "EXPECTED_SLOT"
+    app = QApplication([])
+    session = PersonalCockpit(root.parent / "unused-demo", lambda: None)
+    session.open_folder(root, restore=True)
+    app.processEvents()
+    try:
+        assert session.workspace == root and personal_workspace.personal_state_root(root) == slot
+        assert session.engine.rootObjects()[0].property("currentProjectId") == "LOCAL-" + slot.name[:16].upper()
+        service = ApprovalProofService(root)
+        assert service.registry_relative_path == native_registry.NEW
+        assert service.committed_studio_owner() == ONE
+        assert _registry(root)["kind"] == "ready"
+        assert len(_status(root, "enforced")["approvers"]) == 1
+        print("same LOCAL / ready / enforced")
+    finally:
+        assert shutdown_cockpit(session.engine, session.bridge)
+        app.processEvents()
+"""
