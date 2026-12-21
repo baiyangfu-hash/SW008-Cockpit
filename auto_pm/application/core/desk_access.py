@@ -94,23 +94,62 @@ class DeskCredentialStore(ContinuityStore):
             self._checked_source()
             if not self._schema_versions(conn):
                 raise DeskAccessError(self._unverified)
-            # Inspect schema only. The credential table may be absent on first issuance.
-            kinds = dict(conn.execute(
-                "SELECT name, type FROM sqlite_master WHERE name IN ('events', 'desk_provider_credentials')"
-            ))
-            if kinds.get("events") != "table":
-                raise DeskAccessError(self._unverified)
-            if "desk_provider_credentials" in kinds:
-                fields = tuple(row[1] for row in conn.execute("PRAGMA table_info(desk_provider_credentials)"))
-                if kinds["desk_provider_credentials"] != "table" or fields != ("provider", "digest", "owner_key"):
-                    raise DeskAccessError(self._unverified)
-            columns = tuple(row[1] for row in conn.execute("PRAGMA table_info(events)"))
-            if columns != (
+            self._require_issue_tables(conn)
+        return required
+
+    @classmethod
+    def _require_issue_tables(cls, conn: sqlite3.Connection) -> None:
+        """Check only metadata on the snapshot and again inside the writer transaction."""
+        # These tables use ordered TEXT columns, one leading primary key and
+        # NOT NULL payloads. The two agent tables are created lazily.
+        tables = {
+            "schema_meta": ("schema_version", "created_at", "tool_version"),
+            "events": (
                 "event_id", "aggregate_type", "aggregate_id", "event_type", "payload_json",
                 "previous_hash", "event_hash", "created_at", "idempotency_key",
+            ),
+            "agent_registry": (
+                "name", "branch_prefix", "status", "registered_by", "registered_at",
+                "source_ref", "retired_by", "retired_at",
+            ),
+            "desk_provider_credentials": ("provider", "digest", "owner_key"),
+        }
+        for table, names in tables.items():
+            entry = conn.execute(
+                "SELECT type FROM sqlite_master WHERE name=? COLLATE NOCASE", (table,)
+            ).fetchone()
+            if entry is None and table in {"agent_registry", "desk_provider_credentials"}:
+                continue
+            if entry is None or entry[0] != "table":
+                raise DeskAccessError(cls._unverified)
+            columns = conn.execute(
+                'SELECT name, type, "notnull", pk, hidden FROM pragma_table_xinfo(?) ORDER BY cid',
+                (table,),
+            ).fetchall()
+            if tuple(row[0] for row in columns) != names:
+                raise DeskAccessError(cls._unverified)
+            for pos, (_, kind, required, pk, hidden) in enumerate(columns):
+                if kind != "TEXT" or hidden or pk != int(pos == 0) or (pos > 0 and not required):
+                    raise DeskAccessError(cls._unverified)
+
+            # INSERT OR REPLACE must only match the provider key. Event hashes
+            # and idempotency keys each require their own unconditional index.
+            expected = {names[0]}
+            if table == "events":
+                expected.update(("event_hash", "idempotency_key"))
+                conn.execute("SELECT rowid FROM events LIMIT 0")  # used for append order
+            indexed = set()
+            for index, partial in conn.execute(
+                'SELECT name, partial FROM pragma_index_list(?) WHERE "unique"=1', (table,)
             ):
-                raise DeskAccessError(self._unverified)
-        return required
+                keys = conn.execute(
+                    'SELECT name, coll FROM pragma_index_xinfo(?) WHERE "key"=1', (index,)
+                ).fetchall()
+                if partial or len(keys) != 1 or keys[0][1] != "BINARY":
+                    raise DeskAccessError(cls._unverified)
+                indexed.add(keys[0][0])
+            if indexed != expected:
+                raise DeskAccessError(cls._unverified)
 
     def issue_to_file(self, provider: str, *, pin: str, destination: Path) -> None:
         require_owner_session()

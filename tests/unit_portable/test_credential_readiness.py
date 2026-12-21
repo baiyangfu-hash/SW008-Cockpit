@@ -119,3 +119,58 @@ def test_ledger_changed_after_readiness(project: Path) -> None:
     with pytest.raises(DeskAccessError):
         store.require_issue_ready()
     assert before == _snapshot_tree(project.parent)
+
+
+@pytest.mark.parametrize("part", ["metadata", "event_keys", "provider_key", "provider_fields"])
+def test_incomplete_issue_contract(project: Path, part: str) -> None:
+    """Empty fixture tables with the expected names but an incomplete schema."""
+    register_personal_workspace(project)
+    initialize(project)
+    store = DeskCredentialStore(project)
+    with sqlite3.connect(store.db_path) as db:
+        if part == "metadata":
+            db.execute("ALTER TABLE schema_meta RENAME TO fixture_meta")
+            db.execute("CREATE TABLE schema_meta AS SELECT * FROM fixture_meta")
+        elif part == "event_keys":
+            db.execute("ALTER TABLE events RENAME TO fixture_events")
+            db.execute(
+                "CREATE TABLE events(event_id TEXT PRIMARY KEY, aggregate_type TEXT NOT NULL,"
+                "aggregate_id TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT NOT NULL,"
+                "previous_hash TEXT NOT NULL, event_hash TEXT NOT NULL, created_at TEXT NOT NULL,"
+                "idempotency_key TEXT NOT NULL)"
+            )
+        elif part == "provider_key":
+            db.execute("CREATE TABLE desk_provider_credentials("
+                       "provider TEXT, digest TEXT NOT NULL, owner_key TEXT NOT NULL)")
+        else:
+            db.execute("CREATE TABLE desk_provider_credentials("
+                       "provider TEXT PRIMARY KEY, digest TEXT, owner_key TEXT NOT NULL)")
+    db.close()
+    before = _snapshot_tree(project.parent)
+    try:
+        with pytest.raises(DeskAccessError, match="停止签发"):
+            store.require_issue_ready()
+        # Exercise the writer's format check separately, without authorizing a write.
+        with store._read_connection() as snapshot, pytest.raises(DeskAccessError, match="停止签发"):
+            store._require_write_format(snapshot, initializing=False)
+    finally:
+        store.close_read_snapshot()
+    assert _snapshot_tree(project.parent) == before
+
+
+def test_compatible_unmarked_ledger(project: Path) -> None:
+    """The normal writer still accepts an unmarked header with a current schema."""
+    from auto_pm.infrastructure.continuity_store import AGENT_REGISTRY_DDL
+
+    initialize(project)
+    store = DeskCredentialStore(project)
+    with sqlite3.connect(store.db_path) as db:
+        db.execute("PRAGMA user_version=0")
+        db.execute(AGENT_REGISTRY_DDL)
+    db.close()
+    before = _snapshot_tree(project.parent)
+    store.require_issue_ready()
+    with store._read_connection() as snapshot:
+        assert store._require_write_format(snapshot, initializing=False) == 0
+    store.close_read_snapshot()
+    assert _snapshot_tree(project.parent) == before
