@@ -1,0 +1,385 @@
+"""Offline build trial. No signer, owner emulation, approval, lease or credential."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from test_agent_onboard import _git
+from test_agent_onboard import _snapshot_tree as snapshot
+from test_agent_onboard import plain_synthetic_path as plain_synthetic_path
+from test_studio_enrollment import ONE, TWO
+
+from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
+from auto_pm.application.core.project_git_conversion import preview_git_conversion
+from auto_pm.infrastructure import native_registry as layout
+from auto_pm.infrastructure import personal_workspace as personal
+from auto_pm.ui.cli.__main__ import cli
+from auto_pm.ui.studio_enrollment import _registry
+
+
+@pytest.fixture
+def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plain_synthetic_path: None) -> Path:
+    # Existing fixture for synthetic paths only. Do not alter identity/session markers.
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    for name in (
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ):
+        monkeypatch.setenv(name, str(profile))
+    workspace = tmp_path / "lab"
+    workspace.mkdir()
+    return workspace
+
+
+def _create(lab: Path, serial: int = 820) -> Path:
+    pid = f"SW-2099-{serial}"
+    result = CliRunner().invoke(
+        cli,
+        [
+            "-w",
+            str(lab),
+            "project",
+            "create",
+            "--stack",
+            "python",
+            "--id",
+            pid,
+            "--name",
+            "Synthetic",
+            "--dest-dir",
+            str(lab),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    print("project create python", result.exit_code, pid)
+    (root,) = lab.glob(f"{pid}*")
+    assert (root / ".copier-answers.yml").is_file()
+    return root
+
+
+@pytest.fixture
+def enabled(lab: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(layout, "ENABLED", True)
+    return lab
+
+
+def _bound_fixture(lab: Path, serial: int = 820, *, finish: bool = True) -> Path:
+    # Construct only the mechanical binding fixture. No owner command or permission override.
+    root = _create(lab, serial)
+    assert layout._receipt(root).is_file()
+    assert not (root / ".git").exists()
+    slot = personal.register_personal_workspace(root)
+    assert preview_git_conversion(root).action == "initialize"
+    staged = root / ".fixture-initial"
+    staged.mkdir()
+    _git(staged, "init", "-q", "--template=", "--initial-branch=main")
+    layout.stage_initial_layout(root, staged / ".git")
+    (staged / ".git").rename(root / ".git")
+    staged.rmdir()
+    assert personal.apply_git_rebind(personal.preview_git_rebind(root)) == slot
+    if finish:
+        layout.finish_initial_layout(root, slot)
+    return root
+
+
+def _commit(root: Path, path: str) -> None:
+    _git(root, "add", "--", path)
+    _git(
+        root,
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "-qm",
+        "Synthetic registry fixture",
+    )
+
+
+def _status(root: Path, state: str) -> dict[str, object]:
+    before = snapshot(root)
+    result = CliRunner().invoke(cli, ["-w", str(root), "pm", "approver-pin", "status", "--json"])
+    assert result.exit_code == 0, result.output
+    data: dict[str, object] = json.loads(result.stdout)
+    assert data["state"] == state
+    assert "verifier" not in result.stdout and "origin" not in result.stdout
+    assert snapshot(root) == before
+    print("pm approver-pin status --json", result.exit_code, state)
+    return data
+
+
+def test_default_build_does_not_provision(lab: Path) -> None:
+    assert not layout.ENABLED
+    root = _create(lab)
+    assert not layout._receipt(root).exists()
+    assert not (root / layout.NEW).parent.exists()
+    assert ApprovalProofService(root).registry_relative_path == layout.OLD
+
+
+def test_native_working_head_and_owner(enabled: Path) -> None:
+    root = _bound_fixture(enabled)
+    service = ApprovalProofService(root)
+    assert service.registry_relative_path == layout.NEW
+    assert _registry(root)["kind"] == "first"
+    _status(root, "suspended")
+    _commit(root, ".copier-answers.yml")
+    assert _registry(root)["kind"] == "first"
+    with pytest.raises(ApprovalProofError):
+        service.committed_keys()
+    assert service.write_working_keys([ONE]) == root / layout.NEW
+    assert service.working_keys() == [ONE]
+    assert _registry(root)["kind"] == "pending"
+    _status(root, "suspended")
+    _commit(root, layout.NEW)
+    assert _registry(root)["kind"] == "ready"
+    assert service.committed_studio_owner() == ONE
+    assert _status(root, "enforced")["approvers"] == [
+        {"approver": ONE.approver, "key_id": ONE.key_id}
+    ]
+    service.write_working_keys([TWO])
+    assert service.committed_studio_owner() == ONE
+    assert _status(root, "enforced")["working_tree_differs_from_committed"]
+    _commit(root, layout.NEW)
+    assert service.committed_studio_owner() == TWO
+    assert not (root / layout.OLD).parent.exists()
+    print("new only / first > pending > ready / HEAD retained until commit")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "clone",
+        "restored",
+        "team",
+        "parent",
+        "legacy",
+        "incomplete",
+        "other",
+        "changed-id",
+        "unbound",
+    ],
+)
+def test_native_conflict_is_never_legacy(enabled: Path, case: str) -> None:
+    root = _bound_fixture(enabled)
+    target = ApprovalProofService(root).write_working_keys([ONE])
+    _commit(root, layout.NEW)
+    if case == "clone":
+        copy = enabled / "cloned"
+        _git(enabled, "clone", "-q", "--no-local", str(root), str(copy))
+        root = copy
+    elif case == "restored":
+        root = shutil.copytree(root, enabled / "restored")
+    elif case == "parent":
+        _git(enabled, "init", "-q")
+    elif case in {"team", "legacy"}:
+        conflict = root / (personal.TEAM_REGISTRY if case == "team" else layout.OLD)
+        conflict.parent.mkdir()
+        conflict.write_text("{}", encoding="utf-8")
+    elif case == "changed-id":
+        answers = root / ".copier-answers.yml"
+        answers.write_text(
+            answers.read_text("utf-8").replace("SW-2099-820", "SW-2099-829"), encoding="utf-8"
+        )
+    elif case == "unbound":
+        from auto_pm.application.core.approval_proof_service import registry_text
+
+        target.write_text(registry_text([ONE]), encoding="utf-8")
+        _commit(root, layout.NEW)
+    elif case == "incomplete":
+        data = json.loads(target.read_bytes())
+        del data["origin"]
+        target.write_text(json.dumps(data), encoding="utf-8")
+        _commit(root, layout.NEW)
+    else:
+        other = _bound_fixture(enabled, 821)
+        target.write_bytes(ApprovalProofService(other).write_working_keys([ONE]).read_bytes())
+        _commit(root, layout.NEW)
+    service = ApprovalProofService(root)
+    before = snapshot(root)
+    with pytest.raises(ApprovalProofError):
+        service.committed_studio_owner()
+    with pytest.raises(ApprovalProofError):
+        service.write_working_keys([TWO])
+    assert before == snapshot(root)
+    assert not _status(root, "suspended")["approvers"]
+
+
+@pytest.mark.parametrize("active", [False, True])
+def test_existing_checkout_uses_only_original(
+    lab: Path, monkeypatch: pytest.MonkeyPatch, active: bool
+) -> None:
+    _git(lab, "init", "-q")
+    personal.register_personal_workspace(lab)
+    service = ApprovalProofService(lab)
+    assert service.write_working_keys([ONE]) == lab / layout.OLD
+    _commit(lab, layout.OLD)
+    before = snapshot(lab)
+    monkeypatch.setattr(layout, "ENABLED", active)
+    assert service.registry_relative_path == layout.OLD
+    _status(lab, "enforced")
+    assert service.committed_studio_owner() == ONE
+    assert not (lab / layout.NEW).parent.exists()
+    assert not layout._receipt(lab).exists()
+    assert snapshot(lab) == before
+
+
+def test_interrupted_initialization_cannot_finish_by_recovery(enabled: Path) -> None:
+    root = _bound_fixture(enabled, finish=False)
+    assert preview_git_conversion(root).action == "bind"
+    assert not _status(root, "suspended")["approvers"]
+    with pytest.raises(ApprovalProofError):
+        ApprovalProofService(root).write_working_keys([ONE])
+    assert not (root / layout.OLD).parent.exists()
+    assert not (root / layout.NEW).parent.exists()
+
+
+@pytest.mark.parametrize("kind", ["team", "parent", "personal"])
+def test_existing_boundary_does_not_record_birth(enabled: Path, kind: str) -> None:
+    if kind == "parent":
+        _git(enabled, "init", "-q")
+    elif kind == "team":
+        path = enabled / personal.TEAM_REGISTRY
+        path.parent.mkdir()
+        path.write_text("{}", encoding="utf-8")
+    else:
+        personal.register_personal_workspace(enabled)
+    root = _create(enabled)
+    assert not layout._receipt(root).exists()
+    assert ApprovalProofService(root).registry_relative_path == layout.OLD
+
+
+@pytest.mark.parametrize(
+    "case", ["birth", "pending", "sealed", "clone", "restore", "working", "index", "conflict"]
+)
+def test_disabled_reader_does_not_reenroll_native_root(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "birth":
+        root = _create(enabled)
+    else:
+        root = _bound_fixture(enabled, finish=case != "pending")
+    if case in {"clone", "restore", "working", "index", "conflict"}:
+        target = ApprovalProofService(root).write_working_keys([ONE])
+        _commit(root, layout.NEW)
+        dest = enabled / "copy"
+        if case == "clone":
+            _git(enabled, "clone", "-q", "--no-local", str(root), str(dest))
+        elif case == "restore":
+            shutil.copytree(root, dest, ignore=shutil.ignore_patterns(".git"))
+        else:
+            dest.mkdir()
+            _git(dest, "init", "-q")
+            (dest / layout.NEW).parent.mkdir()
+            shutil.copyfile(target, dest / layout.NEW)
+            if case == "index":
+                _git(dest, "add", "--", layout.NEW)
+                (dest / layout.NEW).rename(dest / "saved.json")
+            elif case == "conflict":
+                (dest / layout.OLD).parent.mkdir()
+                (dest / layout.OLD).write_text("{}", encoding="utf-8")
+        root = dest
+    monkeypatch.setattr(layout, "ENABLED", False)
+    before = snapshot(enabled.parent)
+    service = ApprovalProofService(root)
+    with pytest.raises(ApprovalProofError):
+        service.committed_keys()
+    with pytest.raises(ApprovalProofError):
+        service.working_keys()
+    with pytest.raises(ApprovalProofError):
+        service.write_working_keys([ONE])
+    assert snapshot(enabled.parent) == before
+    assert not _registry(root)["canEnroll"]
+    assert not _status(root, "suspended")["approvers"]
+    assert (root / layout.OLD).exists() == (case == "conflict")
+    print("disabled", case, "refused / pre-existing bytes preserved")
+
+
+def test_same_name_reopen_and_missing_source(enabled: Path) -> None:
+    """Only the mechanical Git binding is a fixture. Reopen uses a fresh, stock process."""
+    import subprocess
+    import sys
+
+    from auto_pm.application.core.desk_access import DeskAccessError, DeskCredentialStore
+
+    a = _bound_fixture(enabled, 831)
+    b = _bound_fixture(enabled, 832)
+    slot_a, slot_b = personal.personal_state_root(a), personal.personal_state_root(b)
+    assert slot_a and slot_b and slot_a != slot_b
+    other = snapshot(b), snapshot(slot_b)
+    service = ApprovalProofService(a)
+    assert service.registry_relative_path == layout.NEW
+    assert not (a / layout.NEW).parent.exists()
+    before = snapshot(a), snapshot(slot_a)
+    assert not _status(a, "suspended")["approvers"]
+    with pytest.raises(ApprovalProofError):
+        service.committed_studio_owner()
+    with pytest.raises(DeskAccessError, match="尚无签发账本"):
+        DeskCredentialStore(a).require_issue_ready()
+    assert before == (snapshot(a), snapshot(slot_a))
+    assert service.write_working_keys([ONE]) == a / layout.NEW
+    _commit(a, ".copier-answers.yml")
+    _commit(a, layout.NEW)
+    assert service.committed_studio_owner() == ONE
+    before_a = snapshot(a)
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "auto_pm", "-w", str(enabled),
+         "project", "list", "--search", "SW-2099-831", "--json"],
+        capture_output=True, encoding="utf-8", timeout=45,
+    )
+    assert result.returncode == 0, result.stderr
+    row, = json.loads(result.stdout)
+    assert row["project_id"] == "SW-2099-831" and Path(row["path"]) == a
+    assert row["name"] == "Synthetic"
+    print("fresh CLI project list 0 / same business ID and absolute path")
+    # No inherited feature toggle, approval, or session override. Only reopen the
+    # existing project. A closed build must never enroll a second authority.
+    child = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "-c", _REOPEN, str(a), str(slot_a)],
+        env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
+        capture_output=True, encoding="utf-8", timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert "restored original slot" in child.stdout
+    assert personal.personal_state_root(a) == slot_a
+    assert before_a == snapshot(a)
+    assert service.committed_studio_owner() == ONE
+    assert not (a / layout.OLD).parent.exists() and not (b / layout.OLD).parent.exists()
+    assert not (b / layout.NEW).parent.exists()
+    assert other == (snapshot(b), snapshot(slot_b))
+    print("fresh Qt restore 0 / original LOCAL slot / same-name B + slot unchanged")
+
+
+_REOPEN = """
+import sys
+from pathlib import Path
+from PySide6.QtWidgets import QApplication
+from auto_pm.infrastructure.personal_workspace import personal_state_root
+from auto_pm.ui.boss_qml_window import shutdown_cockpit
+from auto_pm.ui.personal_cockpit import PersonalCockpit
+from auto_pm.ui.studio_enrollment import _registry
+
+a, slot = map(Path, sys.argv[1:])
+app = QApplication([])
+session = PersonalCockpit(a.parent / "unused-demo", lambda: None)
+session.open_folder(a, restore=True)
+app.processEvents()
+try:
+    assert session.workspace == a and personal_state_root(a) == slot
+    assert session.engine.rootObjects()[0].property("currentProjectId") == "LOCAL-" + slot.name[:16].upper()
+    registry = _registry(a)
+    assert not registry["canEnroll"] and not registry["ready"]
+    print("restored original slot")
+finally:
+    assert shutdown_cockpit(session.engine, session.bridge)
+    app.processEvents()
+"""

@@ -10,7 +10,7 @@ from pathlib import Path
 from auto_pm.application.core.local_project_registration import active_local_ids
 from auto_pm.application.core.personal_project import REGISTRY, require_not_deleted_team_registry
 from auto_pm.application.core.studio_state_service import require_owner_session
-from auto_pm.infrastructure import personal_workspace
+from auto_pm.infrastructure import native_registry, personal_workspace
 from auto_pm.infrastructure.control_root_guard import (
     clean_git_environment,
     require_control_root,
@@ -103,13 +103,17 @@ def convert_git_binding(plan: GitConversionPlan) -> Path:
                 raise PersonalWorkspaceError("本地 Git 初始化未完成，请核对 Git 安装后重试。")
             if preview_git_conversion(root) != plan:
                 raise PersonalWorkspaceError("工程或 Git 边界在初始化期间改变，请重新预览。")
-            (Path(staging) / ".git").rename(root / ".git")
+            initial = Path(staging) / ".git"
+            native_registry.stage_initial_layout(root, initial)
+            initial.rename(root / ".git")
     except OSError as error:
         raise PersonalWorkspaceError("本地 Git 尚未确认，请重新预览工程边界后重试。") from error
     try:
         recovery = preview_git_recovery(root)
         if recovery.slot != binding.slot:
             raise PersonalWorkspaceError("初始化后原工程身份改变。")
-        return recover_git_binding(recovery)
+        slot = recover_git_binding(recovery)
     except (OSError, RuntimeError, ValueError) as error:
         raise PersonalWorkspaceError("已初始化本地 Git，尚未确认原绑定。请在工程中心预览恢复原绑定。") from error
+    native_registry.finish_initial_layout(root, slot)
+    return slot

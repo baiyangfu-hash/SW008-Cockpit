@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from auto_pm.application.core.approval_proof_service import (
-    REGISTRY_RELATIVE_PATH,
+    NATIVE_UNENROLLED,
+    UNVERIFIED_SOURCE,
     ApprovalProofError,
     ApprovalProofService,
     ApproverKey,
-    parse_registry,
 )
 from auto_pm.application.core.personal_project import REGISTRY, personal_project_mapping
 from auto_pm.application.core.studio_state_service import _committed_roster
@@ -53,13 +53,13 @@ def _initial_branch(service: ApprovalProofService) -> bool:
 def _index_agrees(service: ApprovalProofService, content: bytes | None, *, committed: bool) -> bool:
     """Read only the exact stage-zero blob. Missing is OK before the first add."""
     try:
-        staged = service._git("ls-files", "--stage", "-z", "--", REGISTRY_RELATIVE_PATH)
+        staged = service._git("ls-files", "--stage", "-z", "--", service.registry_relative_path)
         if staged.returncode or staged.stderr:
             return False
         if not staged.stdout:
             return not committed
         header, _, name = staged.stdout.partition(b"\t")
-        if content is None or name != REGISTRY_RELATIVE_PATH.encode() + b"\0":
+        if content is None or name != service.registry_relative_path.encode() + b"\0":
             return False
         mode, oid, stage = header.split()
         if stage != b"0" or mode not in (b"100644", b"100755"):
@@ -81,6 +81,8 @@ def inspect_registration(
     root = service._root
     if enclosing:
         return Registration("blocked", "上级工作空间管理批准登记，请回原控制根核对。")
+    if problem == UNVERIFIED_SOURCE:
+        return Registration("blocked", UNVERIFIED_SOURCE)
     if keys:
         try:
             owner = service.committed_studio_owner()
@@ -98,8 +100,8 @@ def inspect_registration(
                     active + "。仍按原登记核验，新口令尚未生效。" + _INDEX_WARNING,
                     "index",
                 )
-            if raw is not None and parse_registry(raw.decode("utf-8")) == keys:
-                head = service._git("show", f"HEAD:{REGISTRY_RELATIVE_PATH}")
+            if raw is not None and service._decode(raw.decode("utf-8"), service._origin()) == keys:
+                head = service._git("show", f"HEAD:{service.registry_relative_path}")
                 if (
                     not head.returncode
                     and not head.stderr
@@ -120,7 +122,7 @@ def inspect_registration(
         if head.returncode != 1 or head.stderr or not _initial_branch(service):
             return Registration("damaged", "无法核验原 Git 提交，请核对原登记，勿覆盖。")
     else:
-        listed = service._git("ls-tree", "--name-only", "HEAD", "--", REGISTRY_RELATIVE_PATH)
+        listed = service._git("ls-tree", "--name-only", "HEAD", "--", service.registry_relative_path)
         if listed.returncode or listed.stderr or listed.stdout.strip():
             return Registration(
                 "damaged", "已提交登记损坏或不可读，请按原治理流程核对，勿覆盖登记。"
@@ -132,7 +134,7 @@ def inspect_registration(
         if shallow.returncode or shallow.stderr or shallow.stdout.strip() != b"false":
             return unknown
         history = service._git(
-            "rev-list", "-n", "1", "--all", "--reflog", "--", REGISTRY_RELATIVE_PATH
+            "rev-list", "-n", "1", "--all", "--reflog", "--", service.registry_relative_path
         )
     except _READ_ERRORS:
         return unknown
@@ -150,7 +152,7 @@ def inspect_registration(
             if not _index_agrees(service, raw, committed=False):
                 return Registration("blocked", _INDEX_WARNING, "index")
             content = raw.decode("utf-8")
-            working = parse_registry(content)
+            working = service._decode(content, service._origin())
             data = json.loads(content)
         except (ApprovalProofError, ValueError, OSError):
             return Registration("damaged", "工作区登记损坏或不可读，请核对原登记，勿覆盖。")
@@ -166,7 +168,7 @@ def inspect_registration(
         )
     if not _index_agrees(service, None, committed=False):
         return Registration("blocked", _INDEX_WARNING, "index")
-    if problem:
+    if problem and (problem != NATIVE_UNENROLLED or not service._origin()):
         return Registration("blocked", "无法核实原登记或暂存区，请按原治理流程核对。")
     return Registration("first", "尚未登记本人口令。首次登记只写工作区文件，提交后才生效。")
 
@@ -192,7 +194,7 @@ def _scope(root: Path) -> str:
 
 def _missing_history(service: ApprovalProofService) -> str:
     # A path in another ref, a deletion or an invalid blob is not proof of a valid past policy.
-    path = REGISTRY_RELATIVE_PATH
+    path = service.registry_relative_path
     previous = service._git(
         "log",
         "--no-show-signature",
@@ -210,7 +212,7 @@ def _missing_history(service: ApprovalProofService) -> str:
     if not previous.returncode and not previous.stderr and previous.stdout.strip():
         content = service._git("show", previous.stdout.decode("ascii").strip() + ":" + path)
         if not content.returncode and not content.stderr:
-            parse_registry(content.stdout.decode("utf-8"))
+            service._decode(content.stdout.decode("utf-8"), service._origin())
             return "原批准登记曾有效提交，当前 HEAD 缺失。请本人核对原提交，勿覆盖。"
     return "历史中有批准登记，当前 HEAD 缺失，原有效性待核。请本人核对原提交，勿覆盖。"
 
@@ -226,6 +228,8 @@ def _explain(service: ApprovalProofService, item: Registration) -> str:
     if item.kind in ("first", "pending"):
         if item.kind == "pending":
             return "工作区有未提交的批准登记，本地历史未见生效记录。请本人在原控制根核对 approvers.json 和暂存区，勿覆盖。"
+        if service._origin():
+            return "个人工程尚未登记。请本人在原控制根完成首次登记并提交，提交前审批暂停。"
         return "本地未见生效的批准登记，主办领单仍须核验负责人和凭据。"
     # Only fixed messages are shared. Never expose names, key IDs, verifiers or raw Git errors.
     return item.message

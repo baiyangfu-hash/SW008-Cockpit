@@ -6,7 +6,7 @@ reference was accepted.  A terminal check (``pm sign-risk``) does not close that
 terminal and clear its own environment markers.  What an agent does not have is a secret only the user knows.
 
 - The user sets an approval PIN once (``pm approver-pin init``, in their own terminal).  Only a salted scrypt verifier is
-  written, to ``SYS-2026-001_WorkspaceGovernance/approvers.json``.
+  written to the one registry selected for the original control root.
 - The verifier counts only once it is **committed**: it is always read from Git ``HEAD`` of the control root, never from
   the working tree.  An agent that edits or replaces the file changes nothing until a commit, and that commit is a visible
   change of the approver key (audit item).
@@ -33,10 +33,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from auto_pm.contracts.planning_workflow import HumanProofReadiness
+from auto_pm.infrastructure import native_registry
 from auto_pm.infrastructure.git_timeout import run_git_bounded
 
-REGISTRY_RELATIVE_PATH = "SYS-2026-001_WorkspaceGovernance/approvers.json"
+REGISTRY_RELATIVE_PATH = native_registry.OLD
 SCHEMA_VERSION = "approvers.v1"
+NATIVE_UNENROLLED = "个人工程当前没有已提交登记，审批暂停。请本人先核对原控制根及登记历史。"
+UNVERIFIED_SOURCE = (
+    "登记来源待核。若来源冲突、当前构建不支持该布局、历史不完整或无法核验，请本人核对原控制根及原登记，勿覆盖。"
+)
 MIN_PIN_LENGTH = 10
 MAX_FAILURES = 5
 LOCKOUT = timedelta(minutes=15)
@@ -166,9 +171,63 @@ class ApprovalProofService:
     def __init__(self, workspace_root: str | Path) -> None:
         self._root = Path(workspace_root).resolve()
 
+    def _origin(self) -> str | None:
+        try:
+            return native_registry.origin(self._root, self._git)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ApprovalProofError(UNVERIFIED_SOURCE) from error
+
+    @property
+    def registry_relative_path(self) -> str:
+        return native_registry.NEW if self._origin() else REGISTRY_RELATIVE_PATH
+
     @property
     def registry_path(self) -> Path:
-        return self._root / REGISTRY_RELATIVE_PATH
+        return self._root / self.registry_relative_path
+
+    @staticmethod
+    def _decode(content: str, origin: str | None) -> list[ApproverKey]:
+        if origin is None:
+            return parse_registry(content)
+        try:
+            record = json.loads(content)
+            if (
+                not isinstance(record, dict)
+                or record.get("schema_version") != "approvers.personal.v1"
+                or record.get("origin") != origin
+                or record.keys() - {"schema_version", "approvers", "origin", "studio_owner_key_id"}
+            ):
+                raise ValueError("origin")
+            record["schema_version"] = SCHEMA_VERSION
+            keys = parse_registry(json.dumps(record))
+            if (
+                record["approvers"] != [key.to_json() for key in keys]
+                or any(len(key.salt) != 32 or len(key.verifier) != 64 for key in keys)
+            ):
+                raise ValueError("incomplete")
+            return keys
+        except (ValueError, ApprovalProofError) as error:
+            raise ApprovalProofError("新建个人工程的登记不完整或不属于原工程。") from error
+
+    def _native_head(self, origin: str) -> tuple[str, list[ApproverKey]]:
+        def read(*args: str) -> bytes:
+            result = self._git("--no-lazy-fetch", "--no-replace-objects", *args)
+            if args[0] == "rev-parse" and result.returncode == 1 and not result.stderr:
+                raise ApprovalProofError(NATIVE_UNENROLLED)
+            if result.returncode or result.stderr:
+                raise ApprovalProofError("新建个人工程的原提交无法核验，审批暂停。")
+            return result.stdout
+
+        head = read("rev-parse", "--verify", "-q", "HEAD^{commit}").decode("ascii").strip()
+        path = native_registry.NEW
+        blob = read("rev-parse", "--verify", "-q", f"{head}:{path}").decode("ascii").strip()
+        if read("ls-tree", "-z", head, "--", path) != f"100644 blob {blob}\t{path}\0".encode():
+            raise ApprovalProofError("新建个人工程登记文件类型无法核验。")
+        content = read("cat-file", "blob", blob).decode("utf-8")
+        keys = self._decode(content, origin)
+        if self._origin() != origin or read("rev-parse", "--verify", "HEAD^{commit}") != (head + "\n").encode():
+            raise ApprovalProofError("读取期间工程或批准登记发生变化。")
+        return content, keys
 
     def committed_keys(self) -> list[ApproverKey] | None:
         """The verifiers in Git HEAD, or None only when the PIN was provably never set up (the old format check).
@@ -191,9 +250,14 @@ class ApprovalProofService:
         if not keys:
             raise ApprovalProofError("尚未登记本人口令；可保留私人草稿。受管营业须先在原控制根登记并提交批准口令。")
         try:
-            shown = self._git("show", f"HEAD:{REGISTRY_RELATIVE_PATH}")
-            content = shown.stdout.decode("utf-8")
-            if shown.returncode or parse_registry(content) != keys:
+            origin = self._origin()
+            if origin:
+                content, confirmed = self._native_head(origin)
+            else:
+                shown = self._git("show", f"HEAD:{REGISTRY_RELATIVE_PATH}")
+                content = shown.stdout.decode("utf-8")
+                confirmed = parse_registry(content) if not shown.returncode else []
+            if confirmed != keys:
                 raise ApprovalProofError("已提交的工作室负责人登记在核验期间变化。")
             registry = json.loads(content)
             if "studio_owner_key_id" not in registry and len(keys) == 1:
@@ -230,6 +294,14 @@ class ApprovalProofService:
         return keys, problem, False
 
     def _local_committed_state(self) -> tuple[list[ApproverKey] | None, str]:
+        try:
+            origin = self._origin()
+            if origin:
+                return self._native_head(origin)[1], ""
+        except ApprovalProofError as error:
+            return None, str(error)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None, "无法核验已提交的个人工程登记。"
         if not (self._root / ".git").exists():
             # Not inside any PIN-enforcing Git working tree (a scratch workspace): there is no committed file to read.
             return None, ""
@@ -241,14 +313,14 @@ class ApprovalProofService:
             head = self._git("rev-parse", "--verify", "-q", "HEAD^{commit}")
             if head.returncode != 0:
                 refs = self._git("for-each-ref", "--count=1")
-                if refs.returncode == 0 and not refs.stdout.strip() and not self.registry_path.exists():
+                if refs.returncode == 0 and not refs.stdout.strip() and not (self._root / REGISTRY_RELATIVE_PATH).exists():
                     return None, ""  # a brand-new repository with no commit yet
                 return None, refuse + "HEAD 不指向任何提交"
             listed = self._git("ls-tree", "--name-only", "HEAD", "--", REGISTRY_RELATIVE_PATH)
             if listed.returncode != 0:
                 return None, refuse + "git ls-tree 出错"
             if not listed.stdout.strip():
-                if self.registry_path.exists():
+                if (self._root / REGISTRY_RELATIVE_PATH).exists():
                     return None, (
                         f"批准人登记文件 {REGISTRY_RELATIVE_PATH} 还没提交（或已被移出 HEAD）；"
                         "请先提交它，提交前所有批准一律拒绝"
@@ -325,21 +397,41 @@ class ApprovalProofService:
     def working_keys(self) -> list[ApproverKey]:
         """The verifiers in the working tree file (what ``init`` edits before the user commits it)."""
 
-        if not self.registry_path.is_file():
+        origin = self._origin()
+        path = self._root / (native_registry.NEW if origin else REGISTRY_RELATIVE_PATH)
+        if not path.is_file():
             return []
-        return parse_registry(self.registry_path.read_text(encoding="utf-8"))
+        return self._decode(path.read_text(encoding="utf-8"), origin)
 
     def write_working_keys(self, keys: list[ApproverKey]) -> Path:
-        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        origin = self._origin()
+        path = self._root / (native_registry.NEW if origin else REGISTRY_RELATIVE_PATH)
         content = registry_text(keys)
-        if self.registry_path.is_file():
-            previous = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        if path.is_file():
+            previous = json.loads(path.read_text(encoding="utf-8"))
             if "studio_owner_key_id" in previous:
                 payload = json.loads(content)
                 payload["studio_owner_key_id"] = previous["studio_owner_key_id"]
                 content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-        self.registry_path.write_text(content, encoding="utf-8", newline="\n")
-        return self.registry_path
+        if origin:
+            from auto_pm.application.core.approval_registry_diagnostics import inspect_registration
+
+            state = inspect_registration(self, *self._read_policy())
+            if state.kind not in ("first", "ready"):
+                raise ApprovalProofError("请先由本人核对原登记及暂存区，勿覆盖。")
+            payload = json.loads(content)
+            payload.update(schema_version="approvers.personal.v1", origin=origin)
+            content = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+            self._decode(content, origin)
+            if self._origin() != origin:
+                raise ApprovalProofError("个人工程身份在登记期间变化。")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if origin and state.kind == "first":
+            with path.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(content)
+        else:
+            path.write_text(content, encoding="utf-8", newline="\n")
+        return path
 
     # ------------------------------------------------------------------ verification
     def attest(self, pin: str, *, purpose: str, subject: str, now: datetime | None = None) -> ApprovalProof:
