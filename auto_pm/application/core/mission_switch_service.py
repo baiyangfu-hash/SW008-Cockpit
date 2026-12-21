@@ -338,8 +338,20 @@ class MissionSwitchService:
             return self._switch(project_id, to_mission_id, reason, summary, as_owner, approval_evidence_ref, lease_seconds,
                                 holder_pid, approval_pin, expected_target_version, expected_active)
 
-    def _switch(self, project_id, to_mission_id, reason, summary, as_owner, approval_evidence_ref, lease_seconds,
-                holder_pid, approval_pin, expected_target_version, expected_active):
+    def _switch(
+        self,
+        project_id: str,
+        to_mission_id: str | None,
+        reason: str,
+        summary: str,
+        as_owner: str,
+        approval_evidence_ref: str,
+        lease_seconds: int,
+        holder_pid: int | None,
+        approval_pin: str,
+        expected_target_version: int | None,
+        expected_active: tuple[str, int] | None,
+    ) -> SwitchOutcome:
         board = self.board(project_id)
         latest_parked = board.parked[0].mission.mission_id if board.parked else ""
         if not to_mission_id:
