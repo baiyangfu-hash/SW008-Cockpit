@@ -476,3 +476,72 @@ def test_reopen(monkeypatch, plain_synthetic_path):
         assert shutdown_cockpit(session.engine, session.bridge)
         app.processEvents()
 """
+
+
+@pytest.mark.parametrize("case", ["native", "legacy", "missing"])
+def test_enrollment_commit_hint(enabled: Path, case: str) -> None:
+    """Only display the inspected target. No owner action, credential or approval."""
+    from PySide6.QtCore import QMetaObject, QObject
+    from PySide6.QtWidgets import QApplication
+
+    from auto_pm.application.core.studio_state_service import attach_window, pause_on_close
+    from auto_pm.infrastructure.studio_window import StudioWindowSession
+    from auto_pm.ui.boss_qml_window import shutdown_cockpit
+    from auto_pm.ui.personal_cockpit import PersonalCockpit
+
+    if case == "legacy":
+        root = enabled
+        _git(root, "init", "-q")
+        personal.register_personal_workspace(root)
+        expected, other = layout.OLD, layout.NEW
+    else:
+        root = _bound_fixture(enabled, 843)
+        _commit(root, ".copier-answers.yml")
+        expected, other = layout.NEW, layout.OLD
+    policy = ApprovalProofService(root)
+    assert _registry(root)["commitTarget"] == expected
+    assert policy.write_working_keys([ONE]) == root / expected
+    token = StudioWindowSession(personal.runtime_data_root(root))
+    try:
+        attach_window(root, token.token)
+        pause_on_close(root, token.token)
+    finally:
+        token.close()
+    app = QApplication.instance() or QApplication([])
+    session = PersonalCockpit(root.parent / "unused-demo", lambda: None)
+    session.open_folder(root, restore=True)
+    assert session.engine is not None and session.bridge is not None
+    try:
+        app.processEvents()
+        session.bridge.stopSnapshotRefresh()
+        window, = session.engine.rootObjects()
+        dialog = window.findChild(QObject, "studioEnrollmentDialog")
+        assert dialog is not None
+        assert QMetaObject.invokeMethod(dialog, "refresh")
+        assert QMetaObject.invokeMethod(dialog, "open")
+        app.processEvents()
+        button = window.findChild(QObject, "studioEnrollmentInstructions")
+        assert button is not None
+        assert button.property("visible") and button.property("enabled")
+        if case == "missing":
+            # Synthetic pending file is incomplete when the user requests instructions.
+            pending = root / expected
+            data = json.loads(pending.read_bytes())
+            del data["origin"]
+            pending.write_text(json.dumps(data), encoding="utf-8")
+        before = snapshot(root)
+        assert QMetaObject.invokeMethod(button, "clicked")
+        app.processEvents()
+        hint = window.findChild(QObject, "studioEnrollmentCommitHint")
+        assert hint is not None
+        text = hint.property("text")
+        assert hint.property("visible") and other not in text
+        if case == "missing":
+            assert expected not in text and "暂停提交" in text and "重新检查" in text
+        else:
+            assert expected in text and "key ID" in text
+        assert snapshot(root) == before and not (root / other).exists()
+        print(case, text)
+    finally:
+        assert shutdown_cockpit(session.engine, session.bridge)
+        app.processEvents()

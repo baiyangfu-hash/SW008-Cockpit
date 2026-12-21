@@ -25,6 +25,7 @@ class Registration(NamedTuple):
     kind: str
     message: str
     detail: str = ""
+    commit_target: str = ""  # Display only, taken from the inspected path.
 
 
 _INDEX_WARNING = "暂存登记与工作区不一致或无法核验，请先核对将提交的负责人和编号。"
@@ -164,13 +165,17 @@ def inspect_registration(
                 "ambiguous", "登记尚未提交，须先核对负责人归属和 studio_owner_key_id。"
             )
         return Registration(
-            "pending", f"待本人提交 · {working[0].approver} · key ID {working[0].key_id}"
+            "pending", f"待本人提交 · {working[0].approver} · key ID {working[0].key_id}",
+            commit_target=path.relative_to(root).as_posix(),
         )
     if not _index_agrees(service, None, committed=False):
         return Registration("blocked", _INDEX_WARNING, "index")
     if problem and (problem != NATIVE_UNENROLLED or not service._origin()):
         return Registration("blocked", "无法核实原登记或暂存区，请按原治理流程核对。")
-    return Registration("first", "尚未登记本人口令。首次登记只写工作区文件，提交后才生效。")
+    return Registration(
+        "first", "尚未登记本人口令。首次登记只写工作区文件，提交后才生效。",
+        commit_target=path.relative_to(root).as_posix(),
+    )
 
 
 _READ_ERRORS = (OSError, RuntimeError, ValueError, subprocess.SubprocessError)
