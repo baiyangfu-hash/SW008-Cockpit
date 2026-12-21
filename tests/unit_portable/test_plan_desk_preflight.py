@@ -16,6 +16,7 @@ from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.agent_onboard_service import AgentOnboardService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
+from auto_pm.contracts.continuity import RunState, WorkState
 from auto_pm.contracts.mission import MissionState
 from auto_pm.contracts.pm_cockpit import PmCockpitSnapshot
 from auto_pm.infrastructure.continuity_store import ContinuityStore
@@ -61,14 +62,14 @@ def test_preview_before_ledger(isolated_env: Path, case: str) -> None:
     print("plan", case, "no ledger, project and vault unchanged")
 
 
-@pytest.mark.parametrize("stack", ["unknown", "python"])
-def test_first_claim_board(isolated_env: Path, stack: str) -> None:
+@pytest.mark.parametrize("stack", ["unknown", "python", "plc"])
+def test_first_claim_board(isolated_env: Path, stack: str, monkeypatch: pytest.MonkeyPatch) -> None:
     root = isolated_env / "team"
     _init_registered_project(root, pid=PID, pin=PIN, stack=stack)
     vault = _bind_synthetic_spec_vault(isolated_env)
     store = ContinuityStore(root)
     store.initialize("2026-01-01T00:00:00Z", "fixture")
-    path = f"{PID}/note.txt" if stack == "unknown" else f"{PID}/app.py"
+    path = f"{PID}/app.py" if stack == "python" else f"{PID}/note.txt"
     submitted = json.loads(plan(root, path))
     dashboard = PmCockpitService(root)
 
@@ -87,7 +88,7 @@ def test_first_claim_board(isolated_env: Path, stack: str) -> None:
     row: Any = SimpleNamespace(
         mission_id="SYNTHETIC-VIEW", subject_project_id=PID, title="Sample", root_work_id="",
         state=MissionState.AWAITING_APPROVAL,
-        authority=SimpleNamespace(routing=SimpleNamespace(allowed_providers=("codex",))),
+        authority=SimpleNamespace(decision_id="", change_id="", routing=SimpleNamespace(allowed_providers=("codex",))),
     )
     waiting = dashboard._project_workstation(row, facts)[0]
     row.state = MissionState.ACTIVE
@@ -102,6 +103,8 @@ def test_first_claim_board(isolated_env: Path, stack: str) -> None:
         assert "暂不能领单" in waiting and "暂不能领单" in active.next_user_action
     first = desk._first_claim_guidance(role, active=True)
     queued = desk._first_claim_guidance(role, active=False)
+    projected = replace(facts, missions=(row,))
+    monkeypatch.setattr(dashboard, "_facts", lambda project_id: projected)
     if stack == "unknown":
         assert first["next_action"] == queued["next_action"] == "REVIEW_EXECUTION_STACK"
         assert first["reason"] == waiting
@@ -111,9 +114,11 @@ def test_first_claim_board(isolated_env: Path, stack: str) -> None:
     else:
         assert waiting == "待领单"
         assert first["next_action"] == "CLAIM" and queued["next_action"] == "AWAIT_OWNER_FOCUS"
-        assert role["role_id"] == "fullstack-engineer"
+        assert role["role_id"] == ("fullstack-engineer" if stack == "python" else "plc-electrical-engineer")
         assert not pending.pending_cards[0].claim_notice
         assert active.next_user_action == "等待 codex 领取"
+        assert dashboard.evidence(PID).resume.state == "MONITORING"
+    assert before == (_snapshot_tree(root), _snapshot_tree(vault))
 
 
 @pytest.mark.parametrize("station", ["first", "ready", "running"])
@@ -164,6 +169,43 @@ def test_onboard_unknown_first_claim(isolated_env: Path, monkeypatch: pytest.Mon
     for text in (human, report, json.dumps(raw, ensure_ascii=False)):
         assert "技术栈" in text and "暂不能领单" in text and REQ in text
         assert "待领单" not in text and "CLAIM_ORDER" not in text
+
+    # Project the same selected order into the card and drawer, without persisting an approval.
+    (row,) = raw["resume_pointers"]["missions"]
+    mission: Any = SimpleNamespace(
+        mission_id=row["mission_id"], subject_project_id=PID, title="Sample", root_work_id="",
+        state=MissionState.ACTIVE, authority=SimpleNamespace(
+            decision_id="", change_id=row["change_id"], routing=SimpleNamespace(allowed_providers=("codex",)),
+        ),
+    )
+    dashboard = PmCockpitService(root)
+    facts = replace(dashboard._facts(PID), missions=(mission,))
+    monkeypatch.setattr(dashboard, "_snapshot_facts", lambda project_id: facts)
+    monkeypatch.setattr(dashboard, "_facts", lambda project_id: facts)
+    (card,) = dashboard.snapshot().projects
+    detail = dashboard.evidence(PID)
+    assert before == _snapshot_tree(root)
+    assert detail.focus.mission_id == card.mission_id == row["mission_id"] == "MIS-SYN"
+    print("same order", card.mission_id, card.next_user_action, detail.resume.state, detail.resume.reason)
+    assert card.next_user_action == row["workstation_status"] == detail.resume.reason
+    assert detail.resume.state == "NEEDS_REVIEW" and detail.resume.user_action == "NONE"
+
+    # Existing intent or Run must retain its own guidance even on this unknown stack.
+    with monkeypatch.context() as patch:
+        patch.setattr(dashboard._store, "get_execution_intent", lambda key: object())
+        assert dashboard.evidence(PID).resume.state == "MONITORING"
+    work: Any = SimpleNamespace(work_id="WORK-SYN", title="Sample", state=WorkState.IN_PROGRESS, owner="synthetic")
+    mission.root_work_id = work.work_id
+    for state, reason in ((RunState.READY, "尚无启动确认。"), (RunState.RUNNING, "执行已启动")):
+        run: Any = SimpleNamespace(run_id="RUN-SYN", state=state)
+        facts = replace(
+            facts, works=(work,), runs_by_work={work.work_id: (run,)},
+            started_run_ids=frozenset({run.run_id}) if state is RunState.RUNNING else frozenset(),
+        )
+        detail = dashboard.evidence(PID)
+        assert detail.focus.run_id == run.run_id
+        assert detail.resume.state == "MONITORING" and detail.resume.reason.startswith(reason)
+    assert before == _snapshot_tree(root)
 
 
 @pytest.mark.parametrize(("stack", "business", "role"), [
