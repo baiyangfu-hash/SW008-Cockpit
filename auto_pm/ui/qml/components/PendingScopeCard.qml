@@ -84,6 +84,16 @@ Rectangle {
         }
 
         Text {
+            objectName: "scopeClaimNotice"
+            visible: !!card && !!card.claim_notice
+            text: visible ? card.claim_notice : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+            color: Theme.textPrimary
+            Layout.fillWidth: true
+        }
+
+        Text {
             objectName: "scopePrerequisites"
             visible: !!card && !!(card.prerequisite_work_ids || []).length
             text: visible ? "领取前须完成　" + card.prerequisite_work_ids.join("、") : ""

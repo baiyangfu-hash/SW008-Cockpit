@@ -639,7 +639,7 @@ ApplicationWindow {
                 visible: proofDialog.action === "focus" && !!proofDialog.focusChoice
                 text: !visible ? "" : (proofDialog.focusChoice.priorTitle
                     ? "放下「" + proofDialog.focusChoice.priorTitle + "」，转办「" + proofDialog.focusChoice.targetTitle + "」。"
-                    : "选定「" + proofDialog.focusChoice.targetTitle + "」，等待授权的主办领取。")
+                    : "选定「" + proofDialog.focusChoice.targetTitle + "」为当前任务。选定后请在看板核对领单条件。")
                 textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
@@ -831,7 +831,7 @@ ApplicationWindow {
         function onScopeApprovalFinished(requestId, success, message) {
             if (!success)
                 cockpitView.setApproveBusy(requestId, false)
-            root.statusMessage = message || (success ? "范围已批准，等待领取。" : "范围未能批准。")
+            root.statusMessage = message || (success ? "范围已批准，请在看板核对领单条件。" : "范围未能批准。")
             if (success)
                 root.clearActionAlert("approve:" + requestId)
             else
