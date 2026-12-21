@@ -24,6 +24,10 @@ from auto_pm.ui.studio_enrollment import _registry
 
 @pytest.fixture
 def lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plain_synthetic_path: None) -> Path:
+    return _prepare_lab(tmp_path, monkeypatch)
+
+
+def _prepare_lab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Existing fixture for synthetic paths only. Do not alter identity/session markers.
     profile = tmp_path / "profile"
     profile.mkdir()
@@ -412,11 +416,30 @@ def test_incomplete_birth_keeps_original_slot(enabled: Path, stage: str) -> None
     print(stage, "refused / project + personal records unchanged")
 
 
-def test_enabled_reopen_fresh_process(enabled: Path) -> None:
+def _require_plain_parent(directory: Path) -> None:
+    # Inspect both the actual spelling and the resolved path without any mount masking.
+    try:
+        for start in {directory.absolute(), directory.resolve(strict=True)}:
+            for parent in (start, *start.parents):
+                try:
+                    (parent / ".git").lstat()
+                except FileNotFoundError:
+                    continue
+                pytest.fail("Fresh reopen requires a temporary directory without a Git boundary")
+    except OSError as exc:
+        pytest.fail(f"Cannot verify fresh reopen directory ancestry: {type(exc).__name__}")
+
+
+def test_enabled_reopen_fresh_process(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Fresh interpreter, same original A. Only the offline test build selects the new layout."""
     import subprocess
     import sys
 
+    # Do not request the plain_synthetic_path fixture in either interpreter.
+    _require_plain_parent(tmp_path)
+    enabled = _prepare_lab(tmp_path, monkeypatch)
+    _require_plain_parent(enabled)
+    monkeypatch.setattr(layout, "ENABLED", True)
     a = _bound_fixture(enabled, 842)
     slot = personal.personal_state_root(a)
     assert slot is not None
@@ -445,8 +468,7 @@ _ENABLED_REOPEN = """
 from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
-from test_agent_onboard import plain_synthetic_path
-from test_native_registry import ONE, _status
+from test_native_registry import ONE, _require_plain_parent, _status
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.infrastructure import native_registry, personal_workspace
 from auto_pm.ui.boss_qml_window import shutdown_cockpit
@@ -454,9 +476,10 @@ from auto_pm.ui.personal_cockpit import PersonalCockpit
 from auto_pm.ui.studio_enrollment import _registry
 
 
-def test_reopen(monkeypatch, plain_synthetic_path):
-    monkeypatch.setattr(native_registry, "ENABLED", True)
+def test_reopen(monkeypatch):
     root = Path(__file__).parent / "lab" / "SW-2099-842_Synthetic"
+    _require_plain_parent(root.parent)
+    monkeypatch.setattr(native_registry, "ENABLED", True)
     slot = personal_workspace.personal_state_root(root)
     assert slot is not None and slot.name == "EXPECTED_SLOT"
     app = QApplication([])
