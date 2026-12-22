@@ -458,3 +458,46 @@ def test_versioned_candidate(
             failure
             == {"one_byte": "document", "rewrite": "manifest", "blob": "source_document_blob"}[case]
         )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["ok", "name", "version", "product", "short", "absent", "changed", "duplicate", "wrong_module"],
+)
+def test_installed_product_record(tmp_path: Path, case: str) -> None:
+    """Unit-only file-format checks. No product or project files are rewritten."""
+    import base64
+
+    info = f"auto_pm-{__version__}.dist-info"
+    metadata = f"{info}/METADATA"
+    identity = f"{info}/extra_metadata/product.json"
+    module = "auto_pm/application/core/spec_candidate.py"
+    records = {
+        metadata: f"Name: {'other' if case == 'name' else 'auto-pm'}\nVersion: {__version__}\n".encode(),
+        identity: _json(
+            {
+                "product": "unit" if case == "product" else "SW008-Cockpit",
+                "version": "0" if case == "version" else __version__,
+                "commit": REV[:8] if case == "short" else REV,
+            }
+        ),
+        "auto_pm/__init__.py": b"unit",
+        module: b"test",
+    }
+    lines = [f"{info}/RECORD,,"]
+    for name, raw in records.items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+        lines.append(f"{name},sha256={digest},{len(raw)}")
+    if case == "absent":
+        (tmp_path / identity).unlink()
+    if case == "changed":
+        (tmp_path / identity).write_bytes(records[identity].replace(REV.encode(), b"b" * 40))
+    if case == "wrong_module":
+        (tmp_path / module).write_bytes(b"edit")
+    if case == "duplicate":
+        lines.append(lines[2])
+    (tmp_path / info / "RECORD").write_text("\n".join(lines), encoding="utf-8")
+    assert spec_candidate._installed_commit(tmp_path) == (REV if case == "ok" else "")
