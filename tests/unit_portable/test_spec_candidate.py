@@ -213,3 +213,248 @@ def test_candidate(
         assert check["status"] == ("verified" if case == "explicit" else "unverified")
     if case in {"target", "commit"}:
         assert report["target_status"] == "target_mismatch"
+
+
+def _schema_one(root: Path, case: str, revision: str) -> str:
+    """Test-only wire format. No external spec, identity or approved artifact."""
+    _setup(root, "ok", revision)
+    candidate = root / "v1"
+    rel = "单元夹具/示例/试件.md"
+    doc = candidate / rel
+    doc.parent.mkdir(parents=True)
+    body = (
+        f"---\r\nspec_id: {SPEC}\r\nversion: {VERSION}\r\ndomain: python\r\n"
+        f"canonical_path: {rel}\r\nlifecycle: stable\r\n---\r\nunit item A\r\n"
+    ).encode()
+    if case == "body_path":
+        body = body.replace(rel.encode(), b"elsewhere.md")
+    if case == "lifecycle":
+        body = body.replace(b"stable", b"active")
+    if case == "identifier":
+        body = body.replace(SPEC.encode(), b"UNIT-826")
+    entry: dict[str, Any] = {
+        "canonical_path": rel,
+        "version": VERSION,
+        "domain": "python",
+        "sub_domain": "unit",
+        "type_prefix": "UNIT",
+        "number": "825",
+        "title": "example",
+        "lifecycle": "stable",
+        "tags": ["unit"],
+        "replaces": [],
+        "replaced_by": [],
+    }
+    if case == "version":
+        entry["version"] = "V3.3.0"
+    if case == "domain":
+        entry["domain"] = "plc"
+    if case == "outside":
+        entry["canonical_path"] = "../unit.md"
+    if case == "array":
+        entry["tags"] = "unit"
+    if case == "extra_key":
+        entry["owner"] = "unexpected"
+    registry = _json({"specs": {SPEC: entry}, "last_updated": "2099-01-01", "version": "1.0.0"})
+    if case == "duplicate_key":
+        registry = b'{"specs":{},' + registry[1:]
+    members = {"spec_registry.json": _sha(registry), rel: _sha(body)}
+    if case in {"absolute", "dot", "backslash", "drive", "empty_segment", "parent"}:
+        wrong = {
+            "absolute": "/" + rel,
+            "dot": "./" + rel,
+            "drive": "C:/" + rel,
+            "backslash": rel.replace("/", "\\"),
+            "empty_segment": rel.replace("/", "//"),
+            "parent": "../" + rel,
+        }
+        members[wrong[case]] = members.pop(rel)
+    manifest: dict[str, Any] = {
+        "schema_version": 1,
+        "candidate_only": True,
+        "synthetic_only": False,
+        "approval_status": "not_granted",
+        "bundle_id": _sha(b"test corpus ID"),
+        "domain": "python",
+        "spec_id": SPEC,
+        "version": VERSION,
+        "snapshot_id": "test-only",
+        "members": members,
+        "source_commit": "d" * 40,
+        "source_document_blob": hashlib.sha1(
+            b"blob %d\x00" % len(body) + body, usedforsecurity=False
+        ).hexdigest(),
+        "source_registry_sha256": _sha(b"not the packaged projection"),
+        "target": {"product": "SW008-Cockpit", "version": "v" + __version__, "commit": revision},
+    }
+    if case == "unversioned":
+        del manifest["schema_version"]
+    if case == "bool_schema":
+        manifest["schema_version"] = True
+    if case == "status":
+        manifest["approval_status"] = "unknown"
+    if case == "blob":
+        manifest["source_document_blob"] = "9" * 40
+    if case == "bad_bundle":
+        manifest["bundle_id"] = "invalid"
+    if case == "missing_target":
+        del manifest["target"]
+    if case == "missing_commit":
+        del manifest["target"]["commit"]
+    if case == "wrong_product":
+        manifest["target"]["product"] = "unit"
+    if case == "wrong_commit":
+        manifest["target"]["commit"] = "e" * 40
+    if case == "wrong_version":
+        manifest["target"]["version"] = "v0.0.0"
+    if case == "extra_target":
+        manifest["target"]["other"] = "extra"
+    raw = _json(manifest)
+    pin = _sha(raw)
+    if case in {"one_byte", "rewrite"}:
+        body = body.replace(b"item A", b"item B")
+    if case == "rewrite":
+        members[rel] = _sha(body)
+        raw = _json(manifest)
+    (candidate / "manifest.json").write_bytes(raw)
+    (candidate / "spec_registry.json").write_bytes(registry)
+    if case != "missing_doc":
+        doc.write_bytes(body)
+    if case == "extra_directory":
+        (candidate / "empty").mkdir()
+    if case == "extra_file":
+        (doc.parent / "unexpected").write_text("extra", encoding="utf-8")
+    if case == "collision":
+        (candidate / "MANIFEST.JSON").write_bytes(raw)
+        # On a case-insensitive volume a distinct file cannot be created.
+        if len(list(candidate.iterdir())) == 3:
+            (candidate / "manifest.json.duplicate").write_bytes(raw)
+    if case == "hard_link":
+        (root / "alias.md").hardlink_to(doc)
+    if case == "linked_parent":
+        original = root / "outside"
+        doc.parent.rename(original)
+        doc.parent.symlink_to(original, target_is_directory=True)
+    return pin
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("matching", "passed"),
+        ("one_byte", "digest_mismatch"),
+        ("rewrite", "digest_mismatch"),
+        ("no_pin", "unverified"),
+        ("missing_commit", "unverified"),
+        ("missing_target", "unverified"),
+        ("wrong_version", "target_mismatch"),
+        ("wrong_product", "target_mismatch"),
+        ("wrong_commit", "target_mismatch"),
+        ("unknown_revision", "unverified"),
+        ("blob", "digest_mismatch"),
+        ("version", "version_mismatch"),
+        ("domain", "domain_mismatch"),
+        *(
+            (case, "invalid_structure")
+            for case in (
+                "unversioned",
+                "bool_schema",
+                "status",
+                "extra_key",
+                "duplicate_key",
+                "bad_bundle",
+                "missing_doc",
+                "extra_file",
+                "extra_directory",
+                "absolute",
+                "parent",
+                "dot",
+                "drive",
+                "empty_segment",
+                "backslash",
+                "outside",
+                "body_path",
+                "array",
+                "lifecycle",
+                "identifier",
+                "collision",
+                "extra_target",
+                "hard_link",
+                "changed",
+            )
+        ),
+        *([("linked_parent", "invalid_structure")] if os.name != "nt" else []),
+    ],
+)
+def test_versioned_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, status: str
+) -> None:
+    root = tmp_path.resolve() / "sandbox"
+    for key in ("HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, str(root / "home"))
+    monkeypatch.setattr(Path, "home", lambda: root / "home")
+    monkeypatch.setattr(
+        spec_candidate, "_source_commit", lambda: "" if case == "unknown_revision" else REV
+    )
+    pin = _schema_one(root, case, REV)
+    workspace = root / "workspace"
+    cmd = ["snapshot", PID, "--dry-run", "--candidate-dir", str(root / "v1"), "--json"]
+    if case != "no_pin":
+        cmd += ["--expected-manifest-sha256", pin]
+    if case == "changed":
+        # Simulate a concurrent publisher replacing the manifest after its bytes were read.
+        read = spec_candidate._read
+
+        def changing(directory: Path, name: str, files: dict[str, tuple[int, ...]]) -> bytes:
+            data = read(directory, name, files)
+            if name == "spec_registry.json":
+                (directory / "manifest.json").write_bytes(b"{}")
+            return data
+
+        monkeypatch.setattr(spec_candidate, "_read", changing)
+    before = _snapshot(root)
+    result = CliRunner().invoke(project_group, cmd, obj=AppContext(str(workspace)))
+    after = _snapshot(root)
+    if case == "changed":
+        key = str(Path("v1") / "manifest.json")
+        assert after.pop(key)[1] == b"{}" and before.pop(key)[1] != b"{}"
+    assert before == after
+    assert resolve_spec_vault(workspace).root == root / "bound"
+    assert result.exit_code == (0 if status == "passed" else 1), (result.output, result.exception)
+    assert str(root) not in result.output and "试件.md" not in result.output
+    report = json.loads(result.output)
+    assert report["status"] == status and not report["adoption_allowed"]
+    assert report["dry_run"] and not report["updated"]
+    if case in {
+        "matching",
+        "wrong_product",
+        "wrong_commit",
+        "unknown_revision",
+        "missing_commit",
+        "missing_target",
+    }:
+        assert report["project_status"] == report["content_status"] == "verified"
+        assert report["target_status"] == ("verified" if case == "matching" else status)
+        assert report["approval_status"] == "not_granted"
+        assert report["metadata_status"] == "unverified"
+        assert report["source_evidence"] == {
+            "source_document_blob": "verified",
+            "registry_projection": "verified",
+            "source_commit": "unverified",
+            "source_registry_sha256": "unverified",
+            "bundle_id": "unverified",
+        }
+    if case == "matching":
+        assert report["schema_status"] == "verified"
+        assert report["unavailable_fields"] == [
+            "owner",
+            "last_verified",
+            "source_bundle_sha256",
+            "registry_entry.spec_id",
+        ]
+    if case in {"one_byte", "rewrite", "blob"}:
+        failure = next(c["item"] for c in report["checks"] if c["status"] == status)
+        assert (
+            failure
+            == {"one_byte": "document", "rewrite": "manifest", "blob": "source_document_blob"}[case]
+        )

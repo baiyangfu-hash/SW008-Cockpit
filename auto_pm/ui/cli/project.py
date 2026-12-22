@@ -1159,6 +1159,8 @@ def cmd_snapshot(
             click.echo(json.dumps(report, ensure_ascii=False))
         else:
             click.echo(f"只读预检 {report['status']}，未采用、未修改绑定。")
+            if report.get("schema_version") == 1:
+                click.echo("仅核候选内容与适用性，完整源登记、检索包及责任信息未核验。未批准，禁止采用。")
             for check in report["checks"]:
                 click.echo(f"{check['item']}: {check['status']} {check.get('reason', '')}".rstrip())
         if report["status"] != "passed":

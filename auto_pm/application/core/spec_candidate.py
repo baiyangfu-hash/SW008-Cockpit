@@ -1,4 +1,4 @@
-"""Read-only verification of one externally pinned, flat specification snapshot."""
+"""Read-only verification of one externally pinned specification snapshot."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import json
 import os
 import re
 import stat
+import unicodedata
+from datetime import date
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
@@ -96,37 +98,84 @@ def _object(data: bytes) -> dict[str, Any]:
 
 def _stamp(info: os.stat_result) -> tuple[int, ...]:
     # Reading the bytes can update atime. Compare identity, length and modification instead.
-    return info.st_dev, info.st_ino, info.st_nlink, info.st_size, info.st_mtime_ns
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+        info.st_mode,
+    )
 
 
-def _inventory(root: Path) -> dict[str, tuple[int, ...]]:
-    # Enumerate actual direct children. Never join a path supplied by the manifest.
+def _directory(root: Path) -> None:
     if ".." in root.parts:
         raise ValueError
     for parent in (*reversed(root.parents), root):
         info = parent.lstat()
-        if not stat.S_ISDIR(info.st_mode) or (
-            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-        ):
+        if not stat.S_ISDIR(info.st_mode) or is_link_like(parent):
             raise ValueError
-    files = {p.name: p.lstat() for p in root.iterdir()}
+
+
+def _ordinary(path: Path) -> tuple[int, ...]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or is_link_like(path):
+        raise ValueError
+    return _stamp(info)
+
+
+def _inventory(root: Path) -> tuple[dict[str, tuple[int, ...]], dict[str, tuple[int, ...]]]:
+    """Follow only the one observed chain of directories leading to the one document."""
+    _directory(root)
+    files: dict[str, tuple[int, ...]] = {}
+    folders: dict[str, tuple[int, ...]] = {}
+    folder = root
+    while True:
+        current = folder.lstat()
+        if not stat.S_ISDIR(current.st_mode) or is_link_like(folder):
+            raise ValueError
+        folders[folder.relative_to(root).as_posix()] = _stamp(current)
+        names: set[str] = set()
+        child = None
+        limit = 3 if folder == root else 1
+        for path in folder.iterdir():
+            if len(names) == limit:
+                raise ValueError
+            name = path.name
+            key = unicodedata.normalize("NFC", name).casefold()
+            if (
+                key in names
+                or any(ord(c) < 32 or c in '\\:*?"<>|' for c in name)
+                or PureWindowsPath(name).is_reserved()
+                or name.endswith((" ", "."))
+                or is_link_like(path)
+            ):
+                raise ValueError
+            names.add(key)
+            relative = path.relative_to(root).as_posix()
+            if stat.S_ISDIR(path.lstat().st_mode):
+                if child is not None:
+                    raise ValueError
+                child = path
+            else:
+                files[relative] = _ordinary(path)
+        if len(names) != limit:
+            raise ValueError
+        if child is None:
+            break
+        folder = child
     if len(files) != 3 or not {_MANIFEST, _REGISTRY} <= files.keys():
         raise ValueError
-    for name, info in files.items():
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            or any(char in name for char in "\\:")
-            or PureWindowsPath(name).is_reserved()
-            or name.endswith((" ", "."))
-        ):
-            raise ValueError
-    return {name: _stamp(info) for name, info in files.items()}
+    return files, folders
 
 
 def _read(root: Path, name: str, files: dict[str, tuple[int, ...]]) -> bytes:
-    with (root / name).open("rb") as stream:
+    path = root / name
+    _directory(path.parent)
+    if _ordinary(path) != files[name]:
+        raise ValueError
+    with path.open("rb") as stream:
         if _stamp(os.fstat(stream.fileno())) != files[name]:
             raise ValueError
         data = stream.read()
@@ -157,9 +206,80 @@ def _scalar_fields(text: str) -> dict[str, str]:
     return values
 
 
+def _strings(obj: dict[str, Any], keys: set[str]) -> bool:
+    return all(isinstance(obj.get(k), str) and obj[k].strip() for k in keys)
+
+
+def _validate_manifest_v1(manifest: dict[str, Any]) -> None:
+    strings = {
+        "approval_status",
+        "bundle_id",
+        "domain",
+        "snapshot_id",
+        "source_commit",
+        "source_document_blob",
+        "source_registry_sha256",
+        "spec_id",
+        "version",
+    }
+    # Missing target evidence is reported separately. It can never pass _target.
+    target = manifest.get("target")
+    if (
+        type(manifest["schema_version"]) is not int
+        or manifest["schema_version"] != 1
+        or set(manifest) - {"target"}
+        != strings | {"schema_version", "candidate_only", "synthetic_only", "members"}
+        or not _strings(manifest, strings)
+        or manifest["candidate_only"] is not True
+        or manifest["synthetic_only"] is not False
+        or manifest["approval_status"] != "not_granted"
+        or not all(_SHA.fullmatch(manifest[k]) for k in ("bundle_id", "source_registry_sha256"))
+        or not all(
+            re.fullmatch("[0-9a-f]{40}", manifest[k])
+            for k in ("source_commit", "source_document_blob")
+        )
+        or (isinstance(target, dict) and target.keys() - {"product", "version", "commit"})
+    ):
+        raise ValueError
+
+
+def _validate_projection(
+    registry: dict[str, Any], entry: dict[str, Any], metadata: dict[str, str], sid: str
+) -> None:
+    strings = {
+        "canonical_path",
+        "domain",
+        "lifecycle",
+        "number",
+        "sub_domain",
+        "title",
+        "type_prefix",
+        "version",
+    }
+    if (
+        not _strings(registry, {"last_updated", "version"})
+        or date.fromisoformat(registry["last_updated"]).isoformat() != registry["last_updated"]
+        or set(entry) != strings | {"tags", "replaces", "replaced_by"}
+        or not _strings(entry, strings)
+        or not re.fullmatch("[0-9]+", entry["number"])
+        or not isinstance(entry["tags"], list)
+        or not all(isinstance(t, str) and t.strip() for t in entry["tags"])
+        or entry["replaces"] != []
+        or entry["replaced_by"] != []
+        or metadata.get("spec_id") != sid
+        or any(metadata.get(k) != entry[k] for k in ("canonical_path", "lifecycle"))
+        or not metadata.get("domain")
+        or not metadata.get("version")
+        or any(metadata[k] != entry[k] for k in ("number", "type_prefix") if k in metadata)
+    ):
+        raise ValueError
+
+
 def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[str, Any] | None:
-    files = _inventory(root)
-    raw = _read(root, _MANIFEST, files)
+    _directory(root)
+    root_stamp = _stamp(root.lstat())
+    initial = _ordinary(root / _MANIFEST)
+    raw = _read(root, _MANIFEST, {_MANIFEST: initial})
     digest = hashlib.sha256(raw).hexdigest()
     report["manifest_sha256"] = digest
     if not _SHA.fullmatch(expected):
@@ -177,22 +297,29 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
         return None
     report["checks"].append({"item": "manifest", "status": "verified"})
     manifest = _object(raw)
-    members = manifest.get("members")
-    if (
+    versioned = "schema_version" in manifest
+    if versioned:
+        _validate_manifest_v1(manifest)
+        report.update(schema_version=1, candidate_only=True, approval_status="not_granted")
+    elif (
         set(manifest) != _FIELDS
-        or not isinstance(members, dict)
-        or members.keys() != files.keys() - {_MANIFEST}
-        or not all(isinstance(d, str) and _SHA.fullmatch(d) for d in members.values())
-        or not isinstance(manifest["synthetic_only"], bool)
-        or not all(
-            isinstance(manifest[k], str) and manifest[k].strip()
-            for k in _FIELDS - {"members", "synthetic_only", "target"}
-        )
+        or manifest["synthetic_only"] is not True
+        or not _strings(manifest, _FIELDS - {"members", "synthetic_only", "target"})
         or not _SHA.fullmatch(manifest["source_bundle_sha256"])
     ):
         raise ValueError
+    files, folders = _inventory(root)
+    members = manifest.get("members")
+    if (
+        folders["."] != root_stamp
+        or files[_MANIFEST] != initial
+        or not isinstance(members, dict)
+        or members.keys() != files.keys() - {_MANIFEST}
+        or not all(isinstance(d, str) and _SHA.fullmatch(d) for d in members.values())
+    ):
+        raise ValueError
     doc = next(name for name in files if name not in {_MANIFEST, _REGISTRY})
-    if not doc.lower().endswith(".md"):
+    if not doc.lower().endswith(".md") or (not versioned and "/" in doc):
         raise ValueError
     payload = {}
     for name, label in ((_REGISTRY, "registry"), (doc, "document")):
@@ -204,12 +331,12 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
         if not valid:
             report["content_status"] = "digest_mismatch"
         payload[name] = data
-    if files != _inventory(root):
+    if (files, folders) != _inventory(root):
         raise ValueError
     if report["content_status"] == "digest_mismatch":
         return None
     report["content_status"] = "verified"
-    report["target_status"] = _target(manifest["target"])
+    report["target_status"] = _target(manifest.get("target"), versioned=versioned)
     report["synthetic_only"] = manifest["synthetic_only"]
     report["checks"].append({"item": "target", "status": report["target_status"]})
     registry = _object(payload[_REGISTRY])
@@ -226,7 +353,7 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
         not isinstance(entry, dict)
         or entry.get("canonical_path") != doc
         or entry.get("lifecycle") not in ("stable", "active")
-        or not {"number", "owner", "title", "last_verified"} <= entry.keys()
+        or (not versioned and not {"number", "owner", "title", "last_verified"} <= entry.keys())
     ):
         raise ValueError
     metadata = _metadata(payload[doc])
@@ -236,6 +363,9 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
         or entry.get("spec_id", sid) != sid
     ):
         raise ValueError
+    if versioned:
+        _validate_projection(registry, entry, metadata, sid)
+        _record_source_evidence(manifest, payload[doc], report)
     version, domain = manifest["version"], manifest["domain"]
     report["checks"].extend(
         [
@@ -256,10 +386,47 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
             },
         ]
     )
+    if (files, folders) != _inventory(root):
+        report["content_status"] = "unverified"
+        report.pop("source_evidence", None)
+        raise ValueError
     return manifest
 
 
-def _target(target: Any) -> str:
+def _record_source_evidence(manifest: dict[str, Any], raw: bytes, report: dict[str, Any]) -> None:
+    target = manifest.get("target")
+    if (
+        isinstance(target, dict)
+        and _strings(target, {"version", "product", "commit"})
+        and re.fullmatch("[0-9a-f]{40}", target["commit"])
+    ):
+        report["schema_status"] = "verified"
+    report["unavailable_fields"] = [
+        "owner",
+        "last_verified",
+        "source_bundle_sha256",
+        "registry_entry.spec_id",
+    ]
+    # Only the projection and the document bytes are present, never the upstream objects.
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+    blob_status = "verified" if blob == manifest["source_document_blob"] else "digest_mismatch"
+    report["source_evidence"] = {
+        "registry_projection": "verified",
+        "source_document_blob": blob_status,
+        "source_registry_sha256": "unverified",
+        "source_commit": "unverified",
+        "bundle_id": "unverified",
+    }
+    report["checks"].append({"item": "source_document_blob", "status": blob_status})
+
+
+def _target(target: Any, *, versioned: bool) -> str:
+    if versioned:
+        if not isinstance(target, dict) or not _strings(target, {"product", "version", "commit"}):
+            return "unverified"
+        if target["product"] != "SW008-Cockpit":
+            return "target_mismatch"
+        target = {"version": target["version"], "commit": target["commit"]}
     if (
         not isinstance(target, dict)
         or set(target) != {"version", "commit"}
@@ -320,6 +487,12 @@ def check_candidate(
         "checks": [],
         "content_status": "unverified",
         "target_status": "unverified",
+        "project_status": "unverified",
+        "approval_status": "unverified",
+        "metadata_status": "unverified",
+        "schema_status": "unverified",
+        "adoption_allowed": False,
+        "verification_scope": "candidate_preflight_only",
         "product_version": f"v{__version__}",
         "status": "unverified",
         "dry_run": True,
@@ -342,6 +515,7 @@ def check_candidate(
     try:
         manifest = _verify_payload(directory.absolute(), expected.lower(), report)
     except (OSError, RuntimeError, ValueError, yaml.YAMLError, OverflowError):
+        report["schema_status"] = "unverified"
         checks.append({"item": "structure", "status": "invalid_structure"})
         manifest = None
     if manifest:
@@ -360,5 +534,6 @@ def check_candidate(
         if not domain:
             check["reason"] = "工程技术栈未明确声明或来源冲突，请核对原工程登记与技术栈。"
         checks.append(check)
+        report["project_status"] = status
     report["status"] = next((c["status"] for c in checks if c["status"] != "verified"), "passed")
     return report
