@@ -501,3 +501,43 @@ def test_installed_product_record(tmp_path: Path, case: str) -> None:
         lines.append(lines[2])
     (tmp_path / info / "RECORD").write_text("\n".join(lines), encoding="utf-8")
     assert spec_candidate._installed_commit(tmp_path) == (REV if case == "ok" else "")
+
+
+@pytest.mark.parametrize("case", ["stable", "other_file", "other_birth", "handle_changed", "path_changed"])
+def test_windows_file_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Model different ctime semantics, never substitute a product commit or grant."""
+    from types import SimpleNamespace
+
+    path = tmp_path / "ordinary.json"
+    path.write_bytes(b"{}")
+    expected = path.lstat()
+    files = {path.name: spec_candidate._ordinary(path)}
+    calls = 0
+
+    def handle_stat(fd: int) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        actual = os.fstat(fd)
+        fields = {k: getattr(actual, k) for k in dir(actual) if k.startswith("st_")}
+        # Windows 3.12 can expose creation time by path and change time by handle.
+        fields["st_birthtime_ns"] = getattr(expected, "st_birthtime_ns", expected.st_ctime_ns)
+        fields["st_ctime_ns"] = expected.st_ctime_ns + 100
+        if case == "other_file":
+            fields["st_ino"] += 1
+        if case == "other_birth":
+            fields["st_birthtime_ns"] += 100
+        if calls == 2:
+            if case == "handle_changed":
+                fields["st_ctime_ns"] += 100
+            if case == "path_changed":
+                os.utime(path, ns=(expected.st_atime_ns, expected.st_mtime_ns - 2_000_000_000))
+        return SimpleNamespace(**fields)
+
+    # Limit the model to this reader. All path checks and file bytes remain real.
+    monkeypatch.setattr(spec_candidate, "os", SimpleNamespace(name="nt", fstat=handle_stat))
+    if case == "stable":
+        assert spec_candidate._read(tmp_path, path.name, files) == b"{}"
+    else:
+        with pytest.raises(ValueError):
+            spec_candidate._read(tmp_path, path.name, files)
+    assert calls == (1 if case in {"other_file", "other_birth"} else 2)
