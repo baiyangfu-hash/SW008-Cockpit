@@ -82,6 +82,16 @@ def require_reopen_case(ids):
             f"Expected exactly one installed protection case: {target}")
 
 
+IDENTITY_MODULE = "test_installed_spec_identity"
+
+
+def require_identity_cases(ids):
+    for case in ("matching", "wrong_commit", "missing_identity"):
+        target = f"{IDENTITY_MODULE}.py::test_snapshot_identity[{case}]"
+        require(sum(Path(node).name == target for node in ids) == 1,
+                f"Expected exactly one installed identity case: {target}")
+
+
 def prepare_protection_git(env):
     sys.path.insert(0, str(SOURCE / "scripts"))
     try:
@@ -182,12 +192,15 @@ def run_group(name, inputs, evidence):
     write(evidence / "binding.json", identity)
     for module in harness["PROTECTION_MODULES"]:
         shutil.copyfile(SOURCE / "tests/unit_portable" / (module + ".py"), suite / (module + ".py"))
+    # Only the installed gate has a disposable venv and an independently frozen binding.
+    shutil.copyfile(Path(__file__).with_name("installed_spec_identity.py"), suite / (IDENTITY_MODULE + ".py"))
     observe(installed, name, inputs, evidence, suite, environment, git, git_probe, started)
     if name == "freeze":
         ids = read(evidence / "collection.json")
         modules = {Path(n.split("::", 1)[0]).stem for n in ids}
-        require(modules == set(harness["PROTECTION_MODULES"]), "Required protection module missing")
+        require(modules == {*harness["PROTECTION_MODULES"], IDENTITY_MODULE}, "Required protection module missing")
         require_reopen_case(ids)
+        require_identity_cases(ids)
         write(evidence / "manifest.json", dict(collection=ids, groups=assign(ids)))
 
 

@@ -161,15 +161,20 @@ def _object(data: bytes) -> dict[str, Any]:
     return obj
 
 
-def _stamp(info: os.stat_result) -> tuple[int, ...]:
+def _stamp(info: os.stat_result, *, cross_api: bool = False) -> tuple[int, ...]:
     # Reading the bytes can update atime. Compare identity, length and modification instead.
+    # Windows 3.12 can report creation and change times under the same ctime name.
+    # Use birth time across APIs only. Keep full ctime checks within each API.
+    timestamp = info.st_ctime_ns
+    if cross_api and os.name == "nt":
+        timestamp = getattr(info, "st_birthtime_ns", timestamp)
     return (
         info.st_dev,
         info.st_ino,
         info.st_nlink,
         info.st_size,
         info.st_mtime_ns,
-        info.st_ctime_ns,
+        timestamp,
         info.st_mode,
     )
 
@@ -241,10 +246,14 @@ def _read(root: Path, name: str, files: dict[str, tuple[int, ...]]) -> bytes:
     if _ordinary(path) != files[name]:
         raise ValueError
     with path.open("rb") as stream:
-        if _stamp(os.fstat(stream.fileno())) != files[name]:
+        opened = os.fstat(stream.fileno())
+        current = path.lstat()
+        if _stamp(current) != files[name] or _stamp(opened, cross_api=True) != _stamp(
+            current, cross_api=True
+        ):
             raise ValueError
         data = stream.read()
-        if _stamp(os.fstat(stream.fileno())) != files[name]:
+        if _stamp(os.fstat(stream.fileno())) != _stamp(opened) or _ordinary(path) != files[name]:
             raise ValueError
         return data
 
