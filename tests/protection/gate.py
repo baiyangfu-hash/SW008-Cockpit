@@ -75,6 +75,13 @@ def assign(ids):
     return groups
 
 
+def require_reopen_case(ids):
+    # A module can still collect successfully after losing this particular case.
+    target = "test_native_registry.py::test_enabled_reopen_fresh_process"
+    require(sum(Path(node).name == target for node in ids) == 1,
+            f"Expected exactly one installed protection case: {target}")
+
+
 def prepare_protection_git(env):
     sys.path.insert(0, str(SOURCE / "scripts"))
     try:
@@ -180,6 +187,7 @@ def run_group(name, inputs, evidence):
         ids = read(evidence / "collection.json")
         modules = {Path(n.split("::", 1)[0]).stem for n in ids}
         require(modules == set(harness["PROTECTION_MODULES"]), "Required protection module missing")
+        require_reopen_case(ids)
         write(evidence / "manifest.json", dict(collection=ids, groups=assign(ids)))
 
 

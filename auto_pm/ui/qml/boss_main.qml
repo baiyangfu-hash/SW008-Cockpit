@@ -498,10 +498,13 @@ ApplicationWindow {
             }
             Label {
                 Layout.fillWidth: true
+                objectName: "studioEnrollmentCommitHint"
                 visible: enrollmentDialog.instructions
                 textFormat: Text.PlainText
                 wrapMode: Text.WrapAnywhere
-                text: "请本人核对原控制根的 SYS-2026-001_WorkspaceGovernance/approvers.json 和负责人编号，按原治理流程提交登记文件。提交后核对 key ID，再另行恢复营业。"
+                text: enrollmentDialog.stateInfo.commitTarget
+                    ? qsTr("请本人核对原控制根下的 %1 和负责人编号，确认无误后按原治理流程提交。提交后核对 key ID，再另行恢复营业。").arg(enrollmentDialog.stateInfo.commitTarget)
+                    : "尚未核实待提交的登记文件。请暂停提交，核对原控制根和登记状态后点击「重新检查」。"
             }
         }
         footer: RowLayout {
@@ -515,7 +518,11 @@ ApplicationWindow {
                 objectName: "studioEnrollmentInstructions"
                 visible: ["first", "pending", "changed"].indexOf(enrollmentDialog.stateInfo.kind) >= 0
                 text: "查看提交说明"
-                onClicked: enrollmentDialog.instructions = !enrollmentDialog.instructions
+                onClicked: {
+                    if (!enrollmentDialog.instructions)
+                        enrollmentDialog.stateInfo = pmCockpitBridge.studioEnrollment(enrollmentDialog.project)
+                    enrollmentDialog.instructions = !enrollmentDialog.instructions
+                }
             }
             Button {
                 objectName: "studioEnrollmentRefresh"

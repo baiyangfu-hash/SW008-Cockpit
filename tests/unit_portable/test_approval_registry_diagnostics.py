@@ -19,6 +19,7 @@ from auto_pm.application.core.approval_proof_service import (
     REGISTRY_RELATIVE_PATH,
     ApprovalProofError,
     ApprovalProofService,
+    registry_text,
 )
 from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.pm_cockpit_service import PmCockpitService
@@ -51,13 +52,24 @@ def _scenario(root, pid, case):
     policy = ApprovalProofService(root)
     if case in ("new", "shallow-empty"):
         return pid
+    if case == "shallow-working":
+        # This inert file already exists in the restored sample. A shallow
+        # checkout no longer qualifies for creation or replacement by the product.
+        path = root / REGISTRY_RELATIVE_PATH
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(registry_text([ONE]), encoding="utf-8")
+        before = snapshot(root)
+        with pytest.raises(ApprovalProofError):
+            policy.write_working_keys([TWO])
+        assert snapshot(root) == before
+        return pid
     if case == "parent":
         _git(root.parent, "init", "-q")
         ApprovalProofService(root.parent).write_working_keys([ONE])
         fixture_head(root.parent)
         return pid
     path = policy.write_working_keys([ONE])
-    if case in ("pending", "unreadable-history", "shallow-working", "unknown-depth"):
+    if case in ("pending", "unreadable-history", "unknown-depth"):
         return pid
     if case == "index":
         _git(root, "add", "--", REGISTRY_RELATIVE_PATH)
@@ -108,7 +120,7 @@ def _scenario(root, pid, case):
         ("missing", "suspended", "当前 HEAD 缺失"),
         ("damaged", "suspended", "已提交登记损坏"),
         ("unreadable-history", "suspended", "历史无法核验"),
-        ("shallow-empty", "not_enabled", "历史不完整或无法核验"),
+        ("shallow-empty", "suspended", "历史不完整或无法核验"),
         ("shallow-working", "suspended", "历史不完整或无法核验"),
         ("unknown-depth", "suspended", "历史不完整或无法核验"),
         ("index", "suspended", "暂存登记与工作区不一致"),
@@ -223,7 +235,8 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
         dialog = studio_enrollment._registry(root)
         assert dialog["kind"] == "blocked" and not dialog["canEnroll"] and not dialog["ready"]
         assert dialog["message"] in info and expected in dialog["message"]
-    assert info in invoke("pm", "approver-pin", "status", code=1 if case == "damaged" else 0)
+    unreadable = case in ("damaged", "shallow-empty", "shallow-working", "unknown-depth")
+    assert info in invoke("pm", "approver-pin", "status", code=1 if unreadable else 0)
     for secret in (ONE.salt, ONE.verifier, TWO.salt, TWO.verifier, "synthetic-private-error"):
         assert secret not in report + str(item) + str(data) + str(gui.notices)
     assert evidence() == before
@@ -232,7 +245,7 @@ def test_read_only_diagnosis(tmp_path, project, case, state, expected, monkeypat
 def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_detailed(
     tmp_path, monkeypatch, isolated_profile, plain_synthetic_path
 ):
-    """Background snapshot reads lightweight policy without history/index probes; on-demand views stay detailed."""
+    """Background snapshots add only the mandatory source checks to the lightweight policy."""
     from auto_pm.application.core.daily_triage_service import DailyTriageService
     from auto_pm.ui.qml.bridges.pm_cockpit_bridge import _SnapshotWorker
 
@@ -260,12 +273,14 @@ def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_
     assert worker.done and worker.result is not None and not worker.error
     gui = worker.result
     assert not any("审批暂不可用" in notice for notice in gui.notices)
-    # Lightweight readiness only checks toplevel + HEAD^{commit} + for-each-ref (3 calls),
-    # never detailed history/index probes (symbolic-ref, --is-shallow-repository, ls-files, etc.).
-    assert len(seen_git) == 3, seen_git
+    # Three source checks must precede the original three lightweight probes.
+    assert len(seen_git) == 6, seen_git
+    assert [args[3] for args in seen_git[:3]] == ["rev-parse", "ls-files", "rev-list"]
+    for args in seen_git[1:3]:
+        assert args[-1] == ":(icase,literal).auto-pm-governance/approvers.json"
     assert not any(
         flag in args
-        for args in seen_git
+        for args in seen_git[3:]
         for flag in ("symbolic-ref", "check-ref-format", "show-ref", "--is-shallow-repository", "ls-files")
     ), seen_git
 
@@ -276,7 +291,7 @@ def test_periodic_snapshot_stays_lightweight_while_on_demand_diagnostics_remain_
     )
     assert status["state"] == "not_enabled"
     assert "本地未见生效" in status["guidance"] and "个人工程已登记" in status["guidance"]
-    assert len(seen_git) > 3
+    assert len(seen_git) > 6
     assert status["guidance"] in cockpit.snapshot().notices
 
     onboard = json.loads(

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -13,13 +14,14 @@ from test_m1_studio_cli import make_project
 
 from auto_pm.application.core.approval_proof_service import (
     REGISTRY_RELATIVE_PATH,
+    UNVERIFIED_SOURCE,
     ApprovalProofService,
     ApproverKey,
     registry_text,
 )
 from auto_pm.application.core.studio_state_service import attach_window, pause_on_close, studio_mode
-from auto_pm.infrastructure.personal_workspace import runtime_data_root
-from auto_pm.infrastructure.studio_window import StudioWindowSession
+from auto_pm.infrastructure.personal_workspace import personal_state_root, runtime_data_root
+from auto_pm.infrastructure.studio_window import StudioWindowSession, window_session_alive
 from auto_pm.ui import studio_enrollment as guide
 
 ONE = ApproverKey("Synthetic A", "ab" * 16, "cd" * 32, 1024, 8, 1, "")
@@ -72,12 +74,34 @@ def isolate_mounts(tmp_path, monkeypatch):
         monkeypatch.setattr(Path, "exists", isolated)
 
 
-def snapshot(folder):
-    return {
-        p.relative_to(folder): hashlib.sha256(p.read_bytes()).digest()
-        for p in folder.rglob("*")
-        if p.is_file()
-    }
+def snapshot(*folders, owner=None):
+    # Only the current window's verified live byte cannot be read twice on Windows.
+    result = {}
+    lock = None
+    if owner is not None:
+        slot = runtime_data_root(folders[0])
+        lock = slot / "studio-windows" / (owner.token + ".lock")
+        assert lock == owner._path and window_session_alive(slot, owner.token)
+
+    def visit(path):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            result[path] = None
+            for child in path.iterdir():
+                visit(child)
+        elif path == lock:
+            held = os.fstat(owner._handle.fileno())
+            assert stat.S_ISREG(info.st_mode) and info.st_nlink == info.st_size == 1
+            assert held.st_ino and os.path.samestat(held, info)
+            result[path] = (owner, held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns)
+        else:
+            assert stat.S_ISREG(info.st_mode)
+            result[path] = hashlib.sha256(path.read_bytes()).digest()
+
+    for folder in folders:
+        visit(folder)
+    assert lock is None or isinstance(result.get(lock), tuple)
+    return result
 
 
 def fixture_head(root):
@@ -238,6 +262,15 @@ def exercise_window(project, monkeypatch):
 
     monkeypatch.setenv("AUTO_PM_AGENT", "gemini")
     root, pid = project
+    control = root.parent / "control"
+    control.mkdir()
+    other, other_id = make_project(control, root.name)
+    other_slot = personal_state_root(other)
+    primary_slot = personal_state_root(root)
+    assert other_id != pid and primary_slot and other_slot and other_slot != primary_slot
+    profile = root.parent / "profile"
+    assert primary_slot.is_relative_to(profile) and other_slot.is_relative_to(profile)
+    untouched = snapshot(other, other_slot)
     token = StudioWindowSession(runtime_data_root(root))
     attach_window(root, token.token)
     pause_on_close(root, token.token)
@@ -247,6 +280,12 @@ def exercise_window(project, monkeypatch):
     session.open_folder(root, restore=True)
     (window,) = session.engine.rootObjects()
     bridge = session.bridge
+
+    def window_state():
+        owner = bridge._window_session
+        assert isinstance(owner, StudioWindowSession)
+        assert snapshot(other, other_slot) == untouched
+        return snapshot(root, profile, control, owner=owner)
 
     def obj(name):
         item = window.findChild(QObject, name)
@@ -268,7 +307,7 @@ def exercise_window(project, monkeypatch):
         assert window.property("currentProjectId") == pid
         assert bridge.studioEnrollment("wrong")["kind"] == "blocked"
         assert bridge.studioEnrollment(pid)["kind"] == "first", bridge.studioEnrollment(pid)
-        before = snapshot(root.parent)
+        before = window_state()
         dialog = obj("studioEnrollmentDialog")
         proof = obj("humanProofDialog")
         click("studioModeButton")
@@ -281,39 +320,39 @@ def exercise_window(project, monkeypatch):
         click("studioEnrollmentRefresh")
         click("studioEnrollmentClose")
         assert not dialog.property("visible")
-        assert snapshot(root.parent) == before
+        assert window_state() == before
         click("studioModeButton")
         service = ApprovalProofService(root)
         path = service.write_working_keys([ONE])
-        before = snapshot(root.parent)
+        before = window_state()
         assert "待本人提交" in bridge.startStudioEnrollment(pid, "A")
         click("studioEnrollmentRefresh")
         assert not obj("studioEnrollmentOpen").property("visible")
         assert ONE.key_id in obj("studioEnrollmentState").property("text")
         assert obj("studioEnrollmentInstructions").property("visible")
         assert not obj("studioEnrollmentResume").property("visible")
-        assert snapshot(root.parent) == before
+        assert window_state() == before
         git = ["git", "-C", str(root)]
         stage = [*git, "add", "--", REGISTRY_RELATIVE_PATH]
         subprocess.run(stage, check=True)
-        before = snapshot(root.parent)
+        before = window_state()
         click("studioEnrollmentRefresh")
         assert "待本人提交" in obj("studioEnrollmentState").property("text")
         click("studioEnrollmentInstructions")
         assert dialog.property("instructions") and not proof.property("visible")
-        assert snapshot(root.parent) == before
+        assert window_state() == before
         service.write_working_keys([TWO])
-        before = snapshot(root.parent)
+        before = window_state()
         click("studioEnrollmentRefresh")
         message = obj("studioEnrollmentState").property("text")
         assert "暂存登记" in message and "待本人提交" not in message
         assert TWO.key_id not in message and TWO.verifier not in message
         for suffix in ("Open", "Instructions", "Resume"):
             assert not obj("studioEnrollment" + suffix).property("visible")
-        assert snapshot(root.parent) == before
+        assert window_state() == before
         service.write_working_keys([ONE])
         fixture_head(root)
-        before = snapshot(root.parent)
+        before = window_state()
         click("studioEnrollmentRefresh")
         assert not proof.property("visible")
         click("studioEnrollmentResume")
@@ -323,11 +362,11 @@ def exercise_window(project, monkeypatch):
         assert proof.property("visible") and not dialog.property("visible")
         proof.reject()
         assert studio_mode(root) == "PAUSED" and path.exists()
-        assert snapshot(root.parent) == before
+        assert window_state() == before
         service.write_working_keys([TWO])
         subprocess.run(stage, check=True)
         service.write_working_keys([ONE])
-        before = snapshot(root.parent)
+        before = window_state()
         click("studioModeButton")
         assert proof.property("visible") and not dialog.property("visible")
         warning = obj("studioEnrollmentWarning")
@@ -336,7 +375,7 @@ def exercise_window(project, monkeypatch):
         assert "暂存登记" in message and ONE.key_id in message and TWO.key_id not in message
         assert ONE.verifier not in message and TWO.verifier not in message
         proof.reject()
-        assert snapshot(root.parent) == before
+        assert window_state() == before
     finally:
         window.close()
         shutdown_cockpit(session.engine, bridge)
@@ -381,25 +420,60 @@ def test_broken_reference(project):
         ["git", "-C", str(root), "symbolic-ref", "HEAD"], text=True
     ).strip()
     (root / ".git" / ref).write_text("f" * 40 + "\n")
-    before = snapshot(root.parent)
+    before = snapshot(root, root.parent / "profile")
     result = guide._registry(root)
-    assert not result["canEnroll"] and not result["ready"] and result["kind"] == "damaged"
-    assert snapshot(root.parent) == before
+    assert snapshot(root, root.parent / "profile") == before
+    assert not result["canEnroll"] and not result["ready"]
+    assert result["kind"] == "damaged"
+    assert result["message"] == "无法核验原 Git 提交，请核对原登记，勿覆盖。"
+    assert result["commitTarget"] == ""
+    readiness = service.cockpit_readiness()
+    assert readiness.status == "BLOCKED" and result["message"] in readiness.reason
+    assert snapshot(root, root.parent / "profile") == before
+
+
+@pytest.mark.parametrize("history", ["unreadable", "healthy"])
+def test_intact_head_registration(project, monkeypatch, history):
+    root, _ = project
+    service = ApprovalProofService(root)
+    service.write_working_keys([ONE])
+    fixture_head(root)
+    before = snapshot(root, root.parent / "profile")
+    if history == "unreadable":
+        original = ApprovalProofService._git
+
+        def unavailable(self, *args):
+            if "rev-list" in args and "--reflog" in args:
+                return subprocess.CompletedProcess(args, 128, b"", b"synthetic history unavailable")
+            return original(self, *args)
+
+        monkeypatch.setattr(ApprovalProofService, "_git", unavailable)
+    result = guide._registry(root)
+    readiness = service.cockpit_readiness()
+    assert snapshot(root, root.parent / "profile") == before
+    assert not result["canEnroll"] and result["commitTarget"] == ""
+    if history == "unreadable":
+        assert result["kind"] == "blocked" and not result["ready"]
+        assert result["message"] == UNVERIFIED_SOURCE
+        assert readiness.status == "BLOCKED" and UNVERIFIED_SOURCE in readiness.reason
+    else:
+        assert result["kind"] == "ready" and result["ready"]
+        assert ONE.key_id in result["message"] and readiness.status == "PIN_REQUIRED"
 
 
 def test_conflicted_index(project):
     root, _ = project
     git = ["git", "-C", str(root)]
     path = ApprovalProofService(root).write_working_keys([ONE])
-    oid = subprocess.check_output([*git, "hash-object", "-w", str(path)], text=True).strip()
-    subprocess.run(
-        [*git, "update-index", "--index-info"],
-        input="".join(f"100644 {oid} {stage}\t{REGISTRY_RELATIVE_PATH}\n" for stage in (2, 3)),
-        text=True,
-        check=True,
-    )
-    before = snapshot(root.parent)
+    assert path == root / REGISTRY_RELATIVE_PATH
+    oid = subprocess.check_output([*git, "hash-object", "-w", str(path)]).strip()
+    target = REGISTRY_RELATIVE_PATH.encode("utf-8")
+    entries = b"".join(b"100644 " + oid + b" " + stage + b"\t" + target + b"\0" for stage in (b"2", b"3"))
+    subprocess.run([*git, "update-index", "-z", "--index-info"], input=entries, check=True)
+    staged = subprocess.check_output([*git, "ls-files", "--stage", "-z", "--", REGISTRY_RELATIVE_PATH])
+    assert staged == entries, "Fixture must contain exactly stages 2 and 3 for this registry"
+    before = snapshot(root, root.parent / "profile")
     result = guide._registry(root)
-    assert result["kind"] == "blocked" and "暂存登记" in result["message"]
+    assert snapshot(root, root.parent / "profile") == before
     assert not result["canEnroll"] and not result["ready"]
-    assert snapshot(root.parent) == before
+    assert result["kind"] == "blocked" and "暂存登记" in result["message"]

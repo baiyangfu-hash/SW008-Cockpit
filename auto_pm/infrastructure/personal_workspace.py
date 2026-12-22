@@ -218,8 +218,30 @@ def _identity_record(slot: Path, name: Path = Path("identity.json")) -> dict[str
     return recorded
 
 
+def has_native_slot(root: Path) -> bool:
+    """A previously sealed personal slot is an independent reason to stop legacy selection."""
+    bucket = _path_bucket(root)
+    if not _registration_exists(bucket):
+        return False
+    plain, _ = checkout_identities(root)
+    slot = bucket / plain[:24]
+    return _registration_exists(slot) and _identity_record(slot).get("schema") == 2
+
+
+def _slot_record(root: Path, identity: str, *, creating: bool = False) -> dict[str, object]:
+    from auto_pm.infrastructure import native_registry
+
+    record: dict[str, object] = {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}
+    birth = native_registry.verified_birth(root)
+    if birth:
+        if creating and (not native_registry.ENABLED or has_git_boundary(root)):
+            raise PersonalWorkspaceError("请核对建项时的原目录及个人登记，勿另建绑定。")
+        record.update(schema=2, native_birth=birth)
+    return record
+
+
 def _read_slot(slot: Path, root: Path, identity: str) -> Path:
-    if _identity_record(slot) != {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}:
+    if _identity_record(slot) != _slot_record(root, identity):
         raise PersonalWorkspaceError("个人账本身份与当前工程不匹配，旧记录已保留。")
     require_no_legacy_ledger(root)
     return slot
@@ -416,6 +438,7 @@ def register_personal_workspace(
             raise PersonalWorkspaceError("原登记已改变，请重新预览。")
         if normalized_type is not None:
             _check_business_type_stack_compatibility(root, normalized_type)
+        record = _slot_record(root, identity, creating=True)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
         if not slot.exists():
@@ -434,7 +457,6 @@ def register_personal_workspace(
                 staged_bucket.mkdir(mode=0o700)
                 staged = staged_bucket / slot.name
                 staged.mkdir(mode=0o700)
-                record = {"schema": 1, "checkout": os.path.normcase(str(root)), "identity": identity}
                 (staged / "identity.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
                 if normalized_type is not None:
                     btype_dir = staged / _BUSINESS_TYPE_BINDING.parent
