@@ -1132,15 +1132,38 @@ def cmd_retrofit(ctx: click.Context, project_id: str) -> None:
 @click.option("--dry-run", is_flag=True, help="只核验工程规范基线（默认）")
 @click.option("--apply", "apply_update", is_flag=True, help="明确采用已核实的库版本，并记录原版本与依据")
 @click.option("--json", "output_json", is_flag=True, help="以 JSON 输出各规范编号、版本与结论")
+@click.option("--candidate-dir", help="只读核验候选目录，须与 --dry-run 同用，禁止采用")
+@click.option("--expected-manifest-sha256", help="独立可信回执中的清单 SHA-256，不能从候选自取")
 @click.pass_context
 def cmd_snapshot(
-    ctx: click.Context, project_id: str, dry_run: bool, apply_update: bool, output_json: bool
+    ctx: click.Context, project_id: str, dry_run: bool, apply_update: bool, output_json: bool,
+    candidate_dir: str | None, expected_manifest_sha256: str | None,
 ) -> None:
     """逐项核验 PM_SESSION 的 Spec Snapshot。默认只读，有未通过项返回 1。"""
     from pathlib import Path
 
     from auto_pm.application.core.pm_session_service import select_pm_session
     from auto_pm.domain.plc.spec_snapshot import SnapshotResult, check_project_snapshot
+
+    if candidate_dir is not None or expected_manifest_sha256 is not None:
+        from auto_pm.application.core.spec_candidate import check_candidate
+        from auto_pm.ui.cli.caller_path import anchor_to_caller
+
+        if not candidate_dir or not dry_run or apply_update:
+            raise click.UsageError("候选预检必须指定 --candidate-dir 和 --dry-run，禁止 --apply")
+        report = check_candidate(
+            Path(ctx.obj.workspace_root), project_id, Path(anchor_to_caller(candidate_dir)),
+            expected_manifest_sha256 or "",
+        )
+        if output_json:
+            click.echo(json.dumps(report, ensure_ascii=False))
+        else:
+            click.echo(f"只读预检 {report['status']}，未采用、未修改绑定。")
+            for check in report["checks"]:
+                click.echo(f"{check['item']}: {check['status']} {check.get('reason', '')}".rstrip())
+        if report["status"] != "passed":
+            ctx.exit(1)
+        return
 
     if dry_run and apply_update:
         raise click.UsageError("--dry-run 与 --apply 不能同时指定")
