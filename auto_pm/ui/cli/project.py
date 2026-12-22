@@ -1517,17 +1517,21 @@ def cmd_hooks_status(ctx: click.Context, project_id: str) -> None:
 @click.option("--source-commit", required=True, help="已核实来源的完整提交 SHA")
 @click.option("--target", required=True, help="尚未创建的独立目标绝对路径")
 @click.option("--business-file", multiple=True, required=True, help="项目内需求说明或流程图相对路径，可重复")
+@click.option("--expected-review-sha256", help="独立留存的原审阅范围摘要，仅作一致性比对，不授予接手权限")
 @click.option("--json", "output_json", is_flag=True, help="输出完整的只读审阅清单")
 @click.pass_context
 def cmd_takeover_preview(
     ctx: click.Context, project_id: str, source_git: str, source_commit: str, target: str,
-    business_file: tuple[str, ...], output_json: bool,
+    business_file: tuple[str, ...], expected_review_sha256: str | None, output_json: bool,
 ) -> None:
     """只读预演旧治理工程的独立接手，仅核对指定设计资料，不执行迁移。"""
     from pathlib import Path
 
     from auto_pm.application.core.takeover_preview import preview_takeover
 
-    result = preview_takeover(project_id, Path(source_git), source_commit, Path(target), business_file)
+    result = preview_takeover(
+        project_id, Path(source_git), source_commit, Path(target), business_file,
+        expected_review_sha256=expected_review_sha256,
+    )
     click.echo(json.dumps(result, ensure_ascii=False, indent=None if output_json else 2))
     ctx.exit(1)
