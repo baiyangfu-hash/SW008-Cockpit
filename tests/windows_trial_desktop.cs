@@ -586,6 +586,42 @@ internal static class TrialDesktop
         }
     }
 
+    // Only after the clipboard verdict. Never let a stale UIA provider decide the result.
+    static void ReportCopy(IntPtr handle, int pid, string last, int markerCount, int emptyCount, int otherCount)
+    {
+        string ui = "unknown";
+        try
+        {
+            string observed = "unknown";
+            var reader = new Thread(() =>
+            {
+                try
+                {
+                    var dialog = AutomationElement.FromHandle(handle);
+                    if (dialog.Current.ProcessId != pid || dialog.Current.Name != "工程中心") return;
+                    var status = Elements(dialog).SingleOrDefault(e =>
+                        e.Current.AutomationId == "projectCenterStatus" ||
+                        e.Current.AutomationId.EndsWith(".projectCenterStatus", StringComparison.Ordinal));
+                    if (status == null) return;
+                    var text = status.Current.Name;
+                    if (Regex.IsMatch(text, @"^已复制 LOCAL-[0-9A-F]{16} 的新入口。$")) observed = "success";
+                    else if (text == "无法核验所选工程的 Agent 入门入口。") observed = "refused";
+                }
+                catch (Exception) { observed = "unavailable"; }
+            });
+            reader.IsBackground = true;
+            reader.Start();
+            ui = reader.Join(350) ? observed : "timeout";
+        }
+        catch (Exception) { ui = "unavailable"; }
+        try
+        {
+            Console.Error.WriteLine("Desktop copy-onboard last={0} marker={1} emptyText={2} other={3} ui={4}",
+                last, markerCount, emptyCount, otherCount, ui);
+        }
+        catch (IOException) { } // Diagnostic output cannot replace the original verdict.
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -665,24 +701,48 @@ internal static class TrialDesktop
             }
             else if (args[1] == "copy-onboard")
             {
+                stage = "open-center";
                 Click(window, Named(root, "工程中心"));
-                var dialog = Dialog(int.Parse(args[0]), "工程中心");
+                int pid = int.Parse(args[0]);
+                var dialog = Dialog(pid, "工程中心");
                 var handle = (IntPtr)dialog.Current.NativeWindowHandle;
                 string marker = Guid.NewGuid().ToString();
+                int markerCount = 0, emptyCount = 0, otherCount = 0;
+                string last = "unread";
+                stage = "set-marker";
                 System.Windows.Forms.Clipboard.SetText(marker);
+                stage = "press-copy";
                 Press(handle, Named(dialog, ControlType.Button, "复制 Agent 入门入口"));
                 var end = DateTime.UtcNow.AddSeconds(12);
+                stage = "read";
                 do
                 {
-                    var value = System.Windows.Forms.Clipboard.GetText();
+                    string value;
+                    try { value = System.Windows.Forms.Clipboard.GetText(); }
+                    catch (Exception error)
+                    {
+                        // CLIPBRD_E_CANT_OPEN. A read error still aborts on this very call.
+                        ReportCopy(handle, pid, error.HResult == unchecked((int)0x800401D0) ? "busy" : "read-error",
+                            markerCount, emptyCount, otherCount);
+                        throw;
+                    }
                     if (value.Contains("--expect-identity") && value != marker)
                     {
+                        stage = "save-capture";
                         File.WriteAllText(args[2], value);
+                        stage = "close-center";
                         Press(handle, Named(dialog, "取消"));
+                        try { Console.Error.WriteLine("Desktop copy-onboard last=identity-token"); }
+                        catch (Exception) { } // A log failure must not change the completed capture.
                         return 0;
                     }
+                    if (value == marker) { last = "marker"; markerCount++; }
+                    else if (value.Length == 0) { last = "empty-text"; emptyCount++; }
+                    else { last = "unexpected"; otherCount++; }
                     Thread.Sleep(150);
                 } while (DateTime.UtcNow < end);
+                ReportCopy(handle, pid, last, markerCount, emptyCount, otherCount);
+                stage = "deadline";
                 throw new Exception("No Agent onboard handoff on the native clipboard");
             }
             else if (args[1] == "save")
@@ -747,6 +807,12 @@ internal static class TrialDesktop
                 }
                 Trace(int.Parse(args[0]));
                 Console.Error.WriteLine("Desktop failure: " + error.GetType().Name);
+            }
+            else if (args.Length > 1 && args[1] == "copy-onboard")
+            {
+                if (stage == "deadline") Console.Error.WriteLine("No Agent onboard handoff on the native clipboard");
+                else Console.Error.WriteLine("Desktop copy-onboard failed stage={0} com1010d={1}",
+                    stage, error.HResult == unchecked((int)0x8001010d));
             }
             else Console.Error.WriteLine(error);
             return 1;
