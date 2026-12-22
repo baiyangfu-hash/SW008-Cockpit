@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import re
 import stat
+import sysconfig
 import unicodedata
 from datetime import date
+from email.parser import BytesHeaderParser
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
 
+import auto_pm
 from auto_pm import __version__
 from auto_pm.application.core.pm_session_service import select_pm_session
 from auto_pm.application.core.project_scanner import ProjectScanner
@@ -42,9 +48,68 @@ _FIELDS = {
 }
 
 
+def _installed_commit(root: Path) -> str:
+    """Check this distribution's local consistency, not the publisher's authenticity."""
+    info = f"auto_pm-{__version__}.dist-info"
+    record = f"{info}/RECORD"
+    metadata = f"{info}/METADATA"
+    identity = f"{info}/extra_metadata/product.json"
+    names = (
+        identity,
+        metadata,
+        "auto_pm/__init__.py",
+        "auto_pm/application/core/spec_candidate.py",
+    )
+    try:
+        if [p.name for p in root.glob("auto_pm-*.dist-info")] != [info]:
+            return ""
+        files = {name: _ordinary(root / name) for name in (*names, record)}
+        rows = csv.reader(io.StringIO(_read(root, record, files).decode("utf-8")), strict=True)
+        # Only read fixed paths. RECORD can also refer to console scripts outside site-packages.
+        rows_by_name: dict[str, tuple[str, str]] = {}
+        for path, digest, size in rows:
+            if path in rows_by_name:
+                return ""
+            rows_by_name[path] = digest, size
+        if rows_by_name.get(record) != ("", ""):
+            return ""
+        data = {name: _read(root, name, files) for name in names}
+        for name, raw in data.items():
+            encoded = base64.urlsafe_b64encode(hashlib.sha256(raw).digest()).decode().rstrip("=")
+            if rows_by_name.get(name) != (f"sha256={encoded}", str(len(raw))):
+                return ""
+        headers = BytesHeaderParser().parsebytes(data[metadata])
+        if headers.get_all("Name") != ["auto-pm"] or headers.get_all("Version") != [__version__]:
+            return ""
+        detail = _object(data[identity])
+        commit = detail.get("commit")
+        if (
+            set(detail) == {"product", "version", "commit"}
+            and detail["product"] == "SW008-Cockpit"
+            and detail["version"] == __version__
+            and isinstance(commit, str)
+            and re.fullmatch("[a-f0-9]{40}", commit)
+            and all(_ordinary(root / name) == stamp for name, stamp in files.items())
+        ):
+            return commit
+    except (OSError, RuntimeError, ValueError, csv.Error):
+        return ""
+    return ""
+
+
 def _source_commit() -> str:
-    """Only the product source checkout can testify to its own Git revision."""
-    root = Path(__file__).resolve().parents[3]
+    """Use the loaded package's installation or its own clean source checkout."""
+    root = Path(__file__).absolute().parents[3]
+    if root in {Path(sysconfig.get_path(key)) for key in ("purelib", "platlib")}:
+        if Path(auto_pm.__file__).absolute() != root / "auto_pm/__init__.py":
+            return ""
+        return _installed_commit(root)
+    if (
+        root.name.casefold() in {"site-packages", "dist-packages"}
+        or (root / f"auto_pm-{__version__}.dist-info").exists()
+    ):
+        return ""
+    root = root.resolve()
     if not (root / ".git").exists() or not (root / "pyproject.toml").is_file():
         return ""
     env = dict(clean_git_environment(), GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1")
