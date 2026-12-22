@@ -94,8 +94,21 @@ def _pointer(source: Path, commit: str) -> dict[str, str]:
         return {"declared_release": "unverified", "payload": "unverified"}
 
 
+def _review_digest(report: dict[str, Any]) -> str:
+    """Bind the review to the evidence, never to display text or a grant."""
+    scope = {key: report[key] for key in ("source", "proposal", "history")}
+    raw = json.dumps(scope, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(b"takeover-review.v1\0" + raw).hexdigest()
+
+
 def preview_takeover(
-    project_id: str, source: Path, commit: str, target: Path, files: tuple[str, ...]
+    project_id: str,
+    source: Path,
+    commit: str,
+    target: Path,
+    files: tuple[str, ...],
+    *,
+    expected_review_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Only a review list. No disposition input, apply mode or writable counterpart."""
     result: dict[str, Any] = {
@@ -106,6 +119,8 @@ def preview_takeover(
         "authority_inherited": False,
         "new_identity": None,
         "new_ledger": None,
+        "review_status": "unverified",
+        "governance_disposition": "unverified",
     }
     try:
         _require(re.fullmatch(r"DJ-[0-9]{4}-[0-9]{3,6}", project_id) is not None)
@@ -197,6 +212,22 @@ def preview_takeover(
             history={"ledger": "unverified", "spec_snapshot": "unverified", "restore": False},
             next_step="停止接手。由原治理负责人核定处置、目标和文件范围。新业务须另建身份、账本、工位，重新核验规范并批准范围。旧历史仅保全。",
         )
+        digest = _review_digest(result)
+        result.update(
+            review_schema="takeover-review.v1", review_sha256=digest, review_status="not_provided"
+        )
+        if expected_review_sha256 is not None:
+            if (
+                re.fullmatch("[0-9a-f]{64}", expected_review_sha256)
+                and digest == expected_review_sha256
+            ):
+                result["review_status"] = "matched"
+            else:
+                result.update(
+                    review_status="mismatch",
+                    reason="review_scope_mismatch",
+                    next_step="停止接手。原审阅依据失效，请重新核对来源、治理归属、选定文件及摘要和目标路径。范围一致也不代表已获批准。",
+                )
     except (OSError, RuntimeError, ValueError):
         result.update(
             reason="unverified_input",
