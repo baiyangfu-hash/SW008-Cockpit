@@ -1,0 +1,70 @@
+name: WBS14C-15 released ZIP observation
+on:
+  push:
+    branches: ['codex/qa1415-153-r5-once-b8d764bd']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  observe:
+    if: >-
+      github.repository == 'baiyangfu-hash/SW008-Cockpit' &&
+      github.event.after == github.sha &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.run_attempt == 1
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Pre-push approval must pin this exact commit/tree and rule out deleted history.
+      # Reject any other retained run for this branch, even on a different SHA.
+      - name: Require unique branch history and the reviewed source
+        shell: pwsh
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $branch = 'codex/qa1415-153-r5-once-b8d764bd'
+          $tree = git rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0 -or $tree -cnotmatch '^[0-9a-f]{40}$' -or
+              (git show -s --format=%s HEAD) -cne "QA1415 R2 $tree" -or
+              (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'unbound candidate' }
+          $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/actions/runs?branch=$([uri]::EscapeDataString($branch))&per_page=2"
+          try {
+            $history = Invoke-RestMethod -Method Get -Uri $uri -TimeoutSec 20 -MaximumRetryCount 0 -Headers @{Authorization="Bearer $env:GH_TOKEN"}
+          } catch { throw 'history unavailable' }
+          $runs = @($history.workflow_runs)
+          if ($history.total_count -ne 1 -or $runs.Count -ne 1 -or
+              [string]$runs[0].id -cne $env:GITHUB_RUN_ID -or $runs[0].run_attempt -ne 1 -or
+              $runs[0].event -cne 'push' -or $runs[0].head_branch -cne $branch -or
+              $runs[0].head_sha -cne $env:GITHUB_SHA) { throw 'ambiguous or previously used branch' }
+          Write-Output "UNIQUE_RUN=$env:GITHUB_RUN_ID HEAD=$env:GITHUB_SHA TREE=$tree"
+      - name: One source and one official ZIP, no checkout product imports
+        shell: pwsh
+        timeout-minutes: 13
+        env:
+          QA1415_HOST: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parent = 'f5e0c36ebb61302c5161a885a6cdab35ef9ee7c4'
+          if ((git show -s --format=%P HEAD) -cne $parent -or
+              (git rev-parse 'HEAD^1^{tree}') -cne '961f1b8664b87a01d4b2cfae17f64d4d111a72ab' -or
+              (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'source mismatch' }
+          $delta = @(git diff --name-status --no-renames $parent HEAD)
+          $only = @("A`t.github/workflows/wbs1415-zip-once.yml", "A`ttests/qa1415.cs", "A`ttests/qa1415.py", "A`ttests/qa1415_host.py")
+          if ($LASTEXITCODE -ne 0 -or ($delta -join '|') -cne ($only -join '|')) { throw 'unexpected delta' }
+          python -I -B -X utf8 tests/qa1415_host.py
+          exit $LASTEXITCODE
+      - name: Only the bounded, redacted observation
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa1415-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/qa1415-result.json
+          if-no-files-found: error
+          retention-days: 7
