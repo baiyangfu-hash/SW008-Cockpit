@@ -1509,3 +1509,25 @@ def cmd_hooks_status(ctx: click.Context, project_id: str) -> None:
         console.print("[green]🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)[/green]")
     else:
         console.print("[yellow]🟡 未激活 (未装配 Git 提交门禁)[/yellow]")
+
+
+@project_group.command(name="takeover-preview")
+@click.argument("project_id")
+@click.option("--source-git", required=True, help="隔离的裸 Git 副本绝对路径")
+@click.option("--source-commit", required=True, help="已核实来源的完整提交 SHA")
+@click.option("--target", required=True, help="尚未创建的独立目标绝对路径")
+@click.option("--business-file", multiple=True, required=True, help="项目内需求说明或流程图相对路径，可重复")
+@click.option("--json", "output_json", is_flag=True, help="输出完整的只读审阅清单")
+@click.pass_context
+def cmd_takeover_preview(
+    ctx: click.Context, project_id: str, source_git: str, source_commit: str, target: str,
+    business_file: tuple[str, ...], output_json: bool,
+) -> None:
+    """只读预演旧治理工程的独立接手，仅核对指定设计资料，不执行迁移。"""
+    from pathlib import Path
+
+    from auto_pm.application.core.takeover_preview import preview_takeover
+
+    result = preview_takeover(project_id, Path(source_git), source_commit, Path(target), business_file)
+    click.echo(json.dumps(result, ensure_ascii=False, indent=None if output_json else 2))
+    ctx.exit(1)
