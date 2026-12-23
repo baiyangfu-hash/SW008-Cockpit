@@ -254,7 +254,7 @@ def test_existing_boundary_does_not_record_birth(enabled: Path, kind: str) -> No
     elif kind == "team":
         path = enabled / personal.TEAM_REGISTRY
         path.parent.mkdir()
-        path.write_text("{}", encoding="utf-8")
+        path.write_text('{"schema_version":"workspace-registry.v1","projects":[]}', encoding="utf-8")
     else:
         personal.register_personal_workspace(enabled)
     root = _create(enabled)
@@ -568,3 +568,158 @@ def test_enrollment_commit_hint(enabled: Path, case: str) -> None:
     finally:
         assert shutdown_cockpit(session.engine, session.bridge)
         app.processEvents()
+
+
+@pytest.mark.parametrize("team", [False, True])
+def test_create_reads_team_roster_and_suggests_register_only_for_team(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, team: bool,
+) -> None:
+    from auto_pm.application.core.workspace_registry_service import WorkspaceRegistryService
+
+    roster = enabled / personal.TEAM_REGISTRY
+    original = b'{"schema_version":"workspace-registry.v1","projects":[]}'
+    if team:
+        roster.parent.mkdir()
+        roster.write_bytes(original)
+
+    reads: list[str] = []
+    registry = WorkspaceRegistryService.registry
+    is_file = Path.is_file
+
+    def observe_registry(service: WorkspaceRegistryService):
+        reads.append("registry")
+        return registry(service)
+
+    def observe_file(path: Path) -> bool:
+        if path == roster:
+            reads.append("is_file")
+        return is_file(path)
+
+    # Preserve real reads and ancestor marker checks; observe the old loader itself.
+    monkeypatch.setattr(WorkspaceRegistryService, "registry", observe_registry)
+    monkeypatch.setattr(Path, "is_file", observe_file)
+    runner = CliRunner()
+    project = ["-w", str(enabled), "project"]
+    create = [*project, "create", "--stack", "python", "--id", "SW-2099-825",
+              "--name", "Synthetic", "--dest-dir", str(enabled)]
+    notice = "工程已创建，尚未登记。请本人从工程大厅打开该目录，完成个人工作区接管。"
+    preview = runner.invoke(cli, [*create, "--dry-run"])
+    assert preview.exit_code == 0 and notice not in preview.output
+    assert not list(enabled.glob("SW-2099-825*"))
+    if not team:
+        assert not reads
+    reads.clear()
+    result = runner.invoke(cli, create)
+    assert result.exit_code == 0, result.output
+    root, = enabled.glob("SW-2099-825*")
+    assert personal.personal_state_root(root) is None and not (root / ".git").exists()
+    if team:
+        assert "registry" in reads and "is_file" in reads
+        assert "main.py project register" in result.output and notice not in result.output
+        assert layout.verified_birth(root) is None
+        registration = runner.invoke(cli, [*project, "register", "SW-2099-825", "--dry-run"])
+        assert registration.exit_code == 0 and "未写入" in registration.output
+        assert roster.read_bytes() == original
+    else:
+        assert not reads and not roster.exists()
+        assert notice in result.output and "project register" not in result.output
+        assert layout.verified_birth(root) is not None
+
+
+@pytest.mark.parametrize("location", ["workspace", "destination"])
+@pytest.mark.parametrize("anchor", ["copier", "plc", "session"])
+def test_native_create_rejects_existing_identity_without_display_reads(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, location: str, anchor: str,
+) -> None:
+    from auto_pm.application.core.project_scanner import ProjectScanner
+
+    destination = enabled.parent / "outside"
+    destination.mkdir()
+    existing = (enabled if location == "workspace" else destination) / "Existing"
+    existing.mkdir()
+    pid = "SW-2099-826"
+    if anchor == "copier":
+        (existing / ".copier-answers.yml").write_text(f"project_id: {pid}\n", encoding="utf-8")
+    elif anchor == "plc":
+        (existing / ".plc.json").write_text(json.dumps({"name": pid}), encoding="utf-8")
+    else:
+        (existing / f"PM_SESSION_{pid}.md").touch()
+
+    def unexpected(*args: object) -> None:
+        pytest.fail("Duplicate check requested presentation metadata")
+
+    for name in ("_read_version_from_pyproject", "_attach_asset_summary", "_enrich_from_plc_json"):
+        monkeypatch.setattr(ProjectScanner, name, unexpected)
+    before = snapshot(enabled), snapshot(destination)
+    result = CliRunner().invoke(cli, [
+        "-w", str(enabled), "project", "create", "--stack", "python", "--id", pid,
+        "--name", "Different", "--dest-dir", str(destination),
+    ])
+    assert result.exit_code != 0 and "已被使用" in result.output, result.output
+    assert (snapshot(enabled), snapshot(destination)) == before
+
+
+@pytest.mark.parametrize("action", ["create", "import"])
+@pytest.mark.parametrize("case", ["denied", "io", "linked", "invalid", "workspace", "other_end", "healthy"])
+def test_destination_checks_before_writes(
+    enabled: Path, monkeypatch: pytest.MonkeyPatch, action: str, case: str,
+) -> None:
+    source = enabled.parent / "SW-2099-827_Imported"
+    outside = enabled.parent / "outside"
+    outside.mkdir()
+    source.mkdir()
+    (source / "main.py").write_text("pass\n", encoding="utf-8")
+    (source / ".copier-answers.yml").write_text("project_id: SW-2099-827\nstack: python\n", encoding="utf-8")
+    roster = enabled / personal.TEAM_REGISTRY
+    if case in {"workspace", "other_end"}:
+        other = outside / "Existing" if action == "create" else source
+        broken = enabled / "Existing" if case == "workspace" else other
+        broken.mkdir(exist_ok=True)
+        (broken / ".copier-answers.yml").write_text("project_id: [\n", encoding="utf-8")
+    elif case != "healthy":
+        roster.parent.mkdir()
+        if case != "denied":
+            roster.write_text('{"schema_version":"workspace-registry.v1","projects":[]}', encoding="utf-8")
+        if case == "invalid":
+            roster.write_text("{}", encoding="utf-8")
+        if case == "linked":
+            os.link(roster, enabled / "alias.json")
+
+    lstat = os.lstat
+    read = Path.read_bytes
+
+    def checked_stat(path, *args, **kwargs):
+        if not isinstance(path, int) and Path(os.fsdecode(path)) == roster:
+            raise PermissionError("synthetic")
+        return lstat(path, *args, **kwargs)
+
+    def checked_read(path: Path) -> bytes:
+        if path == roster:
+            raise OSError("synthetic")
+        return read(path)
+
+    def state():
+        data = personal.personal_data_directory()
+        paths = (source, enabled, outside, data / "native-origins", data / "personal-workspaces")
+        return [(path.exists(), snapshot(path)) for path in paths]
+
+    args = (["--stack", "python", "--id", "SW-2099-827", "--name", "Synthetic", "--dest-dir", str(outside)]
+            if action == "create" else [str(source)])
+    before = state()
+    with monkeypatch.context() as scoped:
+        if case == "denied":
+            scoped.setattr(os, "lstat", checked_stat)
+        elif case == "io":
+            scoped.setattr(Path, "read_bytes", checked_read)
+        result = CliRunner().invoke(cli, ["-w", str(enabled), "project", action, *args])
+    if case == "healthy":
+        assert result.exit_code == 0, result.output
+        if action == "create":
+            created, = outside.glob("SW-2099-827*")
+            assert layout.verified_birth(created) is not None
+        else:
+            copied, = enabled.rglob("main.py")
+            assert copied.read_bytes() == (source / "main.py").read_bytes()
+        return
+    assert result.exit_code == 1 and "无法核实" in result.output, result.output
+    assert state() == before
