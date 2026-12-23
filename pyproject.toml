@@ -13,7 +13,7 @@ path = "hatch_build.py"
 
 [project]
 name = "auto-pm"
-version = "1.5.3"
+version = "1.5.4"
 description = "自动化项目管理工具 - 统一CLI管理PLC/Python多技术栈项目"
 authors = [
     { name = "SW008-Cockpit contributors" }
