@@ -562,7 +562,7 @@ def cmd_create(
         with ProjectService(app_ctx.workspace_root).reserve_project_destination(project_id, dest_path):
             if stack == "plc" and (blocker := plc_creation_blocker(app_ctx.workspace_root)):
                 raise ValueError(blocker)
-            tpl_svc.copy_template(template_name, dest_path, data)
+            creation = tpl_svc.copy_template(template_name, dest_path, data)
         # 不再往 PM_SESSION 里写 Spec Snapshot（TD-SW008-583）：PM_SESSION 已退役，读快照的检查也已退役（TD-561）；
         # 以前按 PM_SESSION_<项目号>.md 找文件，共享库模式生成的是 PM_SESSION_<库名>.md，找不到就让建项目退出码 1。
         # 审计日志：记录项目创建操作（电气部门试用期间操作追溯）
@@ -588,6 +588,9 @@ def cmd_create(
         console.print(f"  PLC 型号: {plc_model or '-'}")
         if library_name:
             console.print(f"  库名称: {library_name}")
+        if creation.get("personal_birth_recorded") is True:
+            click.echo("工程已创建，尚未登记。请本人从工程大厅打开该目录，完成个人工作区接管。")
+            return
         # TD-SW008-266 F9：create 不碰治理文件，登记是单独一步（pm orient / 批准 / 开 Work 都要先登记）
         console.print(
             f"[cyan]下一步:[/cyan] 由用户或主执行在控制根登记（main.py project register {project_id}，"

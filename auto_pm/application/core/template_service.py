@@ -177,10 +177,12 @@ class TemplateService:
             unsafe=True,
         )
 
+        result: dict[str, Any] = {"dest_path": dest_path, "template": template_name, "data": data}
         if birth is not None:
             native_registry.finish_creation(root, birth)
+            result["personal_birth_recorded"] = True
         log.info("项目生成完成: %s", dest_path)
-        return {"dest_path": dest_path, "template": template_name, "data": data}
+        return result
 
     # ── 模板更新 ──────────────────────────────────────────
 
