@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import re
 import zipfile
@@ -67,6 +68,55 @@ def readback_checklist(archive: zipfile.ZipFile, prefix: str) -> None:
     matches = [path for path in archive.namelist() if PureWindowsPath(path) == PureWindowsPath(member)]
     if matches != [member] or archive.read(member) != expected:
         raise ValueError("Missing, duplicate or changed local acceptance checklist")
+
+
+def readback_spec_identity(
+    directory: Path, archive: zipfile.ZipFile, prefix: str, head: str, expected_site: str
+) -> None:
+    """Bind all three CLI outcomes to the downloaded kit, not just a version string."""
+    evidence = directory / "acceptance"
+    proof = json.loads((evidence / "spec-identity.json").read_bytes())
+    build = json.loads(archive.read(prefix + "build.json"))
+    wheel = archive.read(prefix + "wheel/" + build["wheel"])
+    assert proof["commit"] == build["packaging_commit"] == head
+    assert proof["wheel_sha256"] == build["wheel_sha256"] == hashlib.sha256(wheel).hexdigest()
+    assert proof["trial_cli_sha256"] == hashlib.sha256(archive.read(prefix + "trial_cli.py")).hexdigest()
+    assert proof["site"] == expected_site
+    version = proof["version"]
+    assert version == build["product_version"]
+    rel = f"auto_pm-{version}.dist-info/extra_metadata/product.json"
+    with zipfile.ZipFile(io.BytesIO(wheel)) as embedded:
+        identity = embedded.read(rel)
+    assert archive.read(prefix + proof["site"] + "/" + rel) == identity
+    assert proof["identity_sha256"] == hashlib.sha256(identity).hexdigest()
+    assert json.loads(identity) == {"product": "SW008-Cockpit", "version": version, "commit": head}
+    rows = proof["cases"]
+    assert [row["case"] for row in rows] == ["matching", "wrong_commit", "missing_identity"]
+    assert rows[0]["manifest_sha256"] == rows[2]["manifest_sha256"] != rows[1]["manifest_sha256"]
+    assert re.fullmatch("[a-f0-9]{64}", rows[0]["before"])
+    assert re.fullmatch("[a-f0-9]{16}", proof["source_id"])
+    assert re.fullmatch("[a-f0-9]{64}", proof["preference_sha256"])
+    assert rows[1]["target"][:-1] == head[:-1]
+    for row, status in zip(rows, ("passed", "target_mismatch", "unverified"), strict=True):
+        raw = (evidence / f"spec-{row['case']}.stdout").read_bytes()
+        assert hashlib.sha256(raw).hexdigest() == row["stdout_sha256"]
+        report = json.loads(raw)
+        assert re.fullmatch("[a-f0-9]{40}", row["target"])
+        assert (row["target"] != head) == (status == "target_mismatch")
+        assert row["before"] == row["after"] == rows[0]["before"]
+        assert row["exit"] == (0 if status == "passed" else 1)
+        assert row["status"] == report["status"] == status
+        assert report["target_status"] == ("verified" if status == "passed" else status)
+        assert report["product_version"] == "v" + version
+        manifest = (evidence / f"spec-{row['case']}.manifest.json").read_bytes()
+        assert hashlib.sha256(manifest).hexdigest() == report["manifest_sha256"] == row["manifest_sha256"]
+        assert json.loads(manifest)["target"] == {
+            "product": "SW008-Cockpit", "version": "v" + version, "commit": row["target"],
+        }
+        assert report["source_id"] == proof["source_id"] and report["project_id"] == proof["project_id"]
+        assert report["content_status"] == report["project_status"] == "verified"
+        assert report["dry_run"] and not report["updated"] and not report["adoption_allowed"]
+        assert report["approval_status"] == "not_granted"
 
 
 def readback(directory: Path, expected_commit: str) -> None:
@@ -137,6 +187,7 @@ def readback(directory: Path, expected_commit: str) -> None:
         assert z.testzip() is None
         prefix = "SW008-Cockpit-Trial/"
         readback_checklist(z, prefix)
+        readback_spec_identity(directory, z, prefix, expected_commit, "runtime/Lib/site-packages")
         wheels = [name for name in z.namelist() if name.startswith(prefix + "wheel/") and name.endswith(".whl")]
         assert len(wheels) == 1
         assert hashlib.sha256(z.read(wheels[0])).hexdigest() == wheel["wheel_sha256"] == package["wheel_sha256"]
