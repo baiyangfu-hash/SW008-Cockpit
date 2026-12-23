@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -62,6 +63,25 @@ class SpecVault:
             raise SpecVaultError(f"路径超出共享规范库 {self.root}：{path}")
         return resolved
 
+    def _document_exists(self, parts: tuple[str, ...]) -> bool:
+        """只有明确缺失才可换用另一种相对路径，不能把访问故障或链接当作缺失。"""
+        path = self.root
+        for index, part in enumerate(parts):
+            path = path / part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise SpecVaultError(f"无法核实规范路径：{path}") from exc
+            attributes = getattr(info, "st_file_attributes", 0)
+            if stat.S_ISLNK(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SpecVaultError(f"规范路径含链接或重解析点：{path}")
+            expected = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
+            if not expected(info.st_mode):
+                raise SpecVaultError(f"规范路径类型不符：{path}")
+        return True
+
     def resolve_document(self, canonical_path: str) -> Path:
         if not isinstance(canonical_path, str) or not canonical_path.strip() or "\x00" in canonical_path:
             raise SpecVaultError("登记表缺少有效的 canonical_path")
@@ -76,6 +96,7 @@ class SpecVault:
         if ".." in parts.parts:
             raise SpecVaultError(f"规范路径含上级目录：{canonical_path}")
 
+        root_prefixed = False
         if Path(raw).is_absolute() and Path(raw).is_relative_to(self.root):
             parts = PureWindowsPath(Path(raw).relative_to(self.root))
         elif parts.anchor:
@@ -85,11 +106,13 @@ class SpecVault:
                 raise SpecVaultError(f"无法核实旧规范库绝对路径：{canonical_path}")
             path_type = PureWindowsPath if PureWindowsPath(recorded).drive or "\\" in recorded else PurePosixPath
             old_root = path_type(recorded)
-            old_path = path_type(raw)
+            recorded_path = path_type(raw)
             prefix = old_root / LEGACY_VAULT_DIR
-            if not old_root.is_absolute() or not old_path.is_relative_to(prefix):
+            if not old_root.is_absolute() or not recorded_path.is_relative_to(prefix):
                 raise SpecVaultError(f"绝对路径不在登记表记录的旧规范库内：{canonical_path}")
-            parts = PureWindowsPath(*old_path.relative_to(prefix).parts)
+            parts = PureWindowsPath(*recorded_path.relative_to(prefix).parts)
+        elif len(parts.parts) > 1 and parts.parts[0] == self.root.name:
+            root_prefixed = True
         elif parts.parts and parts.parts[0] == LEGACY_VAULT_DIR:
             parts = PureWindowsPath(*parts.parts[1:])
         if not parts.parts or any(
@@ -97,6 +120,16 @@ class SpecVault:
             for part in parts.parts
         ):
             raise SpecVaultError(f"无效的规范文件路径：{canonical_path}")
+        if root_prefixed:
+            # 登记路径可能已包含所选库名。只在库内比较两个精确位置，不搜索父目录。
+            suffix = parts.parts[1:]
+            if suffix[0] == self.root.name:
+                raise SpecVaultError(f"规范路径重复包含库名：{canonical_path}")
+            direct = self._document_exists(parts.parts)
+            if self._document_exists(suffix):
+                if direct:
+                    raise SpecVaultError(f"规范路径存在两份候选正文：{canonical_path}")
+                return self._inside(self.root.joinpath(*suffix))
         return self._inside(self.root.joinpath(*parts.parts))
 
     def status(self) -> str:
