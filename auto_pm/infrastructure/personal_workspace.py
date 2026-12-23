@@ -487,6 +487,23 @@ def register_personal_workspace(
         raise PersonalWorkspaceError(f"无法绑定个人工作区：{error}") from error
 
 
+def verify_detached_git_slot(folder: Path, slot: Path) -> GitRebindPlan:
+    """Verify an existing direct binding only. The caller still checks governance."""
+    root = require_safe_workspace_path(Path(folder.anchor), folder, label="原工程目录")
+    plain, current = checkout_identities(root)
+    bucket = _path_bucket(root)
+    if (plain[:24] == current[:24] or slot != bucket / current[:24]
+            or personal_state_root(root, include_detached=True) != slot):
+        raise PersonalWorkspaceError("原 Git 工程登记已改变，原账本已保留。")
+    require_control_root(root)
+    if _identity_record(slot, _GIT_BINDING) != {"schema": 1, "git_identity": current}:
+        raise PersonalWorkspaceError("受管 Git 身份已改变，原账本已保留。")
+    detached = require_safe_workspace_path(slot, slot / _DETACHED, label="解除接管记录")
+    if not detached.is_file() or any(other != slot and len(other.name) == 24 for other in bucket.iterdir()):
+        raise PersonalWorkspaceError("无法核实唯一的已解除登记。")
+    return GitRebindPlan(root, slot, current, detached=True)
+
+
 def preview_git_rebind(workspace_root: str | Path) -> GitRebindPlan:
     """Prove the original directory from its pre-Git filesystem identity."""
     try:

@@ -37,8 +37,9 @@ def _check_conversion_boundary(root: Path, slot: Path) -> None:
         raise PersonalWorkspaceError("原工作空间还有独立登记的子工程。请保留原记录，先核对子工程的 Git 边界。")
 
 
-def preview_git_recovery(folder: Path) -> GitRebindPlan:
-    plan = preview_git_rebind(folder)
+def preview_git_recovery(folder: Path, *, direct_slot: Path | None = None) -> GitRebindPlan:
+    plan = (preview_git_rebind(folder) if direct_slot is None
+            else personal_workspace.verify_detached_git_slot(folder, direct_slot))
     _check_conversion_boundary(plan.root, plan.slot)
     if plan.detached and personal_workspace.enclosing_personal_workspace(plan.root) is not None:
         raise PersonalWorkspaceError("此目录属于原工作空间，请在原窗口核对子登记。")
