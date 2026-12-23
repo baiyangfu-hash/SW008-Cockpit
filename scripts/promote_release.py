@@ -24,6 +24,19 @@ from typing import Any, BinaryIO, Literal, cast, overload
 
 ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
 CHECKSUM_NAME = "SHA256SUMS.txt"
+STABLE_NOTICE = "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留原程序目录和个人账本以备核查。"
+RC_NOTICE = ("关闭旧程序，仅用新目录内的驾驶舱打开原有的独立演练工作空间。"
+             "没有演练工作空间时跳过升级验证，请勿打开或写入真实业务工程。保留原程序目录和个人账本以备核查。")
+
+# One reviewed draft only. None of these pins or the replacement text are dispatch inputs.
+REFRESH_SOURCE = ("baiyangfu-hash/SW008-Cockpit", "v1.5.4-rc.1", "ddeab25e0768ce2693e6454d628a3e5d6344aed5", 51357937385)
+REFRESH_DRAFT = 494829416
+REFRESH_ARTIFACT = 17678245442
+REFRESH_BODY = (2975, "37326beea07c15e3503b6d8b3232f58486f3d1a3deb8628a766b66ac11e24152")
+REFRESH_ASSETS = {
+    ZIP_NAME: (928905533, 353414219, "sha256:5ad1e7ee0d87b04e1201c413e43ff0534741b1d255bba82e4d3b5fa5edb59f63"),
+    CHECKSUM_NAME: (928905460, 96, "sha256:3872ca65af2d5c27753e26130d51cd62186c0adc4a5e9205c6260fdd53e6b31c"),
+}
 SOURCE_WORKFLOW = ".github/workflows/standalone.yml"
 JOBS = {
     "windows-installed-wheel",
@@ -152,7 +165,9 @@ def input_identity(tag: str, commit: str, run_id: int | str) -> None:
     require(re.fullmatch(r"[1-9][0-9]*", str(run_id)), "Expected a positive Actions run ID")
 
 
-def source_artifact(api: GitHub, tag: str, commit: str, run_id: int | str, branch: str) -> JsonObject:
+def source_artifact(
+    api: GitHub, tag: str, commit: str, run_id: int | str, branch: str, *, refresh: bool = False,
+) -> JsonObject:
     qbranch = urllib.parse.quote(branch, safe="")
     comparison = api.get(f"compare/{commit}...{qbranch}?per_page=1")
     require(comparison["status"] in {"ahead", "identical"} and comparison["merge_base_commit"]["sha"] == commit,
@@ -167,6 +182,8 @@ def source_artifact(api: GitHub, tag: str, commit: str, run_id: int | str, branc
             "Source must be a manual standalone Windows acceptance on the default branch at the requested commit")
     require(run["status"] == "completed" and run["conclusion"] == "success", "Source run did not complete successfully")
     attempt = run["run_attempt"]
+    if refresh:
+        require(run["id"] == int(run_id) and attempt == 1, "Expected original RC run and attempt 1")
     jobs = api.all(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
     for name in JOBS:
         matches = [j for j in jobs if j["name"] == name]
@@ -179,6 +196,8 @@ def source_artifact(api: GitHub, tag: str, commit: str, run_id: int | str, branc
             and artifact["workflow_run"]["id"] == int(run_id) and artifact["workflow_run"]["head_sha"] == commit
             and re.fullmatch(r"sha256:[a-f0-9]{64}", artifact.get("digest") or ""),
             "Artifact identity, digest, expiry or workflow binding is invalid")
+    if refresh:
+        require(artifact["id"] == REFRESH_ARTIFACT, "Expected original RC artifact")
     return artifact
 
 
@@ -206,7 +225,7 @@ class Candidate:
                 "验收包括打开原工程、续办既有任务和工作空间隔离。"
                 "旧版回读记录仅在合成工程中验证，不构成业务回退承诺。实际操作以本版「回退范围」为准。\n\n"
                 f"需要升级时，下载 `{ZIP_NAME}`，与 `{CHECKSUM_NAME}` 核对校验值，完整解压到新目录。"
-                "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留原程序目录和个人账本以备核查。\n\n"
+                f"{RC_NOTICE if '-rc.' in self.tag else STABLE_NOTICE}\n\n"
                 f"[版本改动](https://github.com/{repo}/compare/{prev_commit}...{self.commit}) · "
                 f"[Windows 验收记录](https://github.com/{repo}/actions/runs/{self.run_id})\n\n"
                 f"产品提交 `{self.commit}`\n\n"
@@ -318,6 +337,7 @@ def empty_actions_upload(asset: JsonObject) -> bool:
 
 def inspect_assets(
     api: GitHub, release: JsonObject, candidate: Candidate,
+    *, pins: dict[str, tuple[int, int, str]] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     """Missing files may be uploaded. Only an empty Actions-created starter on our draft may be reclaimed."""
     existing: set[str] = set()
@@ -325,6 +345,9 @@ def inspect_assets(
     for asset in api.all(f"releases/{release['id']}/assets"):
         name = asset["name"]
         require(name in candidate.assets and name not in existing, f"Unexpected release asset: {name}")
+        if pins is not None:
+            require(pins.get(name) == (asset["id"], asset["size"], asset.get("digest")),
+                    f"Reviewed RC asset changed: {name}")
         existing.add(name)
         if release["draft"] and empty_actions_upload(asset):
             starters[name] = asset["id"]
@@ -394,9 +417,51 @@ def promote(api: GitHub, candidate: Candidate, mode: str) -> str:
     return f"Published and verified: {result['html_url']}"
 
 
+def refresh_rc_notice(api: GitHub, candidate: Candidate, branch: str) -> str:
+    """Reconcile only the reviewed instruction on the original, still-private RC."""
+    require((api.repo, candidate.tag, candidate.commit, candidate.run_id) == REFRESH_SOURCE
+            and candidate.artifact_id == REFRESH_ARTIFACT and candidate.previous[2] == "1.5.3",
+            "Wrong RC source or upgrade baseline")
+    new = candidate.identity(api.repo)
+    require(new.count(RC_NOTICE) == 1 and STABLE_NOTICE not in new, "Ambiguous RC instruction")
+    old = new.replace(RC_NOTICE, STABLE_NOTICE, 1)
+    raw = old.encode("utf-8")
+    require((len(raw), hashlib.sha256(raw).hexdigest()) == REFRESH_BODY, "Original RC body does not match review")
+    path = f"releases/{REFRESH_DRAFT}"
+    expected = {"id": REFRESH_DRAFT, "tag_name": candidate.tag, "target_commitish": candidate.commit,
+                "name": f"SW008-Cockpit {candidate.tag}", "draft": True, "prerelease": True}
+
+    def read_checked() -> str:
+        artifact = source_artifact(api, candidate.tag, candidate.commit, candidate.run_id, branch, refresh=True)
+        require(artifact["digest"] == "sha256:" + candidate.archive_digest, "Reviewed Windows artifact changed")
+        require(tag_commit(api, candidate.tag) is None, "RC tag already exists")
+        releases = api.all("releases")
+        matches = [r for r in releases if r["tag_name"] == candidate.tag]
+        require(len(matches) == 1 and matches_release(matches[0], expected), "Wrong or missing private RC draft")
+        check_previous_release(api, candidate, releases)
+        require(not inspect_assets(api, matches[0], candidate, pins=REFRESH_ASSETS)[0], "Incomplete RC assets")
+        current = api.get(path)
+        require(matches_release(current, expected) and current["body"] == matches[0]["body"]
+                and current["body"] in (old, new), "RC draft changed since review")
+        # The draft response itself must agree with the separately paginated asset list.
+        assets = current["assets"]
+        require(len(assets) == len(REFRESH_ASSETS)
+                and {a["name"]: (a["id"], a["size"], a.get("digest")) for a in assets if a["state"] == "uploaded"}
+                == REFRESH_ASSETS, "RC assets changed at final read")
+        return cast(str, current["body"])
+
+    if read_checked() == new:
+        return "RC notice already verified. No change."
+    # Never retry a write. Reconcile an uncertain outcome by inspection before another dispatch.
+    result = api.change("PATCH", path, {"body": new})
+    require(read_checked() == new and matches_release(result, {**expected, "body": new}),
+            "RC notice update could not be confirmed")
+    return "Updated and verified only the private RC notice. Human review still required."
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["verify", "prepare-draft", "publish-reviewed"])
+    parser.add_argument("mode", choices=["verify", "prepare-draft", "refresh-rc-notice", "publish-reviewed"])
     parser.add_argument("tag")
     parser.add_argument("commit")
     parser.add_argument("run_id")
@@ -406,10 +471,13 @@ def main() -> None:
     branch = api.get("")["default_branch"]
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_REF") == "refs/heads/" + branch,
             "Release promotion requires manual dispatch on the default branch")
-    artifact = source_artifact(api, args.tag, args.commit, args.run_id, branch)
+    refresh = args.mode == "refresh-rc-notice"
+    if refresh:
+        require((api.repo, args.tag, args.commit, int(args.run_id)) == REFRESH_SOURCE, "Unexpected RC refresh request")
+    artifact = source_artifact(api, args.tag, args.commit, args.run_id, branch, refresh=refresh)
     with tempfile.TemporaryDirectory(prefix="sw008-release-") as temp:
         candidate = prepare_candidate(api, args.tag, args.commit, args.run_id, artifact, Path(temp))
-        print(promote(api, candidate, args.mode))
+        print(refresh_rc_notice(api, candidate, branch) if refresh else promote(api, candidate, args.mode))
 
 
 if __name__ == "__main__":
