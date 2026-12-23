@@ -47,6 +47,28 @@ def test_linux_lockfiles_use_exact_pins_and_match_windows_pyside6_version() -> N
     assert gui_pins["shiboken6"] == win_pins["shiboken6"]
 
 
+def test_source_extends_gui_without_overriding_existing_pins() -> None:
+    gui = parse_lockfile(REPO_ROOT / LOCKFILE_BY_PROFILE["gui"])
+    source = parse_lockfile(REPO_ROOT / LOCKFILE_BY_PROFILE["source"])
+    assert gui.items() <= source.items()
+    assert {"pydantic-core", "jinja2", "markdown-it-py", "platformdirs"} <= source.keys()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or sys.version_info[:2] != (3, 12), reason="Linux CPython 3.12")
+def test_source_missing_or_foreign_directory_stops_without_installing(tmp_path: Path) -> None:
+    target = tmp_path / "empty"
+    args = [sys.executable, "-I", "-B", str(REPO_ROOT / "scripts/linux_dev_env.py"), "source", "--venv", str(target)]
+    missing = subprocess.run(args, capture_output=True, text=True, check=False)
+    assert missing.returncode == 1 and json.loads(missing.stdout)["ok"] is False
+    assert not target.exists()
+    target.mkdir()
+    marker = target / "keep"
+    marker.write_bytes(b"existing")
+    foreign = subprocess.run([*args, "--setup"], capture_output=True, text=True, check=False)
+    assert foreign.returncode == 1 and json.loads(foreign.stdout)["ok"] is False
+    assert list(target.iterdir()) == [marker] and marker.read_bytes() == b"existing"
+
+
 def test_parse_lockfile_rejects_unpinned_specifiers(tmp_path: Path) -> None:
     bad = tmp_path / "bad.txt"
     bad.write_text("mypy>=1,<3\n", encoding="utf-8")
@@ -92,7 +114,7 @@ def test_resolve_check_targets_always_covers_three_qt_files_in_gui_profile_even_
 def test_cli_entrypoint_help_and_missing_venv_json_error(tmp_path: Path) -> None:
     """Invoke the real stdlib-only CLI entrypoint directly to catch parser/argument bugs."""
     script = str(REPO_ROOT / "scripts" / "linux_dev_env.py")
-    for args in (["--help"], ["setup", "--help"], ["check", "--help"]):
+    for args in (["--help"], ["setup", "--help"], ["check", "--help"], ["source", "--help"]):
         proc = subprocess.run(
             [sys.executable, "-I", "-S", script, *args],
             capture_output=True,
