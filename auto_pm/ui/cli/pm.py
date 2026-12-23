@@ -210,6 +210,12 @@ def _live_run_owners(root: str, project_id: str) -> OwnerLookup | None:
         return None
 
 
+_CLAIM_LIST_HINT = (
+    "沿用本次 CLI 入口、工作区和控制根参数，将 `pm` 及其后全部参数换为 `claim list` 联网核对占位。"
+    "离线用 `claim list --no-fetch`，仅查本机缓存，结果可能过期，不能据此认定无人占位。"
+)
+
+
 def _claims_notice(root: str, scope_paths: tuple[str, ...], *, echo: bool = True) -> list[dict[str, object]]:
     """Other parties' active claims from the last fetch (no network here), and the ones that overlap this project's scope (D-39).
 
@@ -236,8 +242,7 @@ def _claims_notice(root: str, scope_paths: tuple[str, ...], *, echo: bool = True
             click.echo(f"ℹ️ [领卡占位] {text}", err=True)
     if echo and active:
         click.echo(
-            "ℹ️ [领卡占位] 以上是本机上次抓取的记录（这条提示不联网），之后可能已放下或被收回；"
-            "以 `main.py claim list`（联网）为准",
+            f"ℹ️ [领卡占位] 以上是本机上次抓取的记录（这条提示不联网），之后可能已放下或被收回。{_CLAIM_LIST_HINT}",
             err=True,
         )
     return result
@@ -1887,7 +1892,7 @@ def _no_ledger_line(ctx: click.Context, as_json: bool) -> None:
     if missing:
         click.echo(
             "⚠️ [无账本] 这个克隆没有 .auto-pm/continuity.db（云端会话或不是账本主机）：上面的 work/run 只是没查到，不代表没有；"
-            "账本只在账本主机写，这里不要执行 continuity、pm 写命令；跨机的占位看 main.py claim list",
+            f"账本只在账本主机写，这里不要执行 continuity、pm 写命令。{_CLAIM_LIST_HINT}",
             err=as_json,
         )
 
