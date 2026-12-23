@@ -1862,7 +1862,7 @@ def _memory_gate_line(ctx: click.Context, as_json: bool) -> None:
         app_ctx: AppContext = ctx.find_root().obj
         status = memory_gate_status.read_gate_status(workspace_root=Path(app_ctx.workspace_root))
     except Exception as error:  # a hint must never stop the command it decorates
-        click.echo(f"⚠️ [总闸] 未能读取总闸状态：{type(error).__name__}", err=True)
+        click.echo(f"⚠️ [总闸] 状态未核验（{type(error).__name__}）。{memory_gate_status.GATE_REVIEW_HINT}", err=True)
         return
     if status is not None:
         click.echo(status.line(), err=as_json)

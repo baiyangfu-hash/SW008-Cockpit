@@ -158,6 +158,11 @@ def _legacy_workspace_config_path() -> Path:
 
 def read_workspace_preference() -> Path | None:
     """读取有效的工作空间偏好，兼容安装目录中的旧记录。"""
+    return _workspace_preference()[0]
+
+
+def _workspace_preference() -> tuple[Path | None, bool]:
+    """Return the preferred root and distinguish an unusable install record from no record."""
     user_config = Path(get_config_file_path())
     for config_file in (user_config, _legacy_workspace_config_path()):
         try:
@@ -168,10 +173,14 @@ def read_workspace_preference() -> Path | None:
             if configured:
                 workspace = _absolute_from(config_file.parent, configured)
                 if workspace.is_dir():
-                    return workspace
-        except (OSError, ValueError):
+                    return workspace, False
+        except FileNotFoundError:
             continue
-    return None
+        except (OSError, ValueError):
+            pass
+        if config_file != user_config:
+            return None, True
+    return None, False
 
 
 def write_workspace_preference(workspace: str) -> None:
@@ -217,9 +226,6 @@ def _absolute_from(base: Path, value: str | Path) -> Path:
 
 
 def _discover_workspace(caller: Path) -> Path:
-    configured = read_workspace_preference()
-    if configured is not None:
-        return configured
     home = Path.home()
     for parent in (caller, *caller.parents):
         if parent != caller and (parent == home or parent == parent.parent):
@@ -236,14 +242,19 @@ class WorkspacePaths:
     workspace_root: Path
     control_root: Path
     runtime_root: Path
+    stale_install_preference: bool = False
 
     @classmethod
     def resolve(cls, workspace: str = "", control_root: str = "") -> WorkspacePaths:
         caller = Path(os.path.abspath(os.environ.get("AUTO_PM_CALLER_CWD") or os.getcwd()))
         selected = workspace or os.environ.get("AUTO_PM_WORKSPACE", "")
-        workspace_path = _absolute_from(caller, selected) if selected else _discover_workspace(caller)
+        if selected:
+            workspace_path, stale = _absolute_from(caller, selected), False
+        else:
+            configured, stale = _workspace_preference()
+            workspace_path = configured or _discover_workspace(caller)
         control_path = _absolute_from(caller, control_root) if control_root else workspace_path
-        return cls(workspace_path, control_path, Path(__file__).resolve().parents[3])
+        return cls(workspace_path, control_path, Path(__file__).resolve().parents[3], stale)
 
     @property
     def state_root(self) -> Path:

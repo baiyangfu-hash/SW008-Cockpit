@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
+from click.testing import CliRunner
 
+from auto_pm.app_context import AppContext
 from auto_pm.application.core import paths
 from auto_pm.application.core.protocols import ProjectServiceProtocol
 from auto_pm.application.workbench_facade import WorkbenchFacade
+from auto_pm.ui.cli.__main__ import cli
 
 
 @pytest.fixture
@@ -92,6 +96,115 @@ def test_unusable_workspace_preferences_fall_back_to_discovery(
 
     legacy.write_text(str(file_path), encoding="utf-8")
     assert paths.WorkspacePaths.resolve().workspace_root == caller
+
+
+def test_cli_distinguishes_missing_and_stale_install_preferences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preference_locations: tuple[Path, Path],
+) -> None:
+    config, legacy = preference_locations
+    a, b = tmp_path / "A", tmp_path / "B"
+    for root, pid in ((a, "SW-2099-881"), (b, "SW-2099-882")):
+        (root / ".auto-pm").mkdir(parents=True)
+        (root / ".copier-answers.yml").write_text(
+            f"project_id: {pid}\nproject_name: {root.name}\nstack: python\n", encoding="utf-8"
+        )
+    caller = b / "start"
+    caller.mkdir()
+    monkeypatch.setenv("AUTO_PM_CALLER_CWD", str(caller))
+    monkeypatch.delenv("AUTO_PM_CONTROL_ROOT", raising=False)
+
+    def listing(expected: Path, *args: str, warn: bool = False) -> None:
+        result = CliRunner().invoke(cli, [*args, "project", "list", "--json"])
+        assert result.exit_code == 0, result.output
+        assert [Path(row["path"]) for row in json.loads(result.stdout)] == [expected]
+        assert ("旧安装" in result.stderr) is warn
+        if warn:
+            assert "只读" in result.stderr and "-w" in result.stderr and "启动目录" in result.stderr
+            assert "missing-private" not in result.stderr
+
+    listing(b)
+    legacy.write_text(str(a), encoding="utf-8")
+    listing(a)
+    listing(b, "-w", str(b))
+    legacy.write_text(str(tmp_path / "missing-private"), encoding="utf-8")
+    old = legacy.read_bytes()
+    listing(b, warn=True)
+    listing(a, "-w", str(a))
+    assert legacy.read_bytes() == old and not config.exists()
+    paths.write_workspace_preference(str(a))
+    listing(a)
+
+
+@pytest.mark.parametrize("record", [b"missing-private", b"  ", b"\xff"])
+def test_stale_install_preference_stops_before_context_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preference_locations: tuple[Path, Path], record: bytes,
+) -> None:
+    config, legacy = preference_locations
+    legacy.write_bytes(record)
+    monkeypatch.setenv("AUTO_PM_CALLER_CWD", str(tmp_path))
+    # Even project show writes AI context. No callback may run on an implicit fallback.
+    from auto_pm.ui.cli.project import cmd_show
+
+    monkeypatch.setattr(cmd_show, "callback", lambda **kwargs: pytest.fail("unexpected dispatch"))
+    for context in (None, AppContext()):
+        result = CliRunner().invoke(cli, ["project", "show", "SW-2099-882", "--json"], obj=context)
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.stdout)["code"] == "STALE_INSTALL_WORKSPACE"
+        assert "未执行" in result.stderr and "-w" in result.stderr
+        assert "missing-private" not in result.output and str(tmp_path) not in result.output
+    assert legacy.read_bytes() == record and not config.exists()
+
+
+@pytest.mark.parametrize("args", [["project", "recycle-list", "--json"], ["handoff", "list", "--json-output"]])
+def test_stale_workspace_json_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preference_locations: tuple[Path, Path], args: list[str],
+) -> None:
+    config, legacy = preference_locations
+    workspace = tmp_path / "synthetic"
+    (workspace / ".auto-pm").mkdir(parents=True)
+    monkeypatch.setenv("AUTO_PM_CALLER_CWD", str(workspace))
+    monkeypatch.delenv("AUTO_PM_CONTROL_ROOT", raising=False)
+    runner = CliRunner()
+    clean = runner.invoke(cli, args)
+    assert clean.exit_code == 0 and json.loads(clean.stdout) == []
+
+    legacy.write_bytes(b"missing-private")
+    plain = runner.invoke(cli, args[:-1])
+    refused = runner.invoke(cli, args)
+    assert plain.exit_code == refused.exit_code == 1 and plain.stdout == ""
+    assert refused.stderr == plain.stderr and "-w" in refused.stderr
+    assert "missing-private" not in refused.output
+    assert json.loads(refused.stdout) == {
+        "ok": False, "code": "STALE_INSTALL_WORKSPACE", "message": refused.stderr.strip(),
+    }
+
+    explicit = runner.invoke(cli, ["-w", str(workspace), *args])
+    assert explicit.exit_code == 0 and explicit.stdout == clean.stdout and explicit.stderr == clean.stderr
+    assert legacy.read_bytes() == b"missing-private" and not config.exists()
+
+
+def test_direct_cli_resolvers_also_stop_before_using_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preference_locations: tuple[Path, Path],
+) -> None:
+    from auto_pm.ui.cli import continuity_backup, release
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("unexpected dispatch")
+
+    _, legacy = preference_locations
+    legacy.write_text("missing-private", encoding="utf-8")
+    monkeypatch.setenv("AUTO_PM_CALLER_CWD", str(tmp_path))
+    monkeypatch.setattr(release, "check_for_updates", unexpected)
+    monkeypatch.setattr(continuity_backup, "inspect_backup_copy", unexpected)
+    for args in (
+        ["release", "check-update"],
+        ["continuity", "inspect-backup-copy", "sample", "--sha256", "0" * 64, "--output-dir", "out"],
+    ):
+        for context in (None, AppContext()):
+            result = CliRunner().invoke(cli, [*args, "--json"], obj=context)
+            assert result.exit_code == 1, result.output
+            assert json.loads(result.stdout)["code"] == "STALE_INSTALL_WORKSPACE"
+            assert "未执行" in result.stderr and "-w" in result.stderr
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows normalizes trailing spaces in directory names")
