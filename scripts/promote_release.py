@@ -33,6 +33,8 @@ REFRESH_SOURCE = ("baiyangfu-hash/SW008-Cockpit", "v1.5.4-rc.1", "ddeab25e0768ce
 REFRESH_DRAFT = 494829416
 REFRESH_ARTIFACT = 17678245442
 REFRESH_BODY = (2975, "37326beea07c15e3503b6d8b3232f58486f3d1a3deb8628a766b66ac11e24152")
+REVIEWED_RC_BODY = (3086, "f944fa95613b32b4f095cd964bfc0a8b6fd2b6e39ad0f364cb16b56a18345809")
+UNTAGGED_RC = "untagged-65756f3401f7d7cd5832"
 REFRESH_ASSETS = {
     ZIP_NAME: (928905533, 353414219, "sha256:5ad1e7ee0d87b04e1201c413e43ff0534741b1d255bba82e4d3b5fa5edb59f63"),
     CHECKSUM_NAME: (928905460, 96, "sha256:3872ca65af2d5c27753e26130d51cd62186c0adc4a5e9205c6260fdd53e6b31c"),
@@ -410,15 +412,19 @@ def promote(api: GitHub, candidate: Candidate, mode: str) -> str:
     require(not inspect_assets(api, current, candidate)[0], "Draft assets changed after inspection")
     require(tag_commit(api, candidate.tag) in {None, candidate.commit}, "Tag changed after inspection")
     check_previous_release(api, candidate, api.all("releases"))
-    result = api.change("PATCH", f"releases/{release['id']}", {"draft": False, "prerelease": prerelease, "make_latest": "false" if prerelease else "true"})
+    # GitHub can drop a draft's tag association when tag_name is omitted on edit.
+    result = api.change("PATCH", f"releases/{release['id']}", {
+        "tag_name": candidate.tag, "draft": False, "prerelease": prerelease,
+        "make_latest": "false" if prerelease else "true",
+    })
     require(not result["draft"] and matches_release(result, desired) and tag_commit(api, candidate.tag) == candidate.commit,
             "Published release could not be verified")
     require(not inspect_assets(api, result, candidate)[0], "Published assets could not be verified")
     return f"Published and verified: {result['html_url']}"
 
 
-def refresh_rc_notice(api: GitHub, candidate: Candidate, branch: str) -> str:
-    """Reconcile only the reviewed instruction on the original, still-private RC."""
+def update_rc_draft(api: GitHub, candidate: Candidate, branch: str, *, restore_tag: bool) -> str:
+    """Allow exactly one reviewed transition on the original, still-private RC."""
     require((api.repo, candidate.tag, candidate.commit, candidate.run_id) == REFRESH_SOURCE
             and candidate.artifact_id == REFRESH_ARTIFACT and candidate.previous[2] == "1.5.3",
             "Wrong RC source or upgrade baseline")
@@ -427,41 +433,56 @@ def refresh_rc_notice(api: GitHub, candidate: Candidate, branch: str) -> str:
     old = new.replace(RC_NOTICE, STABLE_NOTICE, 1)
     raw = old.encode("utf-8")
     require((len(raw), hashlib.sha256(raw).hexdigest()) == REFRESH_BODY, "Original RC body does not match review")
+    reviewed = new.encode("utf-8")
+    require((len(reviewed), hashlib.sha256(reviewed).hexdigest()) == REVIEWED_RC_BODY,
+            "Updated RC body does not match review")
     path = f"releases/{REFRESH_DRAFT}"
-    expected = {"id": REFRESH_DRAFT, "tag_name": candidate.tag, "target_commitish": candidate.commit,
-                "name": f"SW008-Cockpit {candidate.tag}", "draft": True, "prerelease": True}
+    expected = {"id": REFRESH_DRAFT, "target_commitish": candidate.commit, "name": f"SW008-Cockpit {candidate.tag}"}
+    initial = (UNTAGGED_RC, new) if restore_tag else (candidate.tag, old)
+    final = (candidate.tag, new)
 
-    def read_checked() -> str:
-        artifact = source_artifact(api, candidate.tag, candidate.commit, candidate.run_id, branch, refresh=True)
-        require(artifact["digest"] == "sha256:" + candidate.archive_digest, "Reviewed Windows artifact changed")
-        require(tag_commit(api, candidate.tag) is None, "RC tag already exists")
-        releases = api.all("releases")
-        matches = [r for r in releases if r["tag_name"] == candidate.tag]
-        require(len(matches) == 1 and matches_release(matches[0], expected), "Wrong or missing private RC draft")
-        check_previous_release(api, candidate, releases)
-        require(not inspect_assets(api, matches[0], candidate, pins=REFRESH_ASSETS)[0], "Incomplete RC assets")
-        current = api.get(path)
-        require(matches_release(current, expected) and current["body"] == matches[0]["body"]
-                and current["body"] in (old, new), "RC draft changed since review")
-        # The draft response itself must agree with the separately paginated asset list.
-        assets = current["assets"]
+    def checked_state(row: JsonObject) -> tuple[str, str]:
+        require(matches_release(row, expected) and row["draft"] is True and row["prerelease"] is True
+                and row["published_at"] is None, "Wrong or published RC draft")
+        assets = row["assets"]
         require(len(assets) == len(REFRESH_ASSETS)
                 and {a["name"]: (a["id"], a["size"], a.get("digest")) for a in assets if a["state"] == "uploaded"}
-                == REFRESH_ASSETS, "RC assets changed at final read")
-        return cast(str, current["body"])
+                == REFRESH_ASSETS, "RC assets changed")
+        state = row["tag_name"], row["body"]
+        require(state in (initial, final), "Unexpected RC draft tag or body")
+        return state
 
-    if read_checked() == new:
-        return "RC notice already verified. No change."
+    def read_checked() -> tuple[str, str]:
+        artifact = source_artifact(api, candidate.tag, candidate.commit, candidate.run_id, branch, refresh=True)
+        require(artifact["digest"] == "sha256:" + candidate.archive_digest, "Reviewed Windows artifact changed")
+        for tag in (candidate.tag, UNTAGGED_RC):
+            require(api.get(f"git/ref/tags/{tag}", optional=True) is None, "Unexpected RC tag reference")
+        releases = api.all("releases")
+        matches = [r for r in releases if r["id"] == REFRESH_DRAFT or r["tag_name"] in (candidate.tag, UNTAGGED_RC)
+                   or r.get("name") == expected["name"]]
+        require(len(matches) == 1, "Missing or conflicting RC draft")
+        listed = checked_state(matches[0])
+        check_previous_release(api, candidate, releases)
+        require(not inspect_assets(api, matches[0], candidate, pins=REFRESH_ASSETS)[0], "Incomplete RC assets")
+        require(checked_state(api.get(path)) == listed, "RC draft changed during readback")
+        return listed
+
+    label = "draft tag" if restore_tag else "notice"
+    if read_checked() == final:
+        return f"RC {label} already verified. No change."
+    patch = {"tag_name": candidate.tag}
+    if not restore_tag:
+        patch["body"] = new
     # Never retry a write. Reconcile an uncertain outcome by inspection before another dispatch.
-    result = api.change("PATCH", path, {"body": new})
-    require(read_checked() == new and matches_release(result, {**expected, "body": new}),
-            "RC notice update could not be confirmed")
-    return "Updated and verified only the private RC notice. Human review still required."
+    result = api.change("PATCH", path, patch)
+    require(checked_state(result) == final, "RC update response does not confirm the reviewed draft")
+    require(read_checked() == final, "RC draft update could not be confirmed")
+    return f"Updated and verified only the private RC {label}. Human review still required."
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["verify", "prepare-draft", "refresh-rc-notice", "publish-reviewed"])
+    parser.add_argument("mode", choices=["verify", "prepare-draft", "refresh-rc-notice", "restore-rc-draft-tag", "publish-reviewed"])
     parser.add_argument("tag")
     parser.add_argument("commit")
     parser.add_argument("run_id")
@@ -471,13 +492,16 @@ def main() -> None:
     branch = api.get("")["default_branch"]
     require(os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("GITHUB_REF") == "refs/heads/" + branch,
             "Release promotion requires manual dispatch on the default branch")
-    refresh = args.mode == "refresh-rc-notice"
+    refresh = args.mode in ("refresh-rc-notice", "restore-rc-draft-tag")
     if refresh:
-        require((api.repo, args.tag, args.commit, int(args.run_id)) == REFRESH_SOURCE, "Unexpected RC refresh request")
+        require((api.repo, args.tag, args.commit, int(args.run_id)) == REFRESH_SOURCE, "Unexpected RC draft request")
     artifact = source_artifact(api, args.tag, args.commit, args.run_id, branch, refresh=refresh)
     with tempfile.TemporaryDirectory(prefix="sw008-release-") as temp:
         candidate = prepare_candidate(api, args.tag, args.commit, args.run_id, artifact, Path(temp))
-        print(refresh_rc_notice(api, candidate, branch) if refresh else promote(api, candidate, args.mode))
+        if refresh:
+            print(update_rc_draft(api, candidate, branch, restore_tag=args.mode == "restore-rc-draft-tag"))
+        else:
+            print(promote(api, candidate, args.mode))
 
 
 if __name__ == "__main__":
