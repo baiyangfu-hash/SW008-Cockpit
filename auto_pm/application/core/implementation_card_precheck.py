@@ -24,7 +24,7 @@ import re
 import subprocess
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from auto_pm.application.core import implementation_card_baseline as card_baseline
 from auto_pm.application.core import implementation_card_basis as basis
@@ -135,22 +135,11 @@ def _git_ok(root: Path, *args: str) -> tuple[bool, str]:
     return result.returncode == 0, result.stdout.strip()
 
 
-def _normalized(path: str) -> str | None:
-    """Canonical workspace-relative POSIX path, or None when traversing/absolute."""
-
-    candidate = path.strip().replace("\\", "/")
-    while candidate.startswith("./"):
-        candidate = candidate[2:]
-    parts = PurePosixPath(candidate).parts
-    if not candidate or candidate.startswith("/") or ".." in parts or re.match(r"^[A-Za-z]:", candidate):
-        return None
-    return "/".join(parts)
-
-
 def _join(root: str, relative: str) -> str | None:
-    if root in {"", "."}:
-        return _normalized(relative)
-    return _normalized(f"{root}/{relative}")
+    path = card_tier.normalized_relative(relative)
+    if path is None or root in {"", "."}:
+        return path
+    return card_tier.normalized_relative(f"{root}/{path}")
 
 
 def _baseline_findings(
@@ -340,7 +329,7 @@ def _parse_path_tables(
             if quoted is None:
                 findings.append(PrecheckFinding("path_table", where, "路径单元格缺少反引号包裹的相对路径"))
                 continue
-            relative = quoted.group(1).strip()
+            relative = quoted.group(1)
             state = _state_of(row[state_column])
             if _PLACEHOLDER.search(relative):
                 findings.append(PrecheckFinding("placeholder", relative, "路径仍是占位符"))
@@ -350,7 +339,7 @@ def _parse_path_tables(
                     PrecheckFinding("path_table", relative, f"基线状态只允许 存在/计划新增/运行态，实际为: {state or '空'}（这一行不会计入可改范围；整张表都无效时 `pr open` 只会报“没有列出任何路径”）")
                 )
                 continue
-            resolved = _normalized(relative) if state == BASELINE_RUNTIME else _join(path_root or ".", relative)
+            resolved = _join("." if state == BASELINE_RUNTIME else path_root, relative)
             if resolved is None:
                 findings.append(PrecheckFinding("path_table", relative, "路径必须是不含 .. 的相对路径"))
                 continue
@@ -419,7 +408,7 @@ def precheck_markdown_card(
     elif _PLACEHOLDER.search(path_root_raw):
         findings.append(PrecheckFinding("placeholder", "路径根", f"路径根仍是占位符: {path_root_raw}"))
     else:
-        normalized_root = "." if path_root_raw.strip() in {".", "./"} else _normalized(path_root_raw)
+        normalized_root = "." if path_root_raw.strip() in {".", "./"} else card_tier.normalized_relative(path_root_raw)
         if normalized_root is None:
             findings.append(PrecheckFinding("header", "路径根", f"路径根必须是控制根内的相对路径: {path_root_raw}"))
         else:
@@ -556,7 +545,7 @@ def _sibling_findings(
             continue  # this card goes first; the sibling waits for it
         lines = sibling.card_file.read_text(encoding="utf-8").splitlines()
         declared = _machine_header(lines)["路径根"]
-        root = _normalized(declared[0]) if declared and declared[0] not in {".", "./"} else None
+        root = card_tier.normalized_relative(declared[0]) if declared and declared[0] not in {".", "./"} else None
         sibling_root = root or ("." if declared else project_root)
         sibling_paths, sibling_problems = _parse_path_tables(lines, sibling_root, str(sibling.card_file))
         if any(item.rule in {"path_table", "placeholder"} for item in sibling_problems):
@@ -632,7 +621,7 @@ def scopes_outside_card(scope_paths: Iterable[str], report: PrecheckReport) -> l
     allowed = [item.path for item in report.paths]
     outside: list[str] = []
     for scope in scope_paths:
-        normalized = _normalized(scope)
+        normalized = card_tier.normalized_relative(scope)
         if normalized is None or not any(
             normalized == path or normalized.startswith(f"{path}/") for path in allowed
         ):
