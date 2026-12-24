@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: Verify, prepare a draft, refresh only the pinned RC notice, or publish a reviewed draft
+        description: Verify, prepare a draft, refresh the pinned RC notice, restore its draft tag, or publish a reviewed draft
         required: true
         default: verify
         type: choice
@@ -11,6 +11,7 @@ on:
           - verify
           - prepare-draft
           - refresh-rc-notice
+          - restore-rc-draft-tag
           - publish-reviewed
       tag:
         description: vX.Y.Z for Latest or vX.Y.Z-rc.N for a pre-release of the same verified ZIP
@@ -65,7 +66,7 @@ jobs:
 
   promote:
     needs: default-branch
-    if: inputs.operation == 'prepare-draft' || inputs.operation == 'refresh-rc-notice' || inputs.operation == 'publish-reviewed'
+    if: inputs.operation == 'prepare-draft' || inputs.operation == 'refresh-rc-notice' || inputs.operation == 'restore-rc-draft-tag' || inputs.operation == 'publish-reviewed'
     permissions:
       actions: read
       contents: write

@@ -112,7 +112,8 @@ class Repo:
             self.releases[rid] = row
         else:
             row = self.releases[int(path.split("/")[1])]
-            assert data == {"draft": False, "prerelease": row["prerelease"], "make_latest": "false" if row["prerelease"] else "true"}
+            assert data == {"tag_name": row["tag_name"], "draft": False, "prerelease": row["prerelease"],
+                            "make_latest": "false" if row["prerelease"] else "true"}
             row["draft"] = False
             if not row["prerelease"]:
                 self.latest = row
@@ -370,6 +371,14 @@ class TestPromotion(unittest.TestCase):
 
 class NoticeRepo(Repo):
     repo = "baiyangfu-hash/SW008-Cockpit"
+    untagged = "untagged-65756f3401f7d7cd5832"
+
+    def all(self, path, key=None):
+        rows = super().all(path, key)
+        if path == "releases":
+            for row in rows:
+                row["assets"] = copy.deepcopy(self.assets.get(row["id"], []))
+        return rows
 
     def get(self, path, optional=False):
         if not path:
@@ -380,13 +389,18 @@ class NoticeRepo(Repo):
 
     def change(self, method, path, data):
         self.mutations.append((method, path, data))
-        assert (method, path, set(data)) == ("PATCH", "releases/494829416", {"body"})
+        assert (method, path) == ("PATCH", "releases/494829416")
+        assert set(data) in ({"body"}, {"tag_name"}, {"tag_name", "body"})
+        # Model the API losing a draft's tag association when the caller omits tag_name.
+        if "tag_name" not in data:
+            self.releases[494829416]["tag_name"] = self.untagged
         self.releases[494829416].update(data)
-        return copy.deepcopy(self.releases[494829416])
+        return copy.deepcopy({**self.releases[494829416], "assets": self.assets[494829416]})
 
 
 class TestRcNotice(unittest.TestCase):
     rc = "v1.5.4-rc.1"
+    restore = "restore-rc-draft-tag"
     original = "关闭旧程序，用新目录内的驾驶舱打开原工作空间。保留原程序目录和个人账本以备核查。"
     revision = ("关闭旧程序，仅用新目录内的驾驶舱打开原有的独立演练工作空间。"
                 "没有演练工作空间时跳过升级验证，请勿打开或写入真实业务工程。保留原程序目录和个人账本以备核查。")
@@ -413,7 +427,7 @@ class TestRcNotice(unittest.TestCase):
         self.old = self.new.replace(self.revision, self.original)
         self.draft = repo.releases[494829416] = {
             "id": 494829416, "tag_name": self.rc, "target_commitish": HEAD, "draft": True,
-            "prerelease": True, "name": "SW008-Cockpit " + self.rc, "body": self.old}
+            "prerelease": True, "published_at": None, "name": "SW008-Cockpit " + self.rc, "body": self.old}
         ids = {promotion.ZIP_NAME: 928905533, promotion.CHECKSUM_NAME: 928905460}
         self.assertEqual({name: pin[0] for name, pin in promotion.REFRESH_ASSETS.items()}, ids)
         pins = {name: (ids[name], path.stat().st_size, "sha256:" + promotion.sha256(path))
@@ -428,6 +442,7 @@ class TestRcNotice(unittest.TestCase):
         self.enterContext(mock.patch.object(promotion, "REFRESH_ASSETS", pins))
         self.body_pin = (len(self.old.encode()), digest(self.old.encode()))
         self.enterContext(mock.patch.object(promotion, "REFRESH_BODY", self.body_pin))
+        self.enterContext(mock.patch.object(promotion, "REVIEWED_RC_BODY", (len(self.new.encode()), digest(self.new.encode()))))
 
     def invoke(self, mode="refresh-rc-notice", tag=None, commit=None, run=None):
         argv = ["promote_release.py", mode, tag or self.rc, commit or HEAD, str(run or RUN)]
@@ -446,7 +461,7 @@ class TestRcNotice(unittest.TestCase):
         self.assertEqual(self.draft["body"], self.old.replace(self.original, self.revision, 1))
         self.assertIn("already verified", self.invoke())
         self.assertIn("Verified", self.invoke("verify"))
-        self.assertEqual(self.repo.mutations, [("PATCH", "releases/494829416", {"body": self.new})])
+        self.assertEqual(self.repo.mutations, [("PATCH", "releases/494829416", {"tag_name": self.rc, "body": self.new})])
         self.assertEqual((self.repo.assets, self.repo.latest, self.repo.tags, {**self.draft, "body": self.old}), original)
 
     def test_stable_body_byte_parity_with_original_generator(self):
@@ -456,6 +471,117 @@ class TestRcNotice(unittest.TestCase):
             b"5ad1e7ee0d87b04e1201c413e43ff0534741b1d255bba82e4d3b5fa5edb59f63  SW008-Cockpit-Windows-x64.zip\n")
         body = self.candidate.identity(self.repo.repo).encode()
         self.assertEqual(digest(body), "23541c31d5bb9e449c0a40b457e5ce5dbf6162707cd14c95c85e33f32e52c856")
+
+    def test_simulated_omitted_tag_drifts_despite_correct_body(self):
+        row = self.repo.change("PATCH", "releases/494829416", {"body": self.new})
+        self.assertEqual((row["tag_name"], row["body"], row["draft"]), (self.repo.untagged, self.new, True))
+        self.assertEqual(set(self.repo.tags), {"v1.5.3"})
+
+    def test_restore_only_pinned_tag_once_and_revalidate_on_repeat(self):
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        original = copy.deepcopy((self.draft, self.repo.assets, self.repo.tags, self.repo.latest))
+        self.refused(mode="refresh-rc-notice")
+        with mock.patch.object(self.repo, "all", wraps=self.repo.all) as listing, \
+                mock.patch.object(self.repo, "get", wraps=self.repo.get) as details:
+            self.assertIn("Updated", self.invoke(self.restore))
+            self.assertEqual(listing.call_args_list.count(mock.call("releases")), 2)
+            self.assertEqual(details.call_args_list.count(mock.call("releases/494829416")), 2)
+        self.assertEqual(self.draft["tag_name"], self.rc)
+        self.assertEqual(({**self.draft, "tag_name": self.repo.untagged}, self.repo.assets, self.repo.tags, self.repo.latest),
+                         original)
+        self.assertIn("already verified", self.invoke(self.restore))
+        with mock.patch.dict(self.assets[0], id=7), self.assertRaises(promotion.Refused):
+            self.invoke(self.restore)
+        self.assertIn("Verified", self.invoke("verify"))
+        self.assertEqual(self.repo.mutations, [("PATCH", "releases/494829416", {"tag_name": self.rc})])
+
+    def test_restore_cannot_refresh_body_or_change_release_identity(self):
+        self.refused(mode=self.restore)
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        for key, value in (("id", 7), ("draft", False), ("prerelease", False), ("published_at", "published"),
+                           ("tag_name", "untagged-other"), ("tag_name", TAG), ("target_commitish", "f" * 40),
+                           ("name", "other"), ("body", self.old), ("body", self.new + "\n")):
+            with self.subTest(key=key, value=str(value)[:12]), mock.patch.dict(self.draft, {key: value}):
+                self.refused(mode=self.restore)
+        with mock.patch.object(promotion, "REVIEWED_RC_BODY", (len(self.new.encode()), "0" * 64)):
+            self.refused(mode=self.restore)
+        with mock.patch.dict(self.repo.releases, {4: self.repo.latest}, clear=True):
+            self.refused(mode=self.restore)
+        for tag in (self.rc, self.repo.untagged):
+            with self.subTest(ref=tag), mock.patch.dict(self.repo.tags, {tag: HEAD}):
+                self.refused(mode=self.restore)
+            duplicate = {**self.draft, "id": 9, "tag_name": tag, "name": "other"}
+            with self.subTest(duplicate=tag), mock.patch.dict(self.repo.releases, {9: duplicate}):
+                self.refused(mode=self.restore)
+
+    def test_restore_rejects_wrong_dispatch_source_and_latest(self):
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        for args in ({"tag": TAG}, {"tag": TAG + "-rc.2"}, {"commit": "f" * 40}, {"run": RUN + 1}):
+            with self.subTest(args=args):
+                self.refused(mode=self.restore, **args)
+        for obj, updates in ((self.repo.source, {"run_attempt": 2}), (self.repo.source, {"id": RUN + 1}),
+                             (self.repo.artifact_meta, {"expired": True}), (self.repo.jobs[0], {"conclusion": "skipped"}),
+                             (self.repo.latest, {"tag_name": "v1.5.2"}), (self.repo.assets[4][0], {"id": 99}),
+                             (promotion.os.environ, {"GITHUB_REF": "refs/heads/other"}),
+                             (promotion.os.environ, {"GITHUB_EVENT_NAME": "push"})):
+            with self.subTest(updates=updates), mock.patch.dict(obj, updates):
+                self.refused(mode=self.restore)
+        with mock.patch.object(promotion, "REFRESH_ARTIFACT", ASSET + 1):
+            self.refused(mode=self.restore)
+
+    def test_restore_rejects_missing_extra_or_changed_assets(self):
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        for asset in self.assets:
+            for key, value in (("id", 7), ("size", 0), ("state", "starter"), ("digest", "sha256:" + "0" * 64)):
+                with self.subTest(name=asset["name"], key=key), mock.patch.dict(asset, {key: value}):
+                    self.refused(mode=self.restore)
+        for group in (self.assets[:1], self.assets + self.assets):
+            with mock.patch.dict(self.repo.assets, {494829416: group}):
+                self.refused(mode=self.restore)
+
+    def test_restore_stops_when_id_read_disagrees_with_list(self):
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        get = self.repo.get
+
+        def concurrent(path, **kwargs):
+            row = get(path, **kwargs)
+            if path == "releases/494829416":
+                row.update(change)
+            return row
+
+        for change in ({"tag_name": self.rc}, {"body": self.old}, {"target_commitish": "f" * 40}, {"assets": []}):
+            with self.subTest(key=list(change)), mock.patch.object(self.repo, "get", side_effect=concurrent):
+                self.refused(mode=self.restore)
+
+    def test_restore_stops_on_uncertain_patch_or_changed_readback(self):
+        self.draft.update(tag_name=self.repo.untagged, body=self.new)
+        change = self.repo.change
+
+        def uncertain(*args):
+            result = change(*args)
+            if fault == "timeout":
+                raise TimeoutError
+            if fault == "response":
+                result["tag_name"] = self.repo.untagged
+            elif fault == "wrong_asset":
+                result["assets"][0]["id"] += 1
+            elif fault == "readback":
+                self.draft["tag_name"] = self.repo.untagged
+            elif fault == "body":
+                self.draft["body"] = self.old
+            elif fault == "ref":
+                self.repo.tags[self.rc] = HEAD
+            elif fault == "latest":
+                self.repo.latest["tag_name"] = "v1.5.2"
+            return result
+
+        for fault in ("timeout", "response", "wrong_asset", "readback", "body", "ref", "latest"):
+            with self.subTest(fault=fault), mock.patch.object(self.repo, "change", side_effect=uncertain), \
+                    mock.patch.dict(self.draft), mock.patch.dict(self.repo.tags), mock.patch.dict(self.repo.latest):
+                with self.assertRaises(TimeoutError if fault == "timeout" else promotion.Refused):
+                    self.invoke(self.restore)
+                self.assertEqual(self.repo.mutations, [("PATCH", "releases/494829416", {"tag_name": self.rc})])
+                self.repo.mutations.clear()
 
     def test_other_modes_do_not_refresh_old_draft(self):
         for mode in ("verify", "prepare-draft", "publish-reviewed"):
