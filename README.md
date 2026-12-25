@@ -4,11 +4,15 @@
 
 ## 从 Windows 双击包开始
 
-正式版发布后，可从固定的 [GitHub Releases 下载页](https://github.com/baiyangfu-hash/SW008-Cockpit/releases) 获取 Windows x64 ZIP、校验值和版本说明。试用候选随相应 GitHub Actions 运行提供。下载候选工件后先解压外层，再完整解压里面的 `SW008-Cockpit-Windows-x64.zip`；从 Releases 下载的程序 ZIP 只需解压一次。双击目录中的 `SW008-Cockpit-Trial.exe` 启动。[本机使用说明](packaging/windows/本机使用说明.md) · [发版与升级验收](docs/windows-release.md)
+从 [GitHub Releases 下载 Windows x64 正式版](https://github.com/baiyangfu-hash/SW008-Cockpit/releases/latest)。下载 `SW008-Cockpit-Windows-x64.zip`，用同页的 `SHA256SUMS.txt` 核对后解压，双击 `SW008-Cockpit-Trial.exe` 即可启动，无需运行安装程序。[本机使用说明](packaging/windows/本机使用说明.md) · [发版与升级验收](docs/windows-release.md)
+
+试用候选仍通过对应的 GitHub Actions 工件提供。候选工件需先解压外层，再解压里面的程序 ZIP；正式版只需解压一次。
 
 想从空白工程开始，可在选择器点击“新建 Python 工程”。在驾驶舱填好目标和验收条件，保存需求，点击“复制给 Agent”。同一台电脑上的 Agent 能按原任务号接手，准备范围后交给本人审批。想与同事共享成果时，用现有 Git 工具选择要共享的文件。每个人的草稿、断点和验收记录保存在各自的用户目录。
 
 可按日常工作流浏览驾驶舱支持的操作，以及哪些经过了业务实测。带有 Luna 任务的 Windows 验收会单独提供 `SW008-feature-trial-…` 工件，其中有中文实测结果和 Excel 可打开的逐项清单。[功能资产与验收清单](docs/feature-assets.md)
+
+[驾驶舱手册](docs/handbook/README.md) 可查旧仓功能的迁移去向、Agent 如何按原工单上岗，以及 GitHub 不可达时的操作和版本回退。仅 GitHub 不可达与整机断网是两个场景；整机断网尚未完成实测。
 
 ## 从源码隔离试用
 
