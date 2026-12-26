@@ -25,11 +25,13 @@ class CommandOutcome:
 def run_until_done_or_stopped(
     command: list[str], env: dict[str, str], timeout_seconds: float, stop: threading.Event
 ) -> CommandOutcome:
-    """Wait for ``command``; terminate it when ``stop`` is set (exit 125) or after ``timeout_seconds`` (exit 124).
+    """Skip launch or stop the command on a stop request (125), or terminate on timeout (124).
 
     This module owns the process lifetime, which is why it may start a ``Popen`` (see the allowlist in
     ``tests/test_subprocess_timeout_guard.py``): the loop below is the time limit.
     """
+    if stop.is_set():
+        return CommandOutcome(STOPPED_EXIT_CODE, "stop")
     process = subprocess.Popen(command, env=env)  # noqa: S603
     deadline = time.monotonic() + timeout_seconds
     while process.poll() is None:
