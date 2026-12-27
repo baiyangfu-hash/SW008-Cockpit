@@ -70,6 +70,7 @@ from auto_pm.ui.cli.doctor import doctor_command  # noqa: E402
 from auto_pm.ui.cli.dogfood import dogfood_group  # noqa: E402
 from auto_pm.ui.cli.gate import gate_group  # noqa: E402
 from auto_pm.ui.cli.git_hook import git_hook_group  # noqa: E402
+from auto_pm.ui.cli.github_issue import github_issue  # noqa: E402
 from auto_pm.ui.cli.gui import gui_command  # noqa: E402
 from auto_pm.ui.cli.handoff import handoff_group  # noqa: E402
 from auto_pm.ui.cli.implementation_card import implementation_card_group  # noqa: E402
@@ -127,13 +128,15 @@ class _CliGroup(click.Group):
         self, ctx: click.Context, args: list[str]
     ) -> tuple[str | None, click.Command | None, list[str]]:
         name, command, remaining = super().resolve_command(ctx, args)
-        # Both commands must avoid creating an AppContext or opening a live ledger,
+        # These commands must avoid creating an AppContext or opening a live ledger,
         # including on the first launch.
         # This group has no value options. Click accepts an option terminator
         # between the group and its subcommand (continuity -- restore-backup).
         subcommand = remaining[1:2] if remaining[:1] == ["--"] else remaining[:1]
         if (
-            (command is continuity_group and subcommand in (["restore-backup"], ["inspect-backup-copy"]))
+            (command is continuity_group and subcommand in (
+                ["restore-backup"], ["inspect-backup-copy"], [github_issue.name],
+            ))
             or (command is studio_group and subcommand == ["preview-hooks"])
             or (command is agent_group and subcommand in (["onboard"], ["clarify"]))
             or (command is release_group and subcommand == ["check-update"])
@@ -210,6 +213,7 @@ cli.add_command(pm_session_group)
 cli.add_command(ledger_group)
 cli.add_command(constraint_group)
 cli.add_command(continuity_group)
+continuity_group.add_command(github_issue)
 for _backup_command in BACKUP_COMMANDS:
     continuity_group.add_command(_backup_command)
 cli.add_command(workflow_group)

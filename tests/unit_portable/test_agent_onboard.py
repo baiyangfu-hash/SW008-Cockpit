@@ -3475,6 +3475,15 @@ def test_onboard_human_known_action_hints(
             "checkpoint_summary": "合成断点", "approved_specifications": [],
             "workstation_path": "/synthetic/station" if state == "PARKED" else "",
         }]
+        if state in {"ACTIVE", "PARKED"}:
+            # Single-order guidance needs the matching ledger projection, too.
+            row = report["resume_pointers"]["missions"][0]
+            row.update(
+                change_id="CHG-SYN", specification_verification="unverified",
+                scope_paths=[], declared_dirty_paths=[], acceptance_criteria=[], workstation_owner="",
+            )
+            group = "active_missions" if state == "ACTIVE" else "parked_missions"
+            report["orders"][group] = [row.copy()]
     else:
         report["resume_pointers"]["pending_scope_cards"] = [{"request_id": "REQ-SYN", "revision": 1}]
     monkeypatch.setattr(AgentOnboardService, "onboard", lambda *args, **kwargs: report)

@@ -90,11 +90,9 @@ class LeaseKeepAlive:
         )
         self.renewals += 1
 
-    def _remaining_seconds(self) -> float:
+    def _remaining_seconds(self) -> float | None:
         lease = self._execution.current_lease(self._run_id)
-        return (
-            datetime.fromisoformat(lease.expires_at) - self._execution.now_utc()
-        ).total_seconds()
+        return self._seconds_left(lease.expires_at)
 
     def _loop(self) -> None:
         # A laptop that sleeps suspends this thread too, the lease runs out, and the long command's whole result is void
@@ -116,8 +114,8 @@ class LeaseKeepAlive:
                 try:
                     remaining = self._remaining_seconds()
                 except ContinuityExecutionError:
-                    remaining = 0.0
-                if remaining < GIVE_UP_REMAINING_SECONDS:
+                    remaining = None
+                if remaining is None or remaining < GIVE_UP_REMAINING_SECONDS:
                     self.error = str(error)
                     if self._on_give_up is not None:
                         self._on_give_up()

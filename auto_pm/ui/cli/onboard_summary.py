@@ -7,6 +7,12 @@ from typing import Any
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
 from auto_pm.application.core.first_claim import STACK_REVIEW
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
+from auto_pm.ui.cli.onboard_candidates import (
+    REVIEW_HINT,
+    candidate_labels,
+    check_summary,
+    show_mission_action,
+)
 
 _MISSION_STATES = {state.value for state in MissionState}
 
@@ -324,10 +330,13 @@ def render_onboard_text(report: dict[str, Any]) -> str:
         )
         for check in checks:
             if check["status"] == "blocked":
-                lines.append(f"  阻断 {check['label']}：{check['summary']}")
+                lines.append(f"  阻断 {check['label']}：{check_summary(report, check)}")
         lines.extend(f"  冲突：{reason}" for reason in report["conflicts"])
 
+        labels = candidate_labels(report)
         handoff, hint = checked_guidance(report, bool(groups["blocked"]))
+        if labels:
+            hint += REVIEW_HINT
         pointers = report["resume_pointers"]
         missions = pointers["missions"]
 
@@ -336,10 +345,18 @@ def render_onboard_text(report: dict[str, Any]) -> str:
         details.append(f"阶段：{report['stage']} · 动作：{report['next_action']}")
         details.append(f"下一步：{hint}")
         for row in missions:
-            details.append(
-                f"  原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']} · "
-                f"{row['state']} · {row['workstation_status']} · {row['resume_action']}"
-            )
+            label = labels.get(row["mission_id"])
+            if label:
+                details.append(
+                    f"  {label} · 原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']}"
+                )
+                if row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE":
+                    details.append("  待核原因：" + " ".join(row["workstation_status"].split()))
+            else:
+                line = f"  原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']} · {row['state']}"
+                if show_mission_action(report, row):
+                    line += f" · {row['workstation_status']} · {row['resume_action']}"
+                details.append(line)
             if row["run_id"] or row["checkpoint_id"]:
                 details.append(
                     f"  原 Run {row['run_id'] or '—'} · 断点 {row['checkpoint_id'] or '—'}"
@@ -376,7 +393,7 @@ def render_onboard_text(report: dict[str, Any]) -> str:
                 and check["status"] == "pass"
             ):
                 continue
-            details.append(f"  [{check['status']}] {check['label']}：{check['summary']}")
+            details.append(f"  [{check['status']}] {check['label']}：{check_summary(report, check)}")
         for key, prefix in (("specifications", ""), ("handoff_specifications", "交接规范 ")):
             for spec in report[key]["applicable"]:
                 details.append(f"  {prefix}{spec['spec_id']} {spec['version']} · {spec['status']}")

@@ -7,6 +7,13 @@ from collections import Counter
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION
+from auto_pm.ui.cli.onboard_candidates import (
+    REVIEW_HINT,
+    CandidateMismatchError,
+    candidate_labels,
+    check_summary,
+    show_mission_action,
+)
 from auto_pm.ui.cli.onboard_summary import (
     _CHECK_LABELS,
     _PROJECT_SOURCES,
@@ -88,6 +95,8 @@ def _specs(label: str, data: dict[str, Any]) -> list[str]:
 def render_report(report: dict[str, Any]) -> str:
     try:
         return _render(report)
+    except CandidateMismatchError as error:
+        return unavailable_report(str(error))
     except (KeyError, TypeError, AttributeError, ValueError):
         return unavailable_report("体检证据缺失、矛盾或状态未识别")
 
@@ -127,7 +136,10 @@ def _render(r: dict[str, Any]) -> str:
     counts = Counter(item["status"] for item in checks.values())
     if not counts.keys() <= _LABELS.keys():
         raise ValueError
+    labels = candidate_labels(r)
     handoff, hint = checked_guidance(r, bool(counts["blocked"]), blocked_hint="先核对本节阻断项。")
+    if labels:
+        hint += REVIEW_HINT
     lines = [
         _TITLE,
         "",
@@ -165,12 +177,21 @@ def _render(r: dict[str, Any]) -> str:
         ]
     )
     for row in pointers["missions"]:
-        lines.append(
-            f"- 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])} · {_quote(row['state'])}"
-        )
-        lines.append(
-            f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
-        )
+        label = labels.get(row["mission_id"])
+        if label:
+            lines.append(
+                f"- {label} · 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])}"
+            )
+            if row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE":
+                lines.append(f"  - 待核原因 {_quote(row['workstation_status'])}")
+        else:
+            lines.append(
+                f"- 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])} · {_quote(row['state'])}"
+            )
+            if show_mission_action(r, row):
+                lines.append(
+                    f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
+                )
         if row["run_id"] or row["checkpoint_id"]:
             lines.append(
                 f"  - 原 Run {_quote(row['run_id'])} · 断点 {_quote(row['checkpoint_id'])}"
@@ -230,7 +251,7 @@ def _render(r: dict[str, Any]) -> str:
     lines.extend(["", "## §5 检查结果", ""])
     for key in _CHECKS:
         item = checks[key]
-        summary = item["summary"]
+        summary = check_summary(r, item)
         if key == "ledger_and_orders" and r["zero_orders"] is True and handoff == "无法核验":
             summary = "存在冲突，不能判定当前项目的待办情况。"
         lines.append(f"- {_LABELS[item['status']]} · {_quote(item['label'])} · {_quote(summary)}")
