@@ -7,7 +7,13 @@ from collections import Counter
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION
-from auto_pm.ui.cli.onboard_candidates import REVIEW_HINT, CandidateMismatchError, candidate_labels
+from auto_pm.ui.cli.onboard_candidates import (
+    REVIEW_HINT,
+    CandidateMismatchError,
+    candidate_labels,
+    check_summary,
+    show_mission_action,
+)
 from auto_pm.ui.cli.onboard_summary import (
     _CHECK_LABELS,
     _PROJECT_SOURCES,
@@ -182,9 +188,10 @@ def _render(r: dict[str, Any]) -> str:
             lines.append(
                 f"- 原请求 {_quote(row['request_id'])} · 原工单 {_quote(row['mission_id'])} · {_quote(row['state'])}"
             )
-            lines.append(
-                f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
-            )
+            if show_mission_action(r, row):
+                lines.append(
+                    f"  - 交接状态 {_quote(row['workstation_status'])} · 账本记录 {_quote(row['resume_action'])}"
+                )
         if row["run_id"] or row["checkpoint_id"]:
             lines.append(
                 f"  - 原 Run {_quote(row['run_id'])} · 断点 {_quote(row['checkpoint_id'])}"
@@ -244,7 +251,7 @@ def _render(r: dict[str, Any]) -> str:
     lines.extend(["", "## §5 检查结果", ""])
     for key in _CHECKS:
         item = checks[key]
-        summary = item["summary"]
+        summary = check_summary(r, item)
         if key == "ledger_and_orders" and r["zero_orders"] is True and handoff == "无法核验":
             summary = "存在冲突，不能判定当前项目的待办情况。"
         lines.append(f"- {_LABELS[item['status']]} · {_quote(item['label'])} · {_quote(summary)}")

@@ -60,17 +60,31 @@ def _review_label(row: dict[str, Any]) -> str:
     return label + (" · 交接证据不全，待核对" + "、".join(missing) if missing else "")
 
 
+def check_summary(report: dict[str, Any], check: dict[str, Any]) -> str:
+    """Keep check facts, but suppress the service's embedded choice prompt in a conflict."""
+    summary: str = check["summary"]
+    if report["conflicts"] and check["id"] == "ledger_and_orders":
+        return summary.replace("；请本人确认具体原单", "")
+    return summary
+
+
+def show_mission_action(report: dict[str, Any], row: dict[str, Any]) -> bool:
+    """In a conflict, retain evidence warnings but never recommend an action."""
+    action: str = row["resume_action"]
+    return not report["conflicts"] or action == _REVIEW
+
+
 def candidate_labels(report: dict[str, Any]) -> dict[str, str]:
     """Match by identity, never by position, timestamp or title. Only for the CLI views."""
     try:
         orders = report["orders"]
         pointers = report["resume_pointers"]["missions"]
         count = len(orders["active_missions"]) + len(orders["parked_missions"])
-        multi = report["next_action"] == _CONFIRM
+        confirm = report["next_action"] == _CONFIRM
         # Only a report without a candidate on either side may skip reconciliation.
         # A single match keeps the original guidance, including its session checks.
         if (
-            not multi
+            not confirm
             and not count
             and not any(
                 p["state"] in {"ACTIVE", "PARKED"} or p["resume_action"] == _CONFIRM
@@ -78,11 +92,33 @@ def candidate_labels(report: dict[str, Any]) -> dict[str, str]:
             )
         ):
             return {}
+        # The service assigns row actions before a control-root conflict takes
+        # precedence over the global action. Still validate both projections.
+        multi = count > 1
+        conflicts = report["conflicts"]
+        if conflicts or report["stage"] == "conflict" or report["next_action"] == "RESOLVE_CONFLICTS":
+            boundary = report["read_boundary"]
+            controls = [c for c in report["checks"] if c["id"] == "control_root_identity"]
+            if (
+                report["stage"] != "conflict"
+                or report["next_action"] != "RESOLVE_CONFLICTS"
+                or not isinstance(conflicts, list)
+                or not conflicts
+                or any(not isinstance(reason, str) or not reason.strip() for reason in conflicts)
+                or len(controls) != 1
+                or controls[0]["status"] != "blocked"
+                or not controls[0]["summary"].strip()
+                or orders["zero_orders"] is not False
+                or report["handoff_source"] != "ledger"
+                or boundary["ledger_present"] is not True
+                or boundary["workspace_and_ledger_mutated"] is not False
+                or boundary["ephemeral_temp_snapshot_cleaned"] is not True
+            ):
+                raise CandidateMismatchError()
+        elif confirm != multi or (multi and report["stage"] != "handoff_review"):
+            raise CandidateMismatchError()
         if (
-            multi != (count > 1)
-            or (multi and report["stage"] != "handoff_review")
-            or report["conflicts"]
-            or report["zero_orders"] is not False
+            report["zero_orders"] is not False
             or report["read_boundary"]["mode"] != "ephemeral_temp_snapshot_cleaned"
         ):
             raise CandidateMismatchError()
@@ -120,6 +156,6 @@ def candidate_labels(report: dict[str, Any]) -> dict[str, str]:
                 raise CandidateMismatchError()
         if originals or (multi and len(labels) != count):
             raise CandidateMismatchError()
-        return labels
+        return {} if conflicts else labels
     except (KeyError, AttributeError, TypeError) as error:
         raise CandidateMismatchError() from error

@@ -316,3 +316,67 @@ def test_one_parked_order_rejects_different_checkpoint_pointer() -> None:
     for text in _outputs(conflict):
         assert "原断点无法核验" in text and "停止续办" in text and "只核对原单" in text
         assert "CP-B" not in text and "CP-QA-OTHER" not in text
+
+
+_CONFLICT = "当前调用目录与控制根不一致，隔离工位只用于执行，不能作控制根。"
+_BLOCK = "调用目录不是控制根，请回到原工作区根目录。"
+
+
+def _control_conflict(report: dict[str, Any]) -> None:
+    report.update(stage="conflict", next_action="RESOLVE_CONFLICTS", conflicts=[_CONFLICT])
+    report["role"]["selection_basis"] = "conflict_governance"
+    report["checks"][1].update(status="blocked", label="控制根与运行身份", summary=_BLOCK)
+
+
+@pytest.mark.parametrize("group", ["active", "parked", "both"])
+def test_control_conflict_preserves_facts_without_offering_a_choice(group: str) -> None:
+    report = _report()
+    _control_conflict(report)
+    missions = report["resume_pointers"]["missions"]
+    if group == "both":
+        missions.reverse()
+        report["checks"][3]["summary"] = "当前焦点工单 1 项；已搁置 Mission 1 项；请本人确认具体原单。"
+    else:
+        active = group == "active"
+        report["orders"]["parked_missions" if active else "active_missions"].clear()
+        missions.pop(1 if active else 0)
+        for row in (report["orders"][group + "_missions"][0], missions[0]):
+            row.update(
+                resume_action="RESUME_WORKSTATION" if active else "RESUME_PARKED",
+                workstation_path="/station",
+            )
+    plain, formal = _outputs(report)
+    for text in (plain, formal):
+        assert all(s in text for s in ("EXAMPLE", "个人登记", _CONFLICT, _BLOCK, "无法核验"))
+        assert "conflict" in text and "RESOLVE_CONFLICTS" in text
+        assert "下一步：核对原登记与账本后再进行只读体检。" in text.splitlines()
+        assert not any(s in text for s in (
+            "候选", "确认具体原单", "重试领取", _CONFIRM, "RESUME_WORKSTATION", "RESUME_PARKED",
+        ))
+    assert all(section in formal for section in ("§1 工程身份", "§5 检查结果", "§8 已知矛盾"))
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_control_conflict_never_hides_a_changed_checkpoint(conflict: bool) -> None:
+    report = _report()
+    if conflict:
+        _control_conflict(report)
+    report["resume_pointers"]["missions"][1]["checkpoint_id"] = "CP-QA-OTHER"
+    assert report["orders"]["parked_missions"][0]["checkpoint_id"] == "CP-B"
+    for text in _outputs(report):
+        assert "原断点无法核验" in text and "停止续办" in text
+        assert not any(s in text for s in ("CP-B", "CP-QA-OTHER", "候选", "MIS-A", "MIS-B"))
+
+
+@pytest.mark.parametrize("missing", ["control", "scope", "cleanup"])
+def test_control_conflict_still_requires_consistent_evidence(missing: str) -> None:
+    report = _report()
+    _control_conflict(report)
+    if missing == "control":
+        report["checks"][1]["status"] = "pass"
+    elif missing == "scope":
+        del report["resume_pointers"]["missions"][0]["scope_paths"]
+    else:
+        report["read_boundary"]["ephemeral_temp_snapshot_cleaned"] = False
+    for text in _outputs(report):
+        assert "无法" in text and "MIS-A" not in text and "MIS-B" not in text
