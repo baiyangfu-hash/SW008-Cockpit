@@ -39,6 +39,7 @@ PROTECTION_MODULES = (
     "test_credential_readiness",
     "test_studio_enrollment", "test_native_registry",
     "test_spec_candidate",
+    "test_continuity_github_issue",
 )
 
 RUN_REQUIRED_TESTS = """

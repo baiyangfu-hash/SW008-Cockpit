@@ -134,7 +134,16 @@ def test_duplicate_number_with_different_id() -> None:
     assert result.exit_code == 1 and "重复" in result.stderr and not result.stdout
 
 
-@pytest.mark.parametrize("raw", [b'{"id":1,"id":2}', b"[]", b"NaN", b"\xff", b" " * 1048577])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"id":1,"id":2}',
+        b"[]",
+        b"NaN",
+        b"\xff",
+        pytest.param(b" " * 1048577, id="oversize-1MiB-plus-1"),
+    ],
+)
 def test_bad_input(raw: bytes) -> None:
     result = invoke(raw)
     assert result.exit_code == 1 and result.stderr and not result.stdout
