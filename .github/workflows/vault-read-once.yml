@@ -1,0 +1,122 @@
+name: One-time portable vault read
+on:
+  push:
+    branches: [codex/vault-read-0756eb62-once-52903026599]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: vault-read-once-52903026599
+  cancel-in-progress: false
+jobs:
+  read:
+    if: >-
+      github.repository == 'baiyangfu-hash/SW008-Cockpit' &&
+      github.ref == 'refs/heads/codex/vault-read-0756eb62-once-52903026599' &&
+      github.event.created && !github.event.deleted && !github.event.forced &&
+      github.event.before == '0000000000000000000000000000000000000000' &&
+      github.event.after == github.sha && github.run_attempt == '1'
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Verify provenance and unpack only the pinned artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -I -B -X utf8 tests/verify_vault_once.py prepare
+      - name: Check two portable reads with temporary outbound filters
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./tests/windows_trial_isolation.ps1
+          $base = Join-Path $env:RUNNER_TEMP 'vault-once'
+          $bundle = Join-Path $base 'SW008-Cockpit-Trial'
+          $fixture = Join-Path $base 'synthetic'
+          $receipt = Join-Path $base 'receipt.json'
+          $proof = Join-Path $base 'isolation.json'
+          $hostPy = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $facts = [ordered]@{ acl = 0; filters = 0; blocked = @(); cases = @(); closed = $false }
+          function Save-Proof {
+            $facts | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $proof -Encoding utf8
+          }
+          $id = [Security.Principal.WindowsIdentity]::GetCurrent().User
+          $deny = [Security.AccessControl.FileSystemAccessRule]::new(
+            $id, 'Write,Delete,DeleteSubdirectoriesAndFiles', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+          $saved = @{}
+          $isolation = $null
+          try {
+            foreach ($target in @($bundle, "$fixture/profile", "$fixture/workspace", "$fixture/vault")) {
+              $saved[$target] = Get-Acl -LiteralPath $target
+              $acl = Get-Acl -LiteralPath $target
+              $acl.AddAccessRule($deny)
+              Set-Acl -LiteralPath $target -AclObject $acl
+              try {
+                [IO.File]::WriteAllText((Join-Path $target 'probe.tmp'), '')
+                throw 'Read-only probe failed'
+              } catch [UnauthorizedAccessException] {
+                $facts.acl++
+              }
+            }
+            if ($facts.acl -ne 4) { throw 'Missing ACL evidence' }
+            $isolation = Enable-TrialFirewall -Bundles @($bundle)
+            $facts.filters = $isolation.Rules
+            $facts.programs = $isolation.Executables
+            $facts.layers = $isolation.Profiles
+            $facts.blocked = @($isolation.Probes | Select-Object before,during)
+            if ($facts.filters -ne 2 * $facts.programs -or $facts.programs -lt 3 -or
+                $facts.blocked.Count -ne 1 -or $facts.blocked[0].before -ne 0 -or
+                $facts.blocked[0].during -ne 10013) {
+              throw 'Missing network evidence'
+            }
+            $facts.control = 'Independent TCP/443 passed while bundle blocked'
+            Save-Proof
+            foreach ($n in 'SPEC-001','SPEC-002') {
+              if ($isolation.Controller.HasExited) { throw 'Filter stopped before read' }
+              $env:FILTER_READY = '1'
+              & $hostPy -I -B -X utf8 tests/verify_vault_once.py $n
+              $code = $LASTEXITCODE
+              $facts.cases += [ordered]@{ id = $n; verifier_exit = $code; filter_live = !$isolation.Controller.HasExited }
+              Save-Proof
+              if ($code -ne 0 -or $isolation.Controller.HasExited) { throw 'Read or isolation failed' }
+            }
+          } finally {
+            try {
+              if ($null -ne $isolation) {
+                $quiet = Assert-TrialStopped -Bundle $bundle
+                $facts.remaining = $quiet.remaining
+                $facts.quiet_ms = $quiet.continuous_quiet_ms
+                if ($isolation.Controller.HasExited) { throw 'Filter stopped before cleanup' }
+                Disable-TrialFirewall $isolation
+                $facts.closed = $true
+                Save-Proof
+              }
+            } finally {
+              foreach ($target in $saved.Keys) { Set-Acl -LiteralPath $target -AclObject $saved[$target] }
+            }
+          }
+          $result = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+          if (!$facts.closed -or $result.cases.Count -ne 2 -or
+              @($result.cases | Where-Object { !$_.validated -or $_.after -cne $result.before }).Count -ne 0) {
+            throw 'Incomplete evidence'
+          }
+          $result.passed = $true
+          $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receipt -Encoding utf8
+      - name: Retain only sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vault-read-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/vault-once/receipt.json
+            ${{ runner.temp }}/vault-once/isolation.json
+          if-no-files-found: error
+          retention-days: 7
