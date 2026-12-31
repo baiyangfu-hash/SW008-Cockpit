@@ -256,7 +256,11 @@ def _read_verified_document(
     if lines[0].strip() != "---":
         return path, None, raw
     try:
-        end = next(i for i in range(1, len(lines)) if lines[i].strip() in ("---", "..."))
+        # 全文查阅仅以顶格标记结束元数据，缩进标记可能是多行描述的一部分。
+        end = next(
+            i for i in range(1, len(lines))
+            if (lines[i].rstrip(" \t") if browsing else lines[i].strip()) in ("---", "...")
+        )
         header = "\n".join(lines[1:end])
         metadata = _visible_metadata(header) if browsing else (yaml.safe_load(header) or {})
     except (StopIteration, yaml.YAMLError) as exc:

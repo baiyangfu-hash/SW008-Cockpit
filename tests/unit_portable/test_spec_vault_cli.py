@@ -308,3 +308,43 @@ def test_read_rejects_invalid_sources_without_partial_output(locations, case, re
     result = browse(a, key, "--json")
     assert result.exit_code == 1 and not result.stdout_bytes, result.output
     assert reason in result.stderr and "SECRET" not in result.stderr and "测试正文" not in result.stderr
+
+
+@pytest.mark.parametrize(("style", "marker", "end"), [
+    pytest.param("|", "---", "...", id="literal-dashes"),
+    pytest.param(">-", "...", "---", id="folded-dots"),
+])
+@pytest.mark.parametrize(("spec_id", "version", "error"), [
+    pytest.param("SPEC-001", "1.2", "", id="matching"),
+    pytest.param("OTHER", "1.2", "正文编号与登记表不符", id="id-conflict"),
+    pytest.param("SPEC-001", "1.20", "正文版本与登记表不符", id="version-conflict"),
+])
+def test_read_indented_frontmatter_markers(locations, style, marker, end, spec_id, version, error):
+    workspace, _, vault = locations
+    text = (
+        f"---\ndescription: {style}\n  第一行\n  {marker}\n  末行\n"
+        f"spec_id: {spec_id}\nversion: '{version}'\n{end}  \n# 合成正文\n"
+    )
+    (vault / "规范.md").write_bytes(text.encode())
+    assert invoke(workspace, "vault", "set", str(vault)).exit_code == 0
+    result = browse(workspace, "SPEC-001", "--json")
+    if error:
+        assert result.exit_code == 1 and not result.stdout_bytes
+        assert error in result.stderr and "合成正文" not in result.stderr
+        return
+    assert result.exit_code == 0 and not result.stderr, result.output
+    data = json.loads(result.stdout)
+    assert data["spec_id"] == spec_id and data["document_version"] == data["version"] == version
+    assert data["text"] == text and data["sha256"] == hashlib.sha256(text.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("header", ["", "---\nspec_id: SPEC-001\n---\n"], ids=["plain", "id-only"])
+def test_read_registry_version_without_document_version(locations, header):
+    workspace, _, vault = locations
+    text = header + "# 仅登记表记录版本\n"
+    (vault / "规范.md").write_bytes(text.encode())
+    assert invoke(workspace, "vault", "set", str(vault)).exit_code == 0
+    result = browse(workspace, "SPEC-001", "--json")
+    assert result.exit_code == 0 and not result.stderr, result.output
+    data = json.loads(result.stdout)
+    assert data["version"] == "1.2" and data["document_version"] is None and data["text"] == text
