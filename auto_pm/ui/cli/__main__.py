@@ -139,6 +139,8 @@ class _CliGroup(click.Group):
             ))
             or (command is studio_group and subcommand == ["preview-hooks"])
             or (command is agent_group and subcommand in (["onboard"], ["clarify"]))
+            # Neither spec nor vault has value options. An option terminator is legal at either level.
+            or (command is spec_group and [arg for arg in remaining if arg != "--"][:2] == ["vault", "read"])
             or (command is release_group and subcommand == ["check-update"])
         ):
             ctx.meta["skip_app_context"] = True
