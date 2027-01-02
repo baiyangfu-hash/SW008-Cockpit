@@ -1,0 +1,41 @@
+name: Archify Architecture Check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: archify-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  code-analysis:
+    name: archify-code-analysis
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: archify
+        uses: tt-a1i/archify/integrations/github-action@e34325a0509413d9e69b4c7a51ad7d79e6f28ab8 # v3.5.0
+        with:
+          mode: code-analysis
+          analysis-path: auto_pm
+          language: py
+          fail-on-drift: 'false'
+          comment-id: sw008-py-architecture
+          github-token: ${{ github.token }}
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.archify.outputs.receipt-json != ''
+        with:
+          name: archify-code-analysis
+          path: .archify-action/
+          include-hidden-files: true
