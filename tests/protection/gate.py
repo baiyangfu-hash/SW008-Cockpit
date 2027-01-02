@@ -261,11 +261,35 @@ def verify(root, identity, out, pinned_git):
     ET.ElementTree(merged).write(out / "project-data-checks.xml", encoding="utf-8", xml_declaration=True)
 
 
+def run_shard(name, inputs, evidence):
+    outcome = "failed"
+    try:
+        run_group(name, inputs, evidence)
+        outcome = "completed"
+    except subprocess.TimeoutExpired:
+        outcome = "timeout"
+        raise
+    finally:
+        destination = os.environ.get("GITHUB_STEP_SUMMARY")
+        if destination:
+            try:
+                helper = runpy.run_path(str(Path(__file__).with_name("shard_summary.py")))
+                helper["append_summary"](destination, name, inputs, evidence, outcome, BUDGET)
+            except Exception:
+                # Diagnostics must preserve even an active exception from the protection command.
+                try:
+                    print("Protection job summary unavailable.", file=sys.stderr)
+                except (OSError, ValueError):
+                    pass
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "verify":
         root, wheel, out = map(Path, sys.argv[2:])
         git, env, _ = prepare_protection_git(os.environ)
         verify(root, binding(wheel, git, env), out, git_identity(git))
+    elif mode in GROUPS:
+        run_shard(mode, *map(Path, sys.argv[2:]))
     else:
         run_group(mode, *map(Path, sys.argv[2:]))
