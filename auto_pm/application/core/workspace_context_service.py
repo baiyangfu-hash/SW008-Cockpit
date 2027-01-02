@@ -32,6 +32,8 @@ from auto_pm.infrastructure.personal_workspace import (
     personal_registration_access,
     personal_state_root,
     read_personal_business_type,
+    read_personal_stack,
+    stack_registration_path,
 )
 
 
@@ -234,10 +236,14 @@ class WorkspaceContextService:
         try:
             with personal_registration_access():
                 registered_type = read_personal_business_type(state) if project_root == root else ""
+                registered_stack = read_personal_stack(state) if project_root == root else ""
                 evidence = [ContextEvidence(path=str(anchor), sha256=self._sha256(anchor))]
                 if registered_type:
                     btype_path = business_type_registration_path(state)
                     evidence.append(ContextEvidence(path=str(btype_path), sha256=self._sha256(btype_path)))
+                if registered_stack:
+                    stack_path = stack_registration_path(state)
+                    evidence.append(ContextEvidence(path=str(stack_path), sha256=self._sha256(stack_path)))
                 if project_root != root:
                     member = local_registration_evidence(state, mapping.project_id)
                     evidence.append(ContextEvidence(path=str(member), sha256=self._sha256(member)))
@@ -247,10 +253,20 @@ class WorkspaceContextService:
             raise WorkspaceContextError(str(error)) from error
         except OSError as error:
             raise WorkspaceContextError("无法核验个人登记证据，请在工程中心核对原登记。") from error
+        if registered_type and registered_stack:
+            raise WorkspaceContextError(
+                f"已登记业务类型 {registered_type} 与显式技术栈 {registered_stack} 互斥冲突，请核对原工程。"
+            )
         if registered_type and known is not None and known.stack not in ("", "unknown"):
             raise WorkspaceContextError(
                 f"已登记业务类型 {registered_type} 与工程原有技术栈 {known.stack} 冲突，请核对原工程。"
             )
+        if registered_stack and known is not None and known.stack not in ("", "unknown"):
+            if known.stack.strip().lower() != registered_stack:
+                raise WorkspaceContextError(
+                    f"已确认技术栈 {registered_stack} 与工程原有技术栈 {known.stack} 冲突，请核对原工程。"
+                )
+        resolved_stack = registered_stack or (known.stack if known and known.stack else "unknown")
         candidate = self._candidate_commit() if root != self._execution_root else ""
         identity = self._evidence_id(
             mapping.project_id, evidence, "", "", "", "", "", "", (),
@@ -263,7 +279,7 @@ class WorkspaceContextService:
             subject=ContextProject(
                 project_id=mapping.project_id, name=known.name if known else project_root.name,
                 path=mapping.project_root, source="personal-workspace",
-                stack=known.stack if known and known.stack else "unknown",
+                stack=resolved_stack,
                 business_type=registered_type, phase=known.phase if known else "",
             ),
             development_root=mapping.development_root, read_set=tuple(evidence), evidence_id=identity,

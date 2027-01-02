@@ -31,11 +31,14 @@ from auto_pm.contracts.business_type import (
     business_type_label,
 )
 from auto_pm.infrastructure.personal_workspace import (
+    CONTROLLED_PERSONAL_STACKS,
     PersonalWorkspaceError,
     has_git_boundary,
     personal_state_root,
     read_personal_business_type,
+    read_personal_stack,
     register_personal_business_type,
+    register_personal_stack,
     register_personal_workspace,
 )
 from auto_pm.infrastructure.studio_journal import StudioStateError
@@ -62,22 +65,30 @@ def _show(ctx: click.Context, query: Callable[[Path], object]) -> None:
     default=None,
     help="显式登记受控业务类型（如 spec_center=规范中心）；不批准变更也不发布规范快照",
 )
+@click.option(
+    "--stack",
+    type=click.Choice(tuple(sorted(CONTROLLED_PERSONAL_STACKS)), case_sensitive=False),
+    default=None,
+    help="显式确认个人工程技术栈（python/plc）；仅写入个人工作区，与 --business-type 互斥",
+)
 @click.pass_context
-def open_workspace(ctx: click.Context, business_type: str | None) -> None:
+def open_workspace(ctx: click.Context, business_type: str | None, stack: str | None) -> None:
     """本人显式绑定当前本地工程目录为个人工作区（不修改工程内文件）。"""
     app_ctx = ctx.find_root().obj
     workspace = Path(app_ctx.workspace_root).resolve()
     root = control_root(ctx).resolve()
     if workspace != root:
         raise click.ClickException("请直接对原工程目录执行 studio open，不要拆分 --control-root。")
+    if business_type is not None and stack is not None:
+        raise click.ClickException("受控业务类型与显式技术栈互斥，不能同时指定。")
     try:
         require_owner_session()
         if not root.is_dir():
             raise PersonalWorkspaceError(f"工程目录不存在：{root}")
         if os.path.lexists(root / REGISTRY):
-            if business_type is not None:
+            if business_type is not None or stack is not None:
                 raise PersonalWorkspaceError(
-                    "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+                    "团队受管工作空间请在原团队名册中核对工程类型或技术栈，不通过个人工作区入口覆盖。"
                 )
             ids = list(WorkspaceContextService(str(root)).registered_project_ids())
             payload: dict[str, object] = {
@@ -96,8 +107,9 @@ def open_workspace(ctx: click.Context, business_type: str | None) -> None:
             raise PersonalWorkspaceError("此目录位于已有 Git 仓库内部，请直接对 Git 仓库根目录执行 studio open。")
         # Preserve the replaced-checkout guard. Only the registration service publishes.
         personal_state_root(root, include_detached=True)
-        slot = register_personal_workspace(root, business_type=business_type)
+        slot = register_personal_workspace(root, business_type=business_type, stack=stack)
         effective_type = read_personal_business_type(slot)
+        effective_stack = read_personal_stack(slot)
         mapping = personal_project_mapping(root)
         if mapping is None:
             raise PersonalWorkspaceError("个人工作区绑定完成后未能识别本地工程编号。")
@@ -125,6 +137,7 @@ def open_workspace(ctx: click.Context, business_type: str | None) -> None:
         "project_id": mapping.project_id,
         "project_ids": [mapping.project_id],
         "has_git": has_git,
+        "stack": effective_stack,
         "business_type": effective_type,
         "business_type_label": business_type_label(effective_type),
         "next_command": next_command,
@@ -170,6 +183,46 @@ def register_type_command(ctx: click.Context, business_type: str) -> None:
         "business_type_label": business_type_label(normalized),
         "approval_granted": False,
         "snapshot_published": False,
+    }
+    click.echo(json.dumps(payload, ensure_ascii=False))
+
+
+@studio_group.command("register-stack")
+@click.option("--stack", required=True, help="显式确认的工程技术栈（python/plc）")
+@click.pass_context
+def register_stack_command(ctx: click.Context, stack: str) -> None:
+    """显式确认当前个人工程的技术栈（仅写入个人工作区，不修改原工程文件，也不授予审批）。"""
+    app_ctx = ctx.find_root().obj
+    workspace = Path(app_ctx.workspace_root).resolve()
+    root = control_root(ctx).resolve()
+    if workspace != root:
+        raise click.ClickException("请直接对原工程目录执行 studio register-stack，不要拆分 --control-root。")
+    try:
+        require_owner_session()
+        if not root.is_dir():
+            raise PersonalWorkspaceError(f"工程目录不存在：{root}")
+        if os.path.lexists(root / REGISTRY):
+            raise PersonalWorkspaceError(
+                "团队受管工作空间请在原团队名册中核对工程技术栈，不通过个人工作区入口覆盖。"
+            )
+        normalized = register_personal_stack(root, stack)
+        mapping = personal_project_mapping(root)
+        if mapping is None:
+            raise PersonalWorkspaceError("未能识别已绑定的本地工程编号。")
+    except (
+        StudioStateError,
+        PersonalWorkspaceError,
+        WorkspaceContextError,
+        OSError,
+    ) as error:
+        raise click.ClickException(str(error)) from error
+    payload = {
+        "schema_version": "studio-stack.v1",
+        "workspace_root": str(root),
+        "project_id": mapping.project_id,
+        "stack": normalized,
+        "approval_granted": False,
+        "workspace_mutated": False,
     }
     click.echo(json.dumps(payload, ensure_ascii=False))
 

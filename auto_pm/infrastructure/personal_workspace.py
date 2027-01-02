@@ -72,6 +72,8 @@ def _registration_exists(path: Path) -> bool:
 TEAM_REGISTRY = Path("SYS-2026-001_WorkspaceGovernance", "workspace_registry.json")
 _GIT_BINDING = Path("managed-git", "identity.json")
 _BUSINESS_TYPE_BINDING = Path("business-type", "registration.json")
+_STACK_BINDING = Path("stack", "registration.json")
+CONTROLLED_PERSONAL_STACKS: frozenset[str] = frozenset({"python", "plc"})
 _DETACHED = "detached"
 _ARCHIVED = "archived"
 
@@ -371,6 +373,18 @@ def enclosing_personal_workspace(folder: Path) -> Path | None:
     return None
 
 
+def normalize_personal_stack(raw: str) -> str:
+    """Validate and canonicalize an explicit personal stack; unknown values fail closed."""
+    if not isinstance(raw, str):
+        raise PersonalWorkspaceError("技术栈必须是字符串（仅允许：python、plc）。")
+    normalized = raw.strip().lower()
+    if normalized not in CONTROLLED_PERSONAL_STACKS:
+        raise PersonalWorkspaceError(
+            f"未登记的受控技术栈 {raw!r}（仅允许：python、plc）；未知技术栈不会自动放宽检查。"
+        )
+    return normalized
+
+
 def _check_business_type_stack_compatibility(root: Path, normalized: str) -> None:
     from auto_pm.application.core.project_scanner import ProjectScanner
 
@@ -379,6 +393,17 @@ def _check_business_type_stack_compatibility(root: Path, normalized: str) -> Non
         raise PersonalWorkspaceError(
             f"此工程已声明技术栈 {known.stack}，不能登记为受控业务类型 {normalized}。"
         )
+
+
+def _check_stack_anchor_compatibility(root: Path, normalized: str) -> None:
+    from auto_pm.application.core.project_scanner import ProjectScanner
+
+    known = ProjectScanner(str(root)).try_identify_project(str(root))
+    if known is not None and known.stack not in ("", "unknown"):
+        if known.stack.strip().lower() != normalized:
+            raise PersonalWorkspaceError(
+                f"此工程已声明技术栈 {known.stack}，不能确认冲突的技术栈 {normalized}。"
+            )
 
 
 def _write_business_type(directory: Path, slot_name: str, normalized: str) -> None:
@@ -395,19 +420,40 @@ def _write_business_type(directory: Path, slot_name: str, normalized: str) -> No
         os.fsync(stream.fileno())
 
 
+def _write_stack(directory: Path, slot_name: str, normalized: str) -> None:
+    """Write only to the private staging directory of this registration."""
+    payload = {
+        "schema": 1,
+        "studio": slot_name,
+        "project_id": f"LOCAL-{slot_name[:16].upper()}",
+        "stack": normalized,
+        "confirmed_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+    }
+    with (directory / _STACK_BINDING.name).open("x", encoding="utf-8") as stream:
+        json.dump(payload, stream, ensure_ascii=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
 def register_personal_workspace(
     workspace_root: str | Path,
     *,
     reattach: bool = False,
     business_type: str | None = None,
+    stack: str | None = None,
 ) -> Path:
     """Bind an explicit selection. Concurrent openers publish one complete immutable identity."""
+    if business_type is not None and stack is not None:
+        raise PersonalWorkspaceError("受控业务类型与显式技术栈互斥，不能同时登记。")
     normalized_type: str | None = None
     if business_type is not None:
         try:
             normalized_type = normalize_business_type(business_type)
         except InvalidBusinessTypeError as error:
             raise PersonalWorkspaceError(str(error)) from error
+    normalized_stack: str | None = None
+    if stack is not None:
+        normalized_stack = normalize_personal_stack(stack)
     try:
         root = Path(workspace_root).resolve(strict=True)
         if not root.is_dir():
@@ -425,19 +471,23 @@ def register_personal_workspace(
             if os.path.lexists(detached):
                 if not reattach:
                     raise PersonalWorkspaceError("此工程已解除接管，请到工程中心确认重新接管。")
-                if normalized_type is not None:
-                    raise PersonalWorkspaceError("请先确认重新接管，再单独登记业务类型。")
+                if normalized_type is not None or normalized_stack is not None:
+                    raise PersonalWorkspaceError("请先确认重新接管，再单独登记业务类型或技术栈。")
                 require_safe_workspace_path(active, detached, label="解除接管记录")
                 if personal_root_archived(active):
                     restore_personal_listing(root, active)
                 detached.unlink(missing_ok=True)
             if normalized_type is not None:
                 register_personal_business_type(root, normalized_type)
+            if normalized_stack is not None:
+                register_personal_stack(root, normalized_stack)
             return active
         if reattach:
             raise PersonalWorkspaceError("原登记已改变，请重新预览。")
         if normalized_type is not None:
             _check_business_type_stack_compatibility(root, normalized_type)
+        if normalized_stack is not None:
+            _check_stack_anchor_compatibility(root, normalized_stack)
         record = _slot_record(root, identity, creating=True)
         # Short on-disk names leave room for project files below Windows Git worktrees.
         slot = bucket / identity[:24]
@@ -462,9 +512,15 @@ def register_personal_workspace(
                     btype_dir = staged / _BUSINESS_TYPE_BINDING.parent
                     btype_dir.mkdir(mode=0o700)
                     _write_business_type(btype_dir, slot.name, normalized_type)
+                if normalized_stack is not None:
+                    stack_dir = staged / _STACK_BINDING.parent
+                    stack_dir.mkdir(mode=0o700)
+                    _write_stack(stack_dir, slot.name, normalized_stack)
                 _read_slot(staged, root, identity)
                 if read_personal_business_type(staged) != (normalized_type or ""):
                     raise PersonalWorkspaceError("无法核实暂存的业务类型登记。")
+                if read_personal_stack(staged) != (normalized_stack or ""):
+                    raise PersonalWorkspaceError("无法核实暂存的技术栈登记。")
                 if checkout_identities(root) != (plain, identity):
                     raise PersonalWorkspaceError("个人工程在登记期间改变，请重新核验。")
                 try:
@@ -480,6 +536,8 @@ def register_personal_workspace(
             raise PersonalWorkspaceError("个人工程登记在打开期间改变，请重新核验。")
         if normalized_type is not None and read_personal_business_type(slot) != normalized_type:
             raise PersonalWorkspaceError("受控业务类型登记在打开期间改变，请重新核验。")
+        if normalized_stack is not None and read_personal_stack(slot) != normalized_stack:
+            raise PersonalWorkspaceError("技术栈登记在打开期间改变，请重新核验。")
         return active
     except PersonalWorkspaceError:
         raise
@@ -731,6 +789,10 @@ def register_personal_business_type(workspace_root: str | Path, business_type: s
         raise PersonalWorkspaceError(str(error)) from error
     try:
         root = Path(workspace_root).resolve(strict=True)
+        if os.path.lexists(root / TEAM_REGISTRY):
+            raise PersonalWorkspaceError(
+                "团队受管工作空间请在原团队名册中核对工程类型，不通过个人工作区入口覆盖。"
+            )
         slot = personal_state_root(root)
     except OSError as error:
         raise PersonalWorkspaceError(f"无法核验个人工程目录：{error}") from error
@@ -738,6 +800,12 @@ def register_personal_business_type(workspace_root: str | Path, business_type: s
         raise PersonalWorkspaceError("请先显式打开并绑定该个人工程，再登记业务类型。")
 
     _check_business_type_stack_compatibility(root, normalized)
+
+    existing_stack = read_personal_stack(slot)
+    if existing_stack:
+        raise PersonalWorkspaceError(
+            f"此工程已确认技术栈 {existing_stack}，不能再登记为受控业务类型 {normalized}。"
+        )
 
     existing = read_personal_business_type(slot)
     if existing == normalized:
@@ -766,6 +834,102 @@ def register_personal_business_type(workspace_root: str | Path, business_type: s
 
     if read_personal_business_type(slot) != normalized:
         raise PersonalWorkspaceError("受控业务类型登记在确认后改变，请重新核对原工程。")
+    return normalized
+
+
+def stack_registration_path(slot: Path) -> Path:
+    """Return the validated stack registration file path inside a personal studio slot."""
+    with personal_registration_access():
+        return require_safe_workspace_path(slot, slot / _STACK_BINDING, label="技术栈登记")
+
+
+def _valid_utc_timestamp(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
+
+
+def read_personal_stack(slot: Path) -> str:
+    """Read and validate the slot-bound explicit stack, or '' when unregistered."""
+    if not _registration_exists(slot / _STACK_BINDING.parent):
+        return ""
+    try:
+        record = _identity_record(slot, _STACK_BINDING)
+    except PersonalRegistrationAccessError:
+        raise
+    except (PersonalWorkspaceError, OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError("技术栈登记无效或已被篡改，请核对原工程登记。") from error
+    raw_stack = record.get("stack")
+    if (
+        set(record.keys()) != {"schema", "studio", "project_id", "stack", "confirmed_at_utc"}
+        or type(record.get("schema")) is not int
+        or record.get("schema") != 1
+        or record.get("studio") != slot.name
+        or record.get("project_id") != f"LOCAL-{slot.name[:16].upper()}"
+        or not isinstance(raw_stack, str)
+        or raw_stack not in CONTROLLED_PERSONAL_STACKS
+        or not _valid_utc_timestamp(record.get("confirmed_at_utc"))
+    ):
+        raise PersonalWorkspaceError("技术栈登记无效或已被篡改，请核对原工程登记。")
+    return raw_stack
+
+
+def register_personal_stack(workspace_root: str | Path, stack: str) -> str:
+    """Bind an explicit controlled stack (python/plc) into the workspace's account-local slot."""
+    normalized = normalize_personal_stack(stack)
+    try:
+        root = Path(workspace_root).resolve(strict=True)
+        if not root.is_dir():
+            raise PersonalWorkspaceError("选择的个人工程必须是目录。")
+        if os.path.lexists(root / TEAM_REGISTRY):
+            raise PersonalWorkspaceError(
+                "团队受管工作空间请在原团队名册中核对工程技术栈，不通过个人工作区入口覆盖。"
+            )
+        slot = personal_state_root(root)
+    except OSError as error:
+        raise PersonalWorkspaceError(f"无法核验个人工程目录：{error}") from error
+    if slot is None:
+        raise PersonalWorkspaceError("请先显式打开并绑定该个人工程，再确认技术栈。")
+
+    existing_type = read_personal_business_type(slot)
+    if existing_type:
+        raise PersonalWorkspaceError(
+            f"此工程已登记受控业务类型 {existing_type}，不能再确认技术栈 {normalized}。"
+        )
+
+    _check_stack_anchor_compatibility(root, normalized)
+
+    existing = read_personal_stack(slot)
+    if existing == normalized:
+        return normalized
+    if existing:
+        raise PersonalWorkspaceError(
+            f"此工程已确认技术栈 {existing}，不能直接覆盖为 {normalized}。"
+        )
+
+    try:
+        destination = require_safe_workspace_path(
+            slot, slot / _STACK_BINDING.parent, label="技术栈登记"
+        )
+        if not os.path.lexists(destination):
+            with tempfile.TemporaryDirectory(prefix=".stack-", dir=slot) as temporary:
+                staged = Path(temporary) / destination.name
+                staged.mkdir(mode=0o700)
+                _write_stack(staged, slot.name, normalized)
+                try:
+                    staged.rename(destination)
+                except OSError:
+                    if not os.path.lexists(destination):
+                        raise
+    except (OSError, ValueError, ControlRootGuardError) as error:
+        raise PersonalWorkspaceError(f"无法保存技术栈确认登记：{error}") from error
+
+    if read_personal_stack(slot) != normalized:
+        raise PersonalWorkspaceError("技术栈确认记录在保存后改变，请重新核对原工程。")
     return normalized
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import subprocess
 import time
@@ -19,6 +20,7 @@ from auto_pm.application.core.agent_onboard_service import AgentOnboardError
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.change_review import ChangeReviewError, review_change
 from auto_pm.application.core.daily_triage_service import DailyTriageService
+from auto_pm.application.core.personal_project import REGISTRY
 from auto_pm.application.core.personal_studio import resume_personal_window
 from auto_pm.application.core.pm_cockpit_service import (
     PmCockpitError,
@@ -30,10 +32,12 @@ from auto_pm.application.core.project_specification import specification_summary
 from auto_pm.application.core.studio_state_service import (
     attach_window,
     pause_on_close,
+    require_owner_session,
     studio_operating_status,
     studio_registered,
     transition,
 )
+from auto_pm.application.core.workspace_context_service import WorkspaceContextError
 from auto_pm.contracts.intake import IntakeKind
 from auto_pm.contracts.pm_cockpit import (
     PmCockpitCompletionState,
@@ -41,7 +45,13 @@ from auto_pm.contracts.pm_cockpit import (
     PmCockpitSnapshot,
 )
 from auto_pm.contracts.pm_facade import PmIntent
-from auto_pm.infrastructure.personal_workspace import runtime_data_root
+from auto_pm.infrastructure.personal_workspace import (
+    PersonalWorkspaceError,
+    personal_state_root,
+    register_personal_stack,
+    runtime_data_root,
+)
+from auto_pm.infrastructure.studio_journal import StudioStateError
 from auto_pm.infrastructure.studio_window import StudioWindowSession
 from auto_pm.ui.agent_handoff import installed_cli_argv
 from auto_pm.ui.onboarding_wizard import (
@@ -779,6 +789,44 @@ class PmCockpitBridge(QObject):
             control_root=self._studio_root,
             read_handoff=self.project_handoff,
         )
+
+    @Slot(str, str, result="QVariant")
+    def confirmPersonalStack(self, project_id: str, stack: str) -> dict[str, Any]:
+        """Explicitly record the personal workspace stack (python/plc) outside the checkout."""
+        if self._closing or not self._snapshot_delivery_enabled:
+            return {"success": False, "message": "驾驶舱正在关闭。"}
+        pid = project_id.strip()
+        if not pid or (self._daily_project and pid != self._daily_project):
+            return {"success": False, "message": "当前工程与选择不符，未核验。请重新选择工程。"}
+        if self._studio_root.resolve() != self._workspace_root.resolve():
+            return {"success": False, "message": "请从原工程根目录确认技术栈。"}
+        try:
+            require_owner_session()
+            if os.path.lexists(self._studio_root / REGISTRY):
+                raise PersonalWorkspaceError(
+                    "团队受管工作空间请在原团队名册中核对工程技术栈，不通过个人工作区入口覆盖。"
+                )
+            slot = personal_state_root(self._studio_root)
+            if slot is None or pid != f"LOCAL-{slot.name[:16].upper()}":
+                raise PersonalWorkspaceError(
+                    "当前工程不是已绑定的个人工作区根工程，暂不支持在此确认技术栈。"
+                )
+            normalized = register_personal_stack(self._studio_root, stack)
+        except (
+            StudioStateError,
+            PersonalWorkspaceError,
+            WorkspaceContextError,
+            OSError,
+            ValueError,
+        ) as error:
+            return {"success": False, "message": str(error)}
+        self.requestSnapshot()
+        return {
+            "success": True,
+            "project_id": pid,
+            "stack": normalized,
+            "message": f"已确认当前个人工程技术栈为 {normalized}（仅登记在个人工作区，原工程目录未改动）。",
+        }
 
     def project_handoff(self, project_id: str) -> dict[str, Any]:
         """Read the original window binding without accessing the clipboard."""
