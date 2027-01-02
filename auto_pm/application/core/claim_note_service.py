@@ -174,7 +174,14 @@ class ClaimNoteService(ClaimService):
             tip = self._tip_commit(card)
             if not tip:
                 raise ClaimNoteRefusedError(f"没有这张卡的占位：{card}（先 `claim number` 领号或 `claim open` 订卡，同一个号用到底）")
-            payload = self._payload_of(_decode(self._git(["show", "-s", "--format=%B", tip])))
+            raw_body = _decode(self._git(["show", "-s", "--format=%B", tip]))
+            parsed_tip = self._parse(card, tip, raw_body)
+            if parsed_tip.corrupted:
+                raise ClaimNoteRefusedError(
+                    f"卡 {card} 的远程占位状态损坏或不可核验（提交 {tip[:12]}，原因：{parsed_tip.state_problem()}）；"
+                    "已保留现场、拒绝追加交接记录。请核对原提交后由负责人或授权操作者显式恢复"
+                )
+            payload = self._payload_of(raw_body)
             existing = self._notes(card, tip)
             self._check_against_claim(card, payload, existing, note)
             payload["note"] = note
