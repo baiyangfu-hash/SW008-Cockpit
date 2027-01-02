@@ -118,19 +118,44 @@ class ClaimNoteService(ClaimService):
         raw = _decode(self._git(["log", "--first-parent", "--reverse", "--format=%H%x00%B%x01", tip]))
         notes: list[Note] = []
         for chunk in raw.split("\x01"):
-            commit, _, body = chunk.strip("\n").partition("\x00")
-            data = self._payload_of(body).get("note")
-            if commit and isinstance(data, dict):
-                notes.append(Note(sequence=len(notes) + 1, commit=commit, card=card, data=data))
+            commit, sep, body = chunk.lstrip("\r\n").partition("\x00")
+            commit = commit.strip()
+            if not commit or not sep:
+                continue
+            payload = self._checked_payload_of(card, commit, body)
+            if "note" not in payload or payload["note"] is None:
+                continue
+            note_data = payload["note"]
+            if not isinstance(note_data, dict):
+                raise ClaimNoteRefusedError(
+                    f"卡 {card} 的历史交接提交 {commit[:12]} 损坏或不可核验（note 字段必须是对象）"
+                )
+            notes.append(Note(sequence=len(notes) + 1, commit=commit, card=card, data=note_data))
         return notes
 
     @staticmethod
-    def _payload_of(body: str) -> dict[str, object]:
+    def _checked_payload_of(card: str, commit: str, body: str) -> dict[str, object]:
+        short_commit = commit[:12] or "unknown"
+        if "\n" not in body:
+            raise ClaimNoteRefusedError(
+                f"卡 {card} 的历史提交 {short_commit} 损坏或不可核验（缺少 JSON 载荷）"
+            )
+        raw_payload = body.split("\n", 1)[1].strip()
+        if not raw_payload:
+            raise ClaimNoteRefusedError(
+                f"卡 {card} 的历史提交 {short_commit} 损坏或不可核验（JSON 载荷为空）"
+            )
         try:
-            data = json.loads(body.split("\n", 1)[1]) if "\n" in body else {}
-        except json.JSONDecodeError:
-            data = {}
-        return data if isinstance(data, dict) else {}
+            data = json.loads(raw_payload)
+        except json.JSONDecodeError as error:
+            raise ClaimNoteRefusedError(
+                f"卡 {card} 的历史提交 {short_commit} 损坏或不可核验（JSON 语法损坏：{error.msg}）"
+            ) from error
+        if not isinstance(data, dict):
+            raise ClaimNoteRefusedError(
+                f"卡 {card} 的历史提交 {short_commit} 损坏或不可核验（JSON 顶层必须是对象）"
+            )
+        return data
 
     # ── write ─────────────────────────────────────────────────────────
 
@@ -181,7 +206,7 @@ class ClaimNoteService(ClaimService):
                     f"卡 {card} 的远程占位状态损坏或不可核验（提交 {tip[:12]}，原因：{parsed_tip.state_problem()}）；"
                     "已保留现场、拒绝追加交接记录。请核对原提交后由负责人或授权操作者显式恢复"
                 )
-            payload = self._payload_of(raw_body)
+            payload = self._checked_payload_of(card, tip, raw_body)
             existing = self._notes(card, tip)
             self._check_against_claim(card, payload, existing, note)
             payload["note"] = note
