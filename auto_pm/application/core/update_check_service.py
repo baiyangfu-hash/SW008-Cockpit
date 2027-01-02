@@ -31,6 +31,7 @@ OFFICIAL_RELEASE_TAG_PREFIX = f"https://github.com/{OFFICIAL_REPO}/releases/tag/
 PORTABLE_ZIP_NAME = "SW008-Cockpit-Windows-x64.zip"
 DEFAULT_TIMEOUT_SECONDS = 6.0
 MAX_RESPONSE_BYTES = 512 * 1024
+_MAX_403_BODY_BYTES = 4096
 
 UpdateStatus = Literal["up_to_date", "update_available", "offline", "unavailable"]
 
@@ -245,6 +246,37 @@ def _unavailable_result(current_display: str, message: str, checked_at: str) -> 
     )
 
 
+def _has_rate_limit_evidence(error: urllib.error.HTTPError) -> bool:
+    # Preserve duplicate fields. Retry-After and reset times alone don't establish a limit.
+    remaining = [
+        value for name, value in (error.headers or {}).items()
+        if name.lower() == "x-ratelimit-remaining"
+    ]
+    if len(remaining) == 1 and isinstance(remaining[0], str) and remaining[0].strip(" \t") == "0":
+        return True
+
+    # A secondary limit can apply with quota left. Only accept a single top-level
+    # JSON message, never surface the body, URL, headers or exception text.
+    try:
+        raw = error.read(_MAX_403_BODY_BYTES + 1)
+        if not isinstance(raw, bytes) or len(raw) > _MAX_403_BODY_BYTES:
+            return False
+        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=tuple)
+    except (OSError, http.client.HTTPException, ValueError, RecursionError):
+        return False
+    if not isinstance(payload, tuple):
+        return False
+    messages = [value for key, value in payload if key == "message"]
+    if len(messages) != 1 or not isinstance(messages[0], str):
+        return False
+    return re.match(
+        r"(?:you have (?:exceeded|triggered) (?:a|the) secondary rate limit"
+        r"|secondary rate limit exceeded)(?:[.!](?:\s|$)|$)",
+        messages[0].strip(),
+        re.IGNORECASE | re.ASCII,
+    ) is not None
+
+
 def check_for_updates(
     control_root: str | Path,
     *,
@@ -316,11 +348,12 @@ def check_for_updates(
             raw_bytes = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
         if error.code == 403:
-            return _unavailable_result(
-                current_display,
-                "暂时无法检查更新（GitHub 接口频率受限）；本地功能照常。",
-                checked_at,
+            message = (
+                "暂时无法检查更新（GitHub 接口频率受限）；本地功能照常。"
+                if _has_rate_limit_evidence(error)
+                else "暂时无法检查更新（HTTP 403，访问被拒绝）；本地功能照常。"
             )
+            return _unavailable_result(current_display, message, checked_at)
         if error.code == 404:
             return _unavailable_result(
                 current_display,

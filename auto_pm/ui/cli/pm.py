@@ -458,6 +458,7 @@ def _dry_run_plan(
             ),
             classification=classification,
             intake_item_id=intake_item_id,
+            preview_specs=True,
         )
     except (PmFacadeError, ValueError, WorktreePolicyError) as error:
         raise click.ClickException(str(error)) from error

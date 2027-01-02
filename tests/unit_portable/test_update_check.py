@@ -8,10 +8,14 @@ import socket
 import subprocess
 import sys
 import time
+from http.client import HTTPMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 import pytest
 from click.testing import CliRunner
@@ -282,6 +286,67 @@ def test_refuses_untrusted_urls_redirects_drafts_prereleases_and_oversized(
     assert oversized.status == "unavailable"
 
 
+@pytest.mark.parametrize(
+    ("headers", "body", "limited"),
+    [
+        ([], b"", False),
+        ([], b'{"message":"Forbidden","detail":"private-body"}', False),
+        ([("x-Ratelimit-Remaining", "0")], b"", True),
+        ([("X-RateLimit-Remaining", "12")], b'{"message":"Forbidden"}', False),
+        ([("X-RateLimit-Remaining", "0x0")], b"", False),
+        ([("X-RateLimit-Remaining", "0"), ("x-ratelimit-remaining", "7")], b"", False),
+        ([("Retry-After", "60")], b"", False),
+        ([("X-RateLimit-Reset", "1800000000")], b"", False),
+        ([], b'{"message":"You have exceeded a secondary rate limit."}', True),
+        (
+            [("X-RateLimit-Remaining", "12")],
+            b'{"message":"You have exceeded a secondary rate limit. Please wait."}',
+            True,
+        ),
+        ([], b'{"message":"You have not exceeded a secondary rate limit."}', False),
+        ([], b'{"message":"Forbidden","message":"You have exceeded a secondary rate limit."}', False),
+        ([], b"You have exceeded a secondary rate limit.", False),
+        ([], b'{"message":"You have exceeded a secondary rate limit."}' + b" " * 8192, False),
+    ],
+    ids=[
+        "empty", "forbidden", "exhausted", "positive", "malformed", "conflicting",
+        "retry-only", "reset-only", "secondary", "secondary-positive", "negated",
+        "duplicate-message", "plain-text", "too-large",
+    ],
+)
+def test_check_update_403_needs_rate_limit_evidence(
+    isolated_workspace: Path,
+    caplog: pytest.LogCaptureFixture,
+    headers: list[tuple[str, str]],
+    body: bytes,
+    limited: bool,
+) -> None:
+    fields = HTTPMessage()
+    for name, value in headers:
+        fields[name] = value
+    if body:
+        fields["X-Request-Info"] = "private-header"
+    url = updater.OFFICIAL_LATEST_API_URL + "?private-query"
+    with patch("urllib.request.build_opener") as build:
+        build.return_value.open.side_effect = HTTPError(
+            url, 403, "private-reason", fields, BytesIO(body)
+        )
+        args = ["-w", str(isolated_workspace), "release", "check-update", "--json"]
+        result = CliRunner().invoke(cli, args)
+        build.return_value.open.assert_called_once()
+
+    assert result.exit_code == 0 and not result.stderr
+    assert "private-" not in result.output + caplog.text
+    data = json.loads(result.output)
+    assert data["status"] == "unavailable" and data["has_update"] is False
+    assert data["release_url"] == data["zip_sha256"] == data["notes_summary"] == ""
+    assert ("频率受限" in data["message"]) is limited
+    if not limited:
+        assert "HTTP 403" in data["message"] and "访问被拒绝" in data["message"]
+    assert "本地功能照常" in data["message"]
+    assert not any(isolated_workspace.iterdir())
+
+
 def test_timeout_http_errors_and_inflight_offline_toggle(
     isolated_workspace: Path, release_server: _ReleaseServer
 ) -> None:
@@ -304,7 +369,7 @@ def test_timeout_http_errors_and_inflight_offline_toggle(
         assert misleading not in timed_out.message
     release_server.delay_seconds = 0.0
 
-    # 2. HTTP 403 rate limit & 503 service unavailable.
+    # 2. HTTP 403 forbidden & 503 service unavailable.
     for code in (403, 503):
         release_server.set_json({"message": "error"}, status_code=code)
         res = updater.check_for_updates(

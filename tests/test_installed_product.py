@@ -36,6 +36,10 @@ PROTECTION_MODULES = (
     *(f"test_m1_{name}" for name in M1_SUITES), *M2_SUITES,
     *P2_SUITES,
     "test_r1_worktree", "test_r1_vartable_export", "test_r1_entrypoints_final", "test_r13_restore_refusal", "test_r13_isolated_backup",
+    "test_credential_readiness",
+    "test_studio_enrollment", "test_native_registry",
+    "test_spec_candidate",
+    "test_continuity_github_issue",
 )
 
 RUN_REQUIRED_TESTS = """

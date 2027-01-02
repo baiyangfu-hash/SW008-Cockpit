@@ -547,6 +547,7 @@ class PmFacadeService:
         execution_grant: PlanningExecutionGrant | None,
         classification: IntakeClassification | None,
         intake_item_id: str = "",
+        preview_specs: bool = False,
     ) -> PlanningRequestCheck:
         """Everything ``plan`` checks before it writes, and nothing else (D-05 ``pm plan --dry-run``).
 
@@ -563,6 +564,21 @@ class PmFacadeService:
             classification=classification,
             intake_item_id=intake_item_id,
         )
+        if preview_specs:
+            # A replay must inspect its original binding, never select a newer
+            # document in its place. A new request has no ledger to initialize.
+            try:
+                sources: tuple[tuple[str, str, str], ...] = ()
+                if self._store.ledger_exists():
+                    for entry in self._store.list_planning_drafts(intent.subject_project_id):
+                        if entry.draft.request_id == intent.request_id:
+                            if entry.draft != PlanningDraft.from_intent(intent):
+                                raise PmFacadeError("request_id 已绑定不同输入，拒绝覆盖既有 PlanningDraft")
+                            sources = self._store.get_planning_draft_specs(intent.request_id, require_binding=False)
+                            break
+                self._check_scope_documents(execution_grant, sources or self.project_spec_sources(intent.subject_project_id))
+            except ContinuityStoreError as error:
+                raise PmFacadeError(str(error)) from error
         return PlanningRequestCheck(
             scope_paths=scope_paths,
             declared_dirty_paths=execution_grant.declared_dirty_paths if execution_grant is not None else (),
@@ -638,13 +654,7 @@ class PmFacadeService:
 
         draft = self.create_planning_draft(intent)
         spec_sources = self.bind_planning_draft_specs(intent)
-        content_hashes = self._desk_spec_hashes(execution_grant, spec_sources)
-        if not content_hashes:
-            try:
-                if resolve_spec_vault(self._workspace_root).bound:
-                    read_agent_spec_documents(self._workspace_root, spec_sources)
-            except SpecVaultError as error:
-                raise PmFacadeError("已绑定的范围规范来源或版本未核验，请先修复规范库或核对原草稿。") from error
+        content_hashes = self._check_scope_documents(execution_grant, spec_sources)
         change_id = self.create_planning_draft_change(
             intent, classification=filing, intake_item_id=intake_item_id
         )
@@ -742,6 +752,18 @@ class PmFacadeService:
                 "范围卡的 declared_dirty_paths 不是规范写法，批准会留下只有 Decision 的残留；"
                 f"请重新 plan（plan 会自动规范化路径）：{error}"
             ) from error
+
+    def _check_scope_documents(
+        self, grant: PlanningExecutionGrant | None, sources: tuple[tuple[str, str, str], ...],
+    ) -> tuple[tuple[str, str], ...]:
+        hashes = self._desk_spec_hashes(grant, sources)
+        if not hashes:
+            try:
+                if resolve_spec_vault(self._workspace_root).bound:
+                    read_agent_spec_documents(self._workspace_root, sources)
+            except SpecVaultError as error:
+                raise PmFacadeError("已绑定的范围规范来源或版本未核验，请先修复规范库或核对原草稿。") from error
+        return hashes
 
     def _desk_spec_hashes(
         self, grant: PlanningExecutionGrant | None, sources: tuple[tuple[str, str, str], ...],

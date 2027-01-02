@@ -164,6 +164,10 @@ class TemplateService:
             {k: v for k, v in data.items() if k != "description"},
         )
 
+        from auto_pm.infrastructure import native_registry
+
+        root = Path(dest_path).absolute()
+        birth = native_registry.reserve_creation(root, Path(template_path), overwrite=overwrite)
         copier.run_copy(
             src_path=template_path,
             dst_path=dest_path,
@@ -173,8 +177,12 @@ class TemplateService:
             unsafe=True,
         )
 
+        result: dict[str, Any] = {"dest_path": dest_path, "template": template_name, "data": data}
+        if birth is not None:
+            native_registry.finish_creation(root, birth)
+            result["personal_birth_recorded"] = True
         log.info("项目生成完成: %s", dest_path)
-        return {"dest_path": dest_path, "template": template_name, "data": data}
+        return result
 
     # ── 模板更新 ──────────────────────────────────────────
 

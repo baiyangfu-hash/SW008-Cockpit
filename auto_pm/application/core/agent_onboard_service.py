@@ -35,6 +35,7 @@ from auto_pm.application.core.agent_desk import AgentDeskService
 from auto_pm.application.core.approval_proof_service import ApprovalProofService
 from auto_pm.application.core.continuity_execution_service import ContinuityExecutionService
 from auto_pm.application.core.execution_supervisor_service import ExecutionSupervisorService
+from auto_pm.application.core.first_claim import claim_role
 from auto_pm.application.core.local_execution_orchestrator import LocalExecutionOrchestrator
 from auto_pm.application.core.local_project_registration import (
     active_local_ids,
@@ -941,7 +942,7 @@ class AgentOnboardService:
     ) -> tuple[str, str, dict[str, Any], str]:
         """Select lifecycle stage, conservative next_action, and stage+assignment role guidance."""
         role_service = RolePackService(workspace_root=self._control_root, allow_bundled=True)
-        business_role_id = execution_role_for_stack(stack, business_type=business_type).value if business_type else ""
+        business_role_id = claim_role(stack, business_type)[0] if business_type else ""
         stack_role_id = ""
         if stack and stack != "unknown":
             try:
@@ -982,6 +983,8 @@ class AgentOnboardService:
                 next_action = "CLAIM_ORDER"
             if any(m.get("resume_action") == "REVIEW_ORDER_SPECIFICATIONS" for m in orders["active_missions"]):
                 next_action = "REVIEW_ORDER_SPECIFICATIONS"
+            elif any(m["resume_action"] == "REVIEW_EXECUTION_STACK" for m in orders["active_missions"]):
+                stage, next_action = "handoff_review", "REVIEW_EXECUTION_STACK"
             if orders["confirmed_intent_role"]:
                 chosen_role = str(orders["confirmed_intent_role"])
                 basis = "confirmed_execution_intent"
@@ -1212,6 +1215,14 @@ class AgentOnboardService:
             )
         else:
             summary_parts = []
+            _, stack_issue = claim_role(context.subject.stack, context.subject.business_type)
+            if stack_issue:
+                for row in (*orders["active_missions"], *orders["waiting_missions"]):
+                    if (row["resume_action"] in {"CLAIM_ORDER", "AWAIT_FOCUS"}
+                            and not row["run_id"] and not row.get("workstation_owner")
+                            and not row.get("checkpoint_id") and not row.get("workstation_path")):
+                        row["workstation_status"] = stack_issue
+                        row["resume_action"] = "REVIEW_EXECUTION_STACK"
             if orders["acceptance_pending_missions"]:
                 summary_parts.append(f"待人工签收 {len(orders['acceptance_pending_missions'])} 项")
             if orders["active_missions"]:
@@ -1231,6 +1242,9 @@ class AgentOnboardService:
             if len(candidates) > 1:
                 handoff_status = "warn"
                 summary_parts.append("请本人确认具体原单")
+            if any(item["resume_action"] == "REVIEW_EXECUTION_STACK" for item in candidates):
+                handoff_status = "warn"
+                summary_parts.append(stack_issue)
             if any(item["resume_action"] == "REVIEW_HANDOFF_EVIDENCE" for item in candidates):
                 handoff_status = "blocked"
                 summary_parts.append("请先核对原单列出的交接缺项")

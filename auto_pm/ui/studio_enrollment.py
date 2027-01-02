@@ -36,7 +36,7 @@ def _status(kind: str, message: str) -> dict[str, Any]:
 def _registry(root: Path) -> dict[str, Any]:
     service = ApprovalProofService(root)
     result = inspect_registration(service, *service._read_policy())
-    return _status(result.kind, result.message)
+    return {**_status(result.kind, result.message), "commitTarget": result.commit_target}
 
 
 def enrollment_status(root: Path, project_id: str) -> dict[str, Any]:

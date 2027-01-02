@@ -5,7 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from auto_pm.application.core.agent_onboard_service import SCHEMA_VERSION, missing_handoff_evidence
+from auto_pm.application.core.first_claim import STACK_REVIEW
 from auto_pm.contracts.mission import BOARD_COLUMN_BY_STATE, MissionBoardColumn, MissionState
+from auto_pm.ui.cli.onboard_candidates import (
+    REVIEW_HINT,
+    candidate_labels,
+    check_summary,
+    show_mission_action,
+)
 
 _MISSION_STATES = {state.value for state in MissionState}
 
@@ -26,6 +33,7 @@ _ACTIONS = {
     "CONFIRM_ORIGINAL_MISSION": ("handoff_review", "请本人从候选中确认要核对的原工单。"),
     "REVIEW_HANDOFF_EVIDENCE": ("handoff_review", "请负责人核对原审批和工位证据，核清前停在原单。"),
     "REVIEW_ORDER_SPECIFICATIONS": ("active_execution", "核对原范围卡绑定的规范和版本。"),
+    "REVIEW_EXECUTION_STACK": ("handoff_review", STACK_REVIEW),
     "REVERIFY_SUBMISSION": ("acceptance_pending", "对照原工单复核交件证据。"),
     "AWAIT_HUMAN_ACCEPTANCE": ("acceptance_pending", "等本人核对原交件并签收。"),
     "CLAIM_ORDER": ("mission_waiting", "只读核对原工单和领单条件。"),
@@ -51,6 +59,7 @@ _MISSION_ACTIONS = {
     "REVIEW_BLOCKED",
     "REVIEW_HANDOFF_EVIDENCE",
     "REVIEW_ORDER_SPECIFICATIONS",
+    "REVIEW_EXECUTION_STACK",
     "CONFIRM_ORIGINAL_MISSION",
 }
 _PENDING_STAGES = {
@@ -194,6 +203,10 @@ def _guidance(
             raise ValueError("候选数量与下一步不一致")
         return "有多个原工单，待本人确认", hint
 
+    if action == "REVIEW_EXECUTION_STACK":
+        if len(candidates) != 1 or candidates[0]["resume_action"] != action or candidates[0]["run_id"]:
+            raise ValueError("原工单领单状态与下一步不一致")
+        return "原单已找到，执行技术栈待核对", hint
     if action in {"REVIEW_HANDOFF_EVIDENCE", "REVIEW_ORDER_SPECIFICATIONS"}:
         if len(candidates) != 1 or candidates[0]["resume_action"] != action:
             raise ValueError("原工单证据与下一步不一致")
@@ -317,10 +330,13 @@ def render_onboard_text(report: dict[str, Any]) -> str:
         )
         for check in checks:
             if check["status"] == "blocked":
-                lines.append(f"  阻断 {check['label']}：{check['summary']}")
+                lines.append(f"  阻断 {check['label']}：{check_summary(report, check)}")
         lines.extend(f"  冲突：{reason}" for reason in report["conflicts"])
 
+        labels = candidate_labels(report)
         handoff, hint = checked_guidance(report, bool(groups["blocked"]))
+        if labels:
+            hint += REVIEW_HINT
         pointers = report["resume_pointers"]
         missions = pointers["missions"]
 
@@ -329,10 +345,18 @@ def render_onboard_text(report: dict[str, Any]) -> str:
         details.append(f"阶段：{report['stage']} · 动作：{report['next_action']}")
         details.append(f"下一步：{hint}")
         for row in missions:
-            details.append(
-                f"  原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']} · "
-                f"{row['state']} · {row['workstation_status']} · {row['resume_action']}"
-            )
+            label = labels.get(row["mission_id"])
+            if label:
+                details.append(
+                    f"  {label} · 原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']}"
+                )
+                if row["resume_action"] == "REVIEW_HANDOFF_EVIDENCE":
+                    details.append("  待核原因：" + " ".join(row["workstation_status"].split()))
+            else:
+                line = f"  原请求 {row['request_id'] or '—'} · 原工单 {row['mission_id']} · {row['state']}"
+                if show_mission_action(report, row):
+                    line += f" · {row['workstation_status']} · {row['resume_action']}"
+                details.append(line)
             if row["run_id"] or row["checkpoint_id"]:
                 details.append(
                     f"  原 Run {row['run_id'] or '—'} · 断点 {row['checkpoint_id'] or '—'}"
@@ -369,7 +393,7 @@ def render_onboard_text(report: dict[str, Any]) -> str:
                 and check["status"] == "pass"
             ):
                 continue
-            details.append(f"  [{check['status']}] {check['label']}：{check['summary']}")
+            details.append(f"  [{check['status']}] {check['label']}：{check_summary(report, check)}")
         for key, prefix in (("specifications", ""), ("handoff_specifications", "交接规范 ")):
             for spec in report[key]["applicable"]:
                 details.append(f"  {prefix}{spec['spec_id']} {spec['version']} · {spec['status']}")

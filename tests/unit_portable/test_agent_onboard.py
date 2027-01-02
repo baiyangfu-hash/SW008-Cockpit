@@ -3475,6 +3475,15 @@ def test_onboard_human_known_action_hints(
             "checkpoint_summary": "合成断点", "approved_specifications": [],
             "workstation_path": "/synthetic/station" if state == "PARKED" else "",
         }]
+        if state in {"ACTIVE", "PARKED"}:
+            # Single-order guidance needs the matching ledger projection, too.
+            row = report["resume_pointers"]["missions"][0]
+            row.update(
+                change_id="CHG-SYN", specification_verification="unverified",
+                scope_paths=[], declared_dirty_paths=[], acceptance_criteria=[], workstation_owner="",
+            )
+            group = "active_missions" if state == "ACTIVE" else "parked_missions"
+            report["orders"][group] = [row.copy()]
     else:
         report["resume_pointers"]["pending_scope_cards"] = [{"request_id": "REQ-SYN", "revision": 1}]
     monkeypatch.setattr(AgentOnboardService, "onboard", lambda *args, **kwargs: report)
@@ -4024,3 +4033,245 @@ def test_project_center_current_report_and_preview_are_separate(tmp_path: Path, 
             error.add_note("center receipt unavailable")
         raise
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+
+def _dual_stack_vault(vault: Path) -> None:
+    """One reproducible, wholly fictional external source, with no handoff domain."""
+    vault.mkdir()
+    entries = {}
+    for domain, prefix, count in (("python", "PY", 7), ("plc", "PLC", 19)):
+        for n in range(1, count + 1):
+            spec_id = f"{prefix}-{800 + n}"
+            version = f"{count}.{n}"
+            name = f"{spec_id}.md"
+            (vault / name).write_bytes((
+                f"---\nspec_id: {spec_id}\nversion: '{version}'\n---\n"
+                f"# SYNTHETIC ONLY\nFICTIONAL_MARKER_{prefix}_{800 + n}\n"
+            ).encode())
+            entries[spec_id] = {
+                "domain": domain, "lifecycle": "active", "canonical_path": name, "version": version,
+            }
+    registry = {"schema_version": "spec-registry.v1", "specs": entries}
+    (vault / "spec_registry.json").write_bytes((json.dumps(registry, separators=(",", ":")) + "\n").encode())
+    # Pin names and file contents independently of the projections returned by the CLI.
+    manifest = json.dumps(_snapshot_tree(vault), sort_keys=True).encode()
+    assert hashlib.sha256(manifest).hexdigest() == "63123b4bad35d630eecc197afacad9d96cea0c04cf148eb46155f889a79e9e30"
+
+
+def _dual_stack_state(root: Path) -> dict[str, tuple[int, str]]:
+    state = {}
+    for name, digest in _snapshot_tree(root).items():
+        path = root / name
+        assert not path.is_symlink()
+        if name == "home/.auto-pm/logs/auto-pm.log":
+            continue  # Technical stream, never the project, registry, preference or vault.
+        state[name] = (0 if digest == "<DIR>" else path.stat().st_size, digest)
+    return state
+
+
+def _check_onboard_domain(
+    data: dict[str, Any], workspace: Path, pid: str, domain: str, source_id: str,
+    *, offline: bool = False, missing: str = "",
+) -> str:
+    assert data["ok"] is True and data["read_only"] is True and data["zero_orders"] is True
+    assert data["stage"] == "zero_order" and data["next_action"] == "AWAIT_REQUIREMENT"
+    assert data["read_boundary"]["mode"] == "no_ledger_zero_io"
+    assert data["read_boundary"]["ledger_present"] is False
+    assert data["read_boundary"]["workspace_and_ledger_mutated"] is False
+    project = data["project"]
+    assert project["project_id"] == pid and project["stack"] == domain
+    assert Path(project["workspace_root"]) == Path(project["control_root"]) == workspace
+    assert Path(project["project_root"]) == workspace / pid
+    assert project["source"] == "copier" and project["binding_identity"].startswith("team-workspace:")
+    assert REGISTRY.as_posix() in data["read_set"]
+    assert f"{pid}/.copier-answers.yml" in data["read_set"]
+    checks = {item["id"]: item["status"] for item in data["checks"]}
+    assert checks["remote_gates"] == "unchecked"
+    assert checks["spec_vault"] == ("warn" if offline or missing else "pass")
+    source = {"source": "external", "source_id": source_id,
+              "source_status": "unreadable" if offline else "readable"}
+    prefix, count = {"python": ("PY", 7), "plc": ("PLC", 19)}[domain]
+    items = [
+        {"spec_id": f"{prefix}-{800 + i}", "domain": domain, "version": f"{count}.{i}",
+         "status": "missing_document" if missing == f"{prefix}-{800 + i}" else "verified"}
+        for i in range(1, count + 1)
+    ]
+    assert data["specifications"] == {
+        **source, "verification": "unverified" if offline or missing else "verified",
+        "applicable": [] if offline else items,
+        "missing": [domain] if offline else ([missing] if missing else []),
+    }
+    assert data["handoff_specifications"] == {
+        **source, "verification": "unverified" if offline else "not_applicable",
+        "applicable": [], "missing": [],
+    }
+    return str(project["binding_identity"])
+
+
+def _dual_stack_command(request: pytest.FixtureRequest) -> list[str]:
+    """The copied protection suite must use the console in its own probed wheel install."""
+    import sysconfig
+    from importlib.metadata import distribution
+
+    package = Path(auto_pm.__file__).resolve()
+    suite = Path(__file__).resolve().parent
+    if suite == package.parents[1] / "tests/unit_portable":
+        # Explicit in-checkout development only. Never a fallback for a missing install.
+        request.node.user_properties.append(("dual_stack_mode", "checkout-only"))
+        return [sys.executable, "-B", "-X", "utf8", "-m", "auto_pm"]
+    prefix = Path(sys.prefix).resolve()
+    assert sys.prefix != sys.base_prefix and package.is_relative_to(prefix)
+    assert package == Path(sysconfig.get_path("purelib")).resolve() / "auto_pm/__init__.py"
+    dist = distribution("auto-pm")
+    assert package == Path(dist.locate_file("auto_pm/__init__.py")).resolve()
+    entry, = [ep for ep in dist.entry_points if ep.group == "console_scripts" and ep.name == "auto-pm"]
+    assert entry.value == "auto_pm.cli.__main__:cli"
+    console = prefix / ("Scripts/auto-pm.exe" if os.name == "nt" else "bin/auto-pm")
+    assert console.is_file() and console.resolve().is_relative_to(prefix)
+    request.node.user_properties.append(("dual_stack_mode", "installed-console"))
+    request.node.user_properties.append(("dual_stack_install", json.dumps({
+        "python": sys.executable, "package": str(package), "entry": entry.value,
+        "version": dist.version, "console_sha256": hashlib.sha256(console.read_bytes()).hexdigest(),
+    })))
+    return [str(console)]
+
+
+def test_onboard_dual_stack_registered_vault_fresh_process(
+    tmp_path: Path, request: pytest.FixtureRequest,
+) -> None:
+    """Alternate two registered projects, then lose identity or source without reusing success."""
+    root = tmp_path.resolve()
+    workspace, home, vault = root / "workspace", root / "home", root / "synthetic-vault"
+    home.mkdir()
+    scratch = root / "temp"
+    scratch.mkdir()
+    registry = workspace / REGISTRY
+    registry.parent.mkdir(parents=True)
+    registry.write_bytes(b'{"schema_version":"workspace-registry.v1","projects":[]}\n')
+    _dual_stack_vault(vault)
+    vault_files = _snapshot_tree(vault)
+    source_id = hashlib.sha256(os.fsencode(os.path.normcase(str(vault.resolve())))).hexdigest()[:16]
+    command = _dual_stack_command(request)
+    env = os.environ.copy()
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        env[key] = str(home)
+    env.update(TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1", PYTHONUTF8="1")
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    if "-m" in command:
+        env["PYTHONPATH"] = str(Path(auto_pm.__file__).resolve().parents[1])
+
+    def invoke(
+        case: str, *args: str, control: Path = workspace, expected_exit: int = 0,
+    ) -> bytes:
+        argv = [*command, "-w", str(control), "--control-root", str(control), *args]
+        before = _dual_stack_state(root)
+        start = datetime.now(UTC).isoformat()
+        timed_out = False
+        with subprocess.Popen(
+            argv, env=env, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as child:
+            try:
+                stdout, stderr = child.communicate(timeout=45)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                child.kill()
+                stdout, stderr = child.communicate()
+        end = datetime.now(UTC).isoformat()
+        after = _dual_stack_state(root)
+        request.node.user_properties.append((f"dual_stack_{case}", json.dumps({
+            "argv": argv, "pid": child.pid, "start": start, "end": end,
+            "exit": child.returncode, "timed_out": timed_out,
+            "stdout_hex": stdout.hex(), "stderr_hex": stderr.hex(),
+            "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+            "stderr_sha256": hashlib.sha256(stderr).hexdigest(),
+            "before": hashlib.sha256(json.dumps(before, sort_keys=True).encode()).hexdigest(),
+            "after": hashlib.sha256(json.dumps(after, sort_keys=True).encode()).hexdigest(),
+        })))
+        assert not timed_out and child.returncode == expected_exit, (case, stdout, stderr)
+        assert not any(Path(path).name.startswith(
+            ("continuity.db", "studio-state.sqlite", "ledger-binding.json", "personal-workspaces")
+        ) for path in after)
+        assert b"FICTIONAL_MARKER_" not in stdout + stderr
+        if args[:2] == ("agent", "onboard"):
+            assert before == after, case
+            assert vault.name.encode() not in stdout + stderr
+        return stdout
+
+    python_id, plc_id = "SW-2099-891", "DJ-2099-892"
+    projects = {python_id: "python", plc_id: "plc"}
+    for pid, stack in projects.items():
+        folder = workspace / pid
+        folder.mkdir()
+        (folder / ".copier-answers.yml").write_bytes(json.dumps({
+            "project_id": pid, "project_name": f"Synthetic {stack}", "stack": stack,
+            "business_line": pid.split("-")[0],
+        }).encode())
+        original = _snapshot_tree(folder)
+        invoke(f"register_{stack}", "project", "register", pid, "--path", pid, "--kind", "test")
+        assert _snapshot_tree(folder) == original
+    rows = json.loads(registry.read_bytes())["projects"]
+    assert [(r["project_id"], r["project_root"], r["development_root"], r["kind"]) for r in rows] == [
+        (pid, pid, pid, "test") for pid in projects
+    ]
+    unregistered = root / "unregistered"
+    shutil.copytree(workspace / python_id, unregistered)
+    assert not (unregistered / REGISTRY).exists()
+    invoke("bind", "spec", "vault", "set", str(vault))
+    shown = json.loads(invoke("show", "spec", "vault", "show", "--json"))
+    assert shown["bound"] is True and shown["status"] == "ready"
+    assert Path(shown["root"]) == vault and Path(shown["registry_path"]) == vault / "spec_registry.json"
+    preference, = home.rglob("spec-vault.txt")
+    assert Path(preference.read_text(encoding="utf-8")) == vault
+    assert _snapshot_tree(vault) == vault_files
+    baseline = _dual_stack_state(root)
+    request.node.user_properties.append(("dual_stack_inputs", json.dumps({
+        "files": baseline, "projects": rows, "source_id": source_id,
+    })))
+
+    def read(case: str, pid: str, *, offline: bool = False, missing: str = "") -> str:
+        data = json.loads(invoke(case, "agent", "onboard", "--project-id", pid, "--json"))
+        assert data["schema_version"] == "agent-onboard.v1"
+        return _check_onboard_domain(
+            data, workspace, pid, projects[pid], source_id, offline=offline, missing=missing,
+        )
+
+    def refuse(case: str, *args: str, control: Path = workspace) -> dict[str, Any]:
+        result = json.loads(invoke(case, "agent", "onboard", *args, "--json", control=control, expected_exit=1))
+        assert result["schema_version"] == "agent-onboard.v1" and result["ok"] is False
+        assert {"project", "specifications", "handoff_specifications", "orders"}.isdisjoint(result)
+        return dict(result)
+
+    python_binding = read("P1", python_id)
+    plc_binding = read("P2", plc_id)
+    assert python_binding != plc_binding
+    assert read("P3", python_id) == python_binding
+    assert read("P4", plc_id) == plc_binding
+    assert refuse("N1", control=unregistered)["reason_code"] == "PERSONAL_PROJECT_NOT_REGISTERED"
+    wrong = refuse("N2", "--project-id", plc_id, "--expect-identity", python_binding)
+    assert wrong["reason_code"] == "BINDING_IDENTITY_MISMATCH"
+    assert "2 个已登记项目" in refuse("ambiguous")["reason"]
+    assert "项目未登记到 Workspace Registry" in refuse("unknown", "--project-id", "SW-2099-893")["reason"]
+    assert _dual_stack_state(root) == baseline
+
+    # The fixture changes between read windows. Each call checks both projects and both vault locations.
+    unplugged = root / "disconnected"
+    vault.rename(unplugged)
+    try:
+        assert read("N3_python", python_id, offline=True) == python_binding
+        assert read("N3_plc", plc_id, offline=True) == plc_binding
+    finally:
+        unplugged.rename(vault)
+    assert _dual_stack_state(root) == baseline
+
+    document = vault / "PY-807.md"
+    held = root / document.name
+    document.rename(held)
+    try:
+        assert read("missing_document", python_id, missing="PY-807") == python_binding
+        assert read("unaffected_plc", plc_id) == plc_binding
+    finally:
+        held.rename(document)
+    assert _dual_stack_state(root) == baseline

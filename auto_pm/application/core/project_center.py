@@ -69,7 +69,11 @@ class CenterProject:
                 else:
                     if original_slot == self.slot:
                         return None  # Originally registered with Git; ordinary reattachment is sufficient.
-            plan = preview_git_recovery(self.folder)
+            # A Git-first registration keeps the Git slot, not the pre-Git directory slot.
+            direct = self.slot if recorded and self.slot.name == recorded[:24] else None
+            plan = preview_git_recovery(self.folder, direct_slot=direct)
+            if direct is not None and recorded != plan.git_identity:
+                raise PersonalWorkspaceError("受管 Git 身份已改变，请重新核对原登记。")
             if plan.slot == self.slot and plan.project_id == self.project_id and plan.detached:
                 return plan, recorded == plan.git_identity
         elif personal_state_root(self.root) == self.slot:

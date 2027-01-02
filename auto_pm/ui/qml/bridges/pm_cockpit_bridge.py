@@ -121,17 +121,17 @@ class _ScopeApprovalWorker(QRunnable):
                     focus_if_empty=True,
                 )
                 if focused:
-                    self.result = (True, "范围已批准并设为当前办理任务，等待授权的主办领取。")
+                    self.result = (True, "范围已批准并设为当前办理任务，请在看板核对领单条件。")
                 elif focus_note:
                     self.result = (True, f"范围已批准。{focus_note}")
                 else:
-                    self.result = (True, "范围已批准。工单已就绪，等待领取。")
+                    self.result = (True, "范围已批准。请在看板核对当前任务和领单条件。")
             else:
                 self._service.approve_scope(
                     self._request_id, self._plan_hash,
                     **({"approval_pin": self._approval_pin} if self._approval_pin else {}),
                 )
-                self.result = (True, "范围已批准。工单已就绪，等待领取。")
+                self.result = (True, "范围已批准。请在看板核对当前任务和领单条件。")
         except PmCockpitError as error:
             self.result = (False, str(error) or "范围未能批准，已保留现场。")
         except Exception:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from auto_pm.domain.spec.core.vault import (
     bind_spec_vault,
     clear_spec_vault,
     inspect_vault_document,
+    read_agent_spec_documents,
     read_vault_registry,
     resolve_spec_vault,
 )
@@ -148,3 +150,73 @@ def test_vault_rejects_symlink_outside(project, tmp_path):
     with pytest.raises(SpecVaultError):
         ReportService(project).generate(output_path=root / "链接.md")
     assert (root / "链接.md").is_symlink()
+    with pytest.raises(SpecVaultError):
+        vault.resolve_document("库/链接.md")
+    (root / "有效.md").write_text("正文", encoding="utf-8")
+    (root / "库").symlink_to(root / "不存在", target_is_directory=True)
+    with pytest.raises(SpecVaultError):
+        vault.resolve_document("库/有效.md")
+
+
+@pytest.mark.parametrize(("name", "canonical", "relative"), [
+    ("flat", "docs/989.md", "docs/989.md"),
+    ("retained", "10_demo/docs/989.md", "10_demo/docs/989.md"),
+    ("10_demo", "10_demo/docs/989.md", "docs/989.md"),
+    ("10_demo", r"10_demo\docs\989.md", "10_demo/docs/989.md"),
+])
+def test_bound_document_layout_and_digest(project, tmp_path, name, canonical, relative):
+    root = tmp_path / name
+    entry = {"version": "V1.0.0", "lifecycle": "stable", "canonical_path": canonical}
+    registry(root, {"SYN-989": entry})
+    path = root / relative
+    path.parent.mkdir(parents=True)
+    body = b"---\nspec_id: SYN-989\nversion: V1.0.0\n---\nExample.\n"
+    path.write_bytes(body)
+    vault = bind_spec_vault(root)
+    assert inspect_vault_document(vault, "SYN-989", entry) == (path, "V1.0.0")
+    sources = (("SYN-989", str(path), "V1.0.0"),)
+    expected = (("SYN-989", hashlib.sha256(body).hexdigest()),)
+    assert read_agent_spec_documents(project, sources, expected_sha256=expected)[0]["sha256"] == expected[0][1]
+    path.write_bytes(body.replace(b"Example.", b"Example!"))
+    with pytest.raises(SpecVaultError, match="SHA256"):
+        read_agent_spec_documents(project, sources, expected_sha256=expected)
+    assert resolve_spec_vault(project) == vault
+    assert read_vault_registry(vault)["specs"]["SYN-989"] == entry
+
+
+def test_bound_document_never_guesses_another_root(project, tmp_path):
+    root = tmp_path / "10_demo"
+    registry(root, {})
+    vault = bind_spec_vault(root)
+    short = root / "docs/989.md"
+    short.parent.mkdir()
+    short.write_bytes(b"short")
+    direct = root / "10_demo/docs/989.md"
+    assert vault.resolve_document(str(direct)) == direct
+    assert vault.resolve_document("10_Demo/docs/989.md") != short
+    for invalid in ("10_demo/../989.md", r"10_demo\docs/..\989.md", "10_demo/10_demo/docs/989.md"):
+        with pytest.raises(SpecVaultError):
+            vault.resolve_document(invalid)
+    direct.parent.mkdir(parents=True)
+    direct.write_bytes(b"direct")
+    with pytest.raises(SpecVaultError):
+        vault.resolve_document("10_demo/docs/989.md")
+    assert vault.resolve_document(str(direct)) == direct
+    assert resolve_spec_vault(project) == vault
+
+
+def test_bound_document_requires_confirmed_absence(project, tmp_path, monkeypatch):
+    root = tmp_path / "10_demo"
+    registry(root, {})
+    vault = bind_spec_vault(root)
+    (root / "989.md").write_bytes(b"short")
+    original = Path.lstat
+
+    def denied(path):
+        if path == root / "10_demo":
+            raise PermissionError("unreadable")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", denied)
+    with pytest.raises(SpecVaultError):
+        vault.resolve_document("10_demo/989.md")

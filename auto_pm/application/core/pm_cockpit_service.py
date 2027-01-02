@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 from auto_pm.application.core.approval_proof_service import ApprovalProofError, ApprovalProofService
 from auto_pm.application.core.continuity_query_service import ContinuityQueryService
+from auto_pm.application.core.first_claim import project_claim_role
 from auto_pm.application.core.local_project_registration import local_children
 from auto_pm.application.core.mission_admission import admission_verdict
 from auto_pm.application.core.mission_switch_service import MissionSwitchError, MissionSwitchService
@@ -364,11 +365,13 @@ class PmCockpitService:
             elif intent is not None:
                 ws_status = "领单未完成，请沿原单重试领取"
             elif providers:
-                ws_status = "待领单"
+                ws_status = project_claim_role(self._control_root, mission.subject_project_id)[1] or "待领单"
             else:
                 ws_status = "待启动工位"
         elif mission.state is MissionState.AWAITING_APPROVAL and providers:
             ws_status = "待领单"
+            if not runs and raw_intent is None:
+                ws_status = project_claim_role(self._control_root, mission.subject_project_id)[1] or ws_status
         elif mission.state is MissionState.BLOCKED:
             ws_status = "工位阻塞，待决策"
         elif mission.state is MissionState.PARKED:
@@ -937,7 +940,7 @@ class PmCockpitService:
                 milestone="范围审查",
                 progress="范围已保存",
                 blocked=blocked,
-                verification="等待范围确认后执行",
+                verification=next((item.claim_notice for item in pending if item.claim_notice), "等待范围确认后执行"),
                 risk="待核验审批条件" if blocked else "待审阅范围",
                 current_owner="环境维护者" if proof.status == "BLOCKED" else "审批人",
                 next_user_action=pending[0].approve_blocked_reason if blocked else "请在范围卡审阅并确认",
@@ -986,6 +989,10 @@ class PmCockpitService:
                 milestone, progress = "等待领取", "已选为当前任务"
                 owner = "、".join(mission.authority.routing.allowed_providers)
                 next_action = f"等待 {owner} 领取"
+            issue = self._first_claim_issue(mission, focused_run, facts)
+            if issue:
+                milestone, verification, next_action = "领单条件待核对", issue, issue
+                risk, owner = "执行技术栈待核对", "负责人"
         completion_state, completion_note = self._completion(mission)
         return PmCockpitProjectCard(
             project_id=mapping.project_id,
@@ -1045,8 +1052,12 @@ class PmCockpitService:
             verdict = admission_verdict(facts.missions, scope_paths)
             return _clip(verdict.reason() + _ADMISSION_RELEASE_HINT) if verdict.needs_user_release else ""
 
+        claim_notice = ""
+        if any(item.card.execution_grant.allowed_providers for item in submitted):
+            _, claim_notice = project_claim_role(self._control_root, mapping.project_id)
         return tuple(
             PmCockpitPendingScopeCard(
+                claim_notice=claim_notice if item.card.execution_grant.allowed_providers else "",
                 approval_stage=item.approval_stage,
                 project_id=mapping.project_id,
                 project_name=self._project_name(mapping),
@@ -1219,6 +1230,18 @@ class PmCockpitService:
             return PmCockpitEvidenceCurrency.NOT_CURRENT, _clip(reason)
         return PmCockpitEvidenceCurrency.CURRENT, ""
 
+    def _first_claim_issue(self, mission: Mission, run: RunItem | None, facts: _ProjectFacts) -> str:
+        """The card and drawer only review routing before the first desk claim."""
+        if (
+            mission.state not in {MissionState.ACTIVE, MissionState.AWAITING_APPROVAL}
+            or not mission.authority.routing.allowed_providers
+            or run is not None
+            or facts.runs_by_work.get(mission.root_work_id or "")
+            or self._store.get_execution_intent("desk:" + mission.mission_id) is not None
+        ):
+            return ""
+        return project_claim_role(self._control_root, mission.subject_project_id)[1]
+
     def _resume(
         self,
         mission: Mission | None,
@@ -1281,6 +1304,12 @@ class PmCockpitService:
                 f"验收证据不能确认：{currency_reason}",
             )
         if mission.state is MissionState.ACTIVE:
+            try:
+                issue = self._first_claim_issue(mission, run, facts)
+            except (ContinuityStoreError, sqlite3.Error, OSError, ValueError):
+                return resume(state.NEEDS_REVIEW, action.NONE, "领取记录无法核验，请负责人核对原工单。")
+            if issue:
+                return resume(state.NEEDS_REVIEW, action.NONE, issue)
             return self._resume_active(run, facts)
         return resume(
             state.NEEDS_REVIEW,

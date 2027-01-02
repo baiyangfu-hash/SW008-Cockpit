@@ -86,7 +86,8 @@ class ProjectScanner:
     # 项目编号正则：SW-2026-001, DJ-2099-901 等格式（前缀 2-4 位大写字母）
     _PROJECT_ID_RE = re.compile(r"^([A-Z]{2,4}-\d{4}-\d{3})")
 
-    def __init__(self, workspace_root: str) -> None:
+    def __init__(self, workspace_root: str, *, identity_only: bool = False) -> None:
+        self._identity_only = identity_only
         self.workspace_root = os.path.abspath(workspace_root)
         self._asset_summary_service = AssetSummaryService()
         # 扫描时因元数据无效被跳过的目录：(目录, 一句话原因)。写入口（如登记）据此给出准确的人话。
@@ -209,15 +210,19 @@ class ProjectScanner:
          路径含 `0100_PLC自动化\` → plc；其他 → unknown）。
         """
         # 1. Copier 答案文件（最可靠）
-        info = self.read_copier_answers(project_path)
+        info = self.read_copier_answers(project_path, identity_only=self._identity_only)
         if info is not None:
+            if self._identity_only:
+                return info
             info.file_mtime = self.get_project_mtime(project_path)
             self._apply_stack_fallback(info)
             return info
 
         # 2. .plc.json（PLC 项目，仅检查根目录）
-        info = self.read_plc_json(project_path)
+        info = self.read_plc_json(project_path, identity_only=self._identity_only)
         if info is not None:
+            if self._identity_only:
+                return info
             info.file_mtime = self.get_project_mtime(project_path)
             self._apply_stack_fallback(info)
             return info
@@ -225,6 +230,8 @@ class ProjectScanner:
         # 3. PM_SESSION_*.md
         info = self.read_pm_session(project_path)
         if info is not None:
+            if self._identity_only:
+                return info
             info.file_mtime = self.get_project_mtime(project_path)
             # V0.2.1-P2-11: 递归查找 .plc.json 补充元数据
             info = self._enrich_from_plc_json(info)

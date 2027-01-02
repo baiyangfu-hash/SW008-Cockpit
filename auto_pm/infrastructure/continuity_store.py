@@ -1448,11 +1448,14 @@ class ContinuityStore:
             raise ContinuityStoreSchemaError("账本格式不受本次写入支持。请保留原数据并使用兼容版本。")
         return required
 
+    def _connect_writer(self, db_path: Path, *, initializing: bool) -> sqlite3.Connection:
+        return sqlite3.connect(db_path, timeout=0)
+
     def _open_wal_writer(self, db_path: Path, *, initializing: bool) -> sqlite3.Connection:
         """Serialize the first WAL conversion and return an ordinary, shared-mode connection."""
         deadline = time.monotonic() + _WRITE_LOCK_TIMEOUT_SECONDS
         while True:
-            conn = sqlite3.connect(db_path, timeout=0)
+            conn = self._connect_writer(db_path, initializing=initializing)
             ready = False
             busy = False
             try:

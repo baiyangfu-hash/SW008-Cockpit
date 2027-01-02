@@ -16,16 +16,12 @@ from auto_pm.application.core.desk_access import (
     validate_work_order,
 )
 from auto_pm.application.core.execution_adapter_service import ExecutionDispatchService
+from auto_pm.application.core.first_claim import project_claim_role
 from auto_pm.application.core.lease_handover_service import LeaseHandoverService
 from auto_pm.application.core.pm_facade_service import PmFacadeService
 from auto_pm.application.core.role_pack_service import RolePackService
-from auto_pm.application.core.workspace_context_service import (
-    WorkspaceContextError,
-    WorkspaceContextService,
-)
 from auto_pm.application.core.worktree_policy_service import WorktreePolicyService
 from auto_pm.contracts.continuity import DEFAULT_LEASE_SECONDS, WorkState
-from auto_pm.contracts.execution_adapter import execution_role_for_stack
 from auto_pm.contracts.mission import MissionState
 from auto_pm.domain.spec.core.vault import read_agent_spec_documents
 from auto_pm.infrastructure import lease_wallet
@@ -111,10 +107,10 @@ class AgentDeskService:
                 raise DeskAccessError("待签收的工单缺少对应的验证断点")
             return response | {"next_action": "AWAIT_HUMAN_ACCEPTANCE", "checkpoint_id": checkpoint.checkpoint_id}
         if action == "orient":
+            if not run and mission.state in {MissionState.ACTIVE, MissionState.AWAITING_APPROVAL}:
+                return response | self._first_claim_guidance(response["role"], active=active)
             if not active:
                 return response | {"next_action": "AWAIT_OWNER_FOCUS" if not run else "AWAIT_OWNER_RESUME"}
-            if not run:
-                return response | {"next_action": "CLAIM"}
         if not active:
             raise DeskAccessError("工单当前不可办理")
         if action == "claim" and not run:
@@ -158,6 +154,13 @@ class AgentDeskService:
         return response | {"run_state": "VERIFYING", "mission_state": outcome.mission_state.value,
                            "next_action": "AWAIT_HUMAN_ACCEPTANCE", "checkpoint_id": outcome.checkpoint_id}
 
+    @staticmethod
+    def _first_claim_guidance(role: dict[str, Any], *, active: bool) -> dict[str, str]:
+        # A missing advisory pack still carries the resolved dispatch role ID.
+        if role["status"] == "unresolved":
+            return {"next_action": "REVIEW_EXECUTION_STACK", "reason": role["reason"]}
+        return {"next_action": "CLAIM" if active else "AWAIT_OWNER_FOCUS"}
+
     def _resolve_role_guidance(self, project_id: str, operation: str) -> dict[str, Any]:
         """Deterministically resolve read-only role guidance from confirmed intent or registered project stack.
 
@@ -170,15 +173,8 @@ class AgentDeskService:
         if existing is not None:
             role_id = existing.receipt.role.value
         else:
-            try:
-                context = WorkspaceContextService(str(self.root)).resolve(
-                    project_id=project_id, start_path=self.root
-                )
-                stack = context.subject.stack
-                if not isinstance(stack, str) or not stack.strip():
-                    raise ValueError("项目技术栈缺失或无效")
-                role_id = execution_role_for_stack(stack, business_type=context.subject.business_type).value
-            except (WorkspaceContextError, ValueError) as error:
+            role_id, issue = project_claim_role(self.root, project_id)
+            if issue:
                 return {
                     "status": "unresolved",
                     "role_id": "",
@@ -192,7 +188,7 @@ class AgentDeskService:
                     "gates": [],
                     "receipt_fields": [],
                     "advisory_only": True,
-                    "reason": f"无法按已登记工程技术栈确定岗位（{error}）；未猜测或静默换岗。",
+                    "reason": issue,
                 }
         return RolePackService(workspace_root=self.root, allow_bundled=True).describe_role(role_id)
 

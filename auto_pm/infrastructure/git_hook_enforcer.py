@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 from auto_pm.change.parser import ChgParser
+from auto_pm.contracts.protected_files import PROTECTED_APPROVER_REGISTRY_PATHS
 from auto_pm.domain.secret_patterns import SecretFinding, scan_unified_diff
 from auto_pm.infrastructure import change_status_guard
 from auto_pm.infrastructure.control_root_guard import (
@@ -30,7 +31,10 @@ from auto_pm.infrastructure.git_timeout import (
     run_git_bounded_strict_text,
     run_git_bounded_text,
 )
-from auto_pm.infrastructure.git_worktree_path import is_compact_run_station, verified_compact_run_slug
+from auto_pm.infrastructure.git_worktree_path import (
+    is_compact_run_station,
+    verified_compact_run_slug,
+)
 from auto_pm.infrastructure.personal_workspace import runtime_data_root
 
 log = logging.getLogger(__name__)
@@ -66,7 +70,7 @@ RULE_FILE_PATTERNS = (
     ".agent/rules/*",
     ".claude/*",
     ".agents/skills.json",
-    "SYS-2026-001_WorkspaceGovernance/approvers.json",
+    *PROTECTED_APPROVER_REGISTRY_PATHS,
     "00_Obsidian_Base*",
     "roles/*",
     ".github/*",

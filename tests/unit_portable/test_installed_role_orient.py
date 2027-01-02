@@ -453,4 +453,6 @@ def test_orient_unresolved_stack_reports_explicit_reason_without_guessing(
     assert role["role_id"] == ""
     assert role["advisory_only"] is True
     assert "unknown" in role["reason"]
+    assert payload["next_action"] == "REVIEW_EXECUTION_STACK"
+    assert "暂不能领单" in payload["reason"]
     assert not (repo / "roles").exists()

@@ -310,6 +310,10 @@ try {
     try { [IO.File]::WriteAllText($proofFile, '') } catch [UnauthorizedAccessException] {}
     if (Test-Path -LiteralPath $proofFile) { throw 'Installation directory is writable' }
     $report.readonly_install = $true
+    if (-not $BaselineHandoff) {
+        & $bundledPython -I -B -X utf8 (Join-Path $tests 'portable_spec_identity.py') $Bundle $Evidence $env:PRODUCT_COMMIT
+        if ($LASTEXITCODE -ne 0) { throw 'Portable specification identity checks failed' }
+    }
 
     $isolation = Enable-TrialFirewall -Bundles @($Bundle)
     $report.offline = $isolation | Select-Object Group,Rules,Profiles,Executables,Probes,Control

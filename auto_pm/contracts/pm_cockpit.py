@@ -200,6 +200,7 @@ class PmCockpitPendingScopeCard(BaseModel):
     approval_pin_required: bool = False
     needs_policy_repair: bool = False
     approve_blocked_reason: str = Field(default="", max_length=200)
+    claim_notice: str = ""
 
     @model_validator(mode="after")
     def _reason_matches_the_decision(self) -> PmCockpitPendingScopeCard:

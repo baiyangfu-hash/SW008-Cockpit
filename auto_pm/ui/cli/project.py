@@ -562,7 +562,7 @@ def cmd_create(
         with ProjectService(app_ctx.workspace_root).reserve_project_destination(project_id, dest_path):
             if stack == "plc" and (blocker := plc_creation_blocker(app_ctx.workspace_root)):
                 raise ValueError(blocker)
-            tpl_svc.copy_template(template_name, dest_path, data)
+            creation = tpl_svc.copy_template(template_name, dest_path, data)
         # 不再往 PM_SESSION 里写 Spec Snapshot（TD-SW008-583）：PM_SESSION 已退役，读快照的检查也已退役（TD-561）；
         # 以前按 PM_SESSION_<项目号>.md 找文件，共享库模式生成的是 PM_SESSION_<库名>.md，找不到就让建项目退出码 1。
         # 审计日志：记录项目创建操作（电气部门试用期间操作追溯）
@@ -588,6 +588,9 @@ def cmd_create(
         console.print(f"  PLC 型号: {plc_model or '-'}")
         if library_name:
             console.print(f"  库名称: {library_name}")
+        if creation.get("personal_birth_recorded") is True:
+            click.echo("工程已创建，尚未登记。请本人从工程大厅打开该目录，完成个人工作区接管。")
+            return
         # TD-SW008-266 F9：create 不碰治理文件，登记是单独一步（pm orient / 批准 / 开 Work 都要先登记）
         console.print(
             f"[cyan]下一步:[/cyan] 由用户或主执行在控制根登记（main.py project register {project_id}，"
@@ -1132,15 +1135,40 @@ def cmd_retrofit(ctx: click.Context, project_id: str) -> None:
 @click.option("--dry-run", is_flag=True, help="只核验工程规范基线（默认）")
 @click.option("--apply", "apply_update", is_flag=True, help="明确采用已核实的库版本，并记录原版本与依据")
 @click.option("--json", "output_json", is_flag=True, help="以 JSON 输出各规范编号、版本与结论")
+@click.option("--candidate-dir", help="只读核验候选目录，须与 --dry-run 同用，禁止采用")
+@click.option("--expected-manifest-sha256", help="独立可信回执中的清单 SHA-256，不能从候选自取")
 @click.pass_context
 def cmd_snapshot(
-    ctx: click.Context, project_id: str, dry_run: bool, apply_update: bool, output_json: bool
+    ctx: click.Context, project_id: str, dry_run: bool, apply_update: bool, output_json: bool,
+    candidate_dir: str | None, expected_manifest_sha256: str | None,
 ) -> None:
     """逐项核验 PM_SESSION 的 Spec Snapshot。默认只读，有未通过项返回 1。"""
     from pathlib import Path
 
     from auto_pm.application.core.pm_session_service import select_pm_session
     from auto_pm.domain.plc.spec_snapshot import SnapshotResult, check_project_snapshot
+
+    if candidate_dir is not None or expected_manifest_sha256 is not None:
+        from auto_pm.application.core.spec_candidate import check_candidate
+        from auto_pm.ui.cli.caller_path import anchor_to_caller
+
+        if not candidate_dir or not dry_run or apply_update:
+            raise click.UsageError("候选预检必须指定 --candidate-dir 和 --dry-run，禁止 --apply")
+        report = check_candidate(
+            Path(ctx.obj.workspace_root), project_id, Path(anchor_to_caller(candidate_dir)),
+            expected_manifest_sha256 or "",
+        )
+        if output_json:
+            click.echo(json.dumps(report, ensure_ascii=False))
+        else:
+            click.echo(f"只读预检 {report['status']}，未采用、未修改绑定。")
+            if report.get("schema_version") == 1:
+                click.echo("仅核候选内容与适用性，完整源登记、检索包及责任信息未核验。未批准，禁止采用。")
+            for check in report["checks"]:
+                click.echo(f"{check['item']}: {check['status']} {check.get('reason', '')}".rstrip())
+        if report["status"] != "passed":
+            ctx.exit(1)
+        return
 
     if dry_run and apply_update:
         raise click.UsageError("--dry-run 与 --apply 不能同时指定")
@@ -1484,3 +1512,29 @@ def cmd_hooks_status(ctx: click.Context, project_id: str) -> None:
         console.print("[green]🟢 已激活 (auto-pm Pre-commit 提交门禁已装配)[/green]")
     else:
         console.print("[yellow]🟡 未激活 (未装配 Git 提交门禁)[/yellow]")
+
+
+@project_group.command(name="takeover-preview")
+@click.argument("project_id")
+@click.option("--source-git", required=True, help="隔离的裸 Git 副本绝对路径")
+@click.option("--source-commit", required=True, help="已核实来源的完整提交 SHA")
+@click.option("--target", required=True, help="尚未创建的独立目标绝对路径")
+@click.option("--business-file", multiple=True, required=True, help="项目内需求说明或流程图相对路径，可重复")
+@click.option("--expected-review-sha256", help="独立留存的原审阅范围摘要，仅作一致性比对，不授予接手权限")
+@click.option("--json", "output_json", is_flag=True, help="输出完整的只读审阅清单")
+@click.pass_context
+def cmd_takeover_preview(
+    ctx: click.Context, project_id: str, source_git: str, source_commit: str, target: str,
+    business_file: tuple[str, ...], expected_review_sha256: str | None, output_json: bool,
+) -> None:
+    """只读预演旧治理工程的独立接手，仅核对指定设计资料，不执行迁移。"""
+    from pathlib import Path
+
+    from auto_pm.application.core.takeover_preview import preview_takeover
+
+    result = preview_takeover(
+        project_id, Path(source_git), source_commit, Path(target), business_file,
+        expected_review_sha256=expected_review_sha256,
+    )
+    click.echo(json.dumps(result, ensure_ascii=False, indent=None if output_json else 2))
+    ctx.exit(1)

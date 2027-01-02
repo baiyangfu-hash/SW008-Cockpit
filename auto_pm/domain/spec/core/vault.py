@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -62,6 +63,25 @@ class SpecVault:
             raise SpecVaultError(f"路径超出共享规范库 {self.root}：{path}")
         return resolved
 
+    def _document_exists(self, parts: tuple[str, ...]) -> bool:
+        """只有明确缺失才可换用另一种相对路径，不能把访问故障或链接当作缺失。"""
+        path = self.root
+        for index, part in enumerate(parts):
+            path = path / part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return False
+            except OSError as exc:
+                raise SpecVaultError(f"无法核实规范路径：{path}") from exc
+            attributes = getattr(info, "st_file_attributes", 0)
+            if stat.S_ISLNK(info.st_mode) or attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise SpecVaultError(f"规范路径含链接或重解析点：{path}")
+            expected = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
+            if not expected(info.st_mode):
+                raise SpecVaultError(f"规范路径类型不符：{path}")
+        return True
+
     def resolve_document(self, canonical_path: str) -> Path:
         if not isinstance(canonical_path, str) or not canonical_path.strip() or "\x00" in canonical_path:
             raise SpecVaultError("登记表缺少有效的 canonical_path")
@@ -76,6 +96,7 @@ class SpecVault:
         if ".." in parts.parts:
             raise SpecVaultError(f"规范路径含上级目录：{canonical_path}")
 
+        root_prefixed = False
         if Path(raw).is_absolute() and Path(raw).is_relative_to(self.root):
             parts = PureWindowsPath(Path(raw).relative_to(self.root))
         elif parts.anchor:
@@ -85,11 +106,13 @@ class SpecVault:
                 raise SpecVaultError(f"无法核实旧规范库绝对路径：{canonical_path}")
             path_type = PureWindowsPath if PureWindowsPath(recorded).drive or "\\" in recorded else PurePosixPath
             old_root = path_type(recorded)
-            old_path = path_type(raw)
+            recorded_path = path_type(raw)
             prefix = old_root / LEGACY_VAULT_DIR
-            if not old_root.is_absolute() or not old_path.is_relative_to(prefix):
+            if not old_root.is_absolute() or not recorded_path.is_relative_to(prefix):
                 raise SpecVaultError(f"绝对路径不在登记表记录的旧规范库内：{canonical_path}")
-            parts = PureWindowsPath(*old_path.relative_to(prefix).parts)
+            parts = PureWindowsPath(*recorded_path.relative_to(prefix).parts)
+        elif len(parts.parts) > 1 and parts.parts[0] == self.root.name:
+            root_prefixed = True
         elif parts.parts and parts.parts[0] == LEGACY_VAULT_DIR:
             parts = PureWindowsPath(*parts.parts[1:])
         if not parts.parts or any(
@@ -97,6 +120,16 @@ class SpecVault:
             for part in parts.parts
         ):
             raise SpecVaultError(f"无效的规范文件路径：{canonical_path}")
+        if root_prefixed:
+            # 登记路径可能已包含所选库名。只在库内比较两个精确位置，不搜索父目录。
+            suffix = parts.parts[1:]
+            if suffix[0] == self.root.name:
+                raise SpecVaultError(f"规范路径重复包含库名：{canonical_path}")
+            direct = self._document_exists(parts.parts)
+            if self._document_exists(suffix):
+                if direct:
+                    raise SpecVaultError(f"规范路径存在两份候选正文：{canonical_path}")
+                return self._inside(self.root.joinpath(*suffix))
         return self._inside(self.root.joinpath(*parts.parts))
 
     def status(self) -> str:
@@ -124,17 +157,24 @@ def is_vault_target(root: Path, target: Path) -> bool:
     ))
 
 
-def resolve_spec_vault(workspace: Path) -> SpecVault:
+def _selected_root() -> Path | None:
     preference = _preference_path()
     try:
         selected = preference.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return SpecVault(_resolved(workspace) / LEGACY_VAULT_DIR, bound=False)
+        return None
     except (OSError, UnicodeError) as exc:
         raise SpecVaultError(f"无法读取规范库选择 {preference}：{exc}") from exc
     root = Path(selected)
     if not root.is_absolute():
         raise SpecVaultError(f"规范库选择不是绝对路径，请重新选择或清除：{preference}")
+    return root
+
+
+def resolve_spec_vault(workspace: Path) -> SpecVault:
+    root = _selected_root()
+    if root is None:
+        return SpecVault(_resolved(workspace) / LEGACY_VAULT_DIR, bound=False)
     return SpecVault(_resolved(root), bound=True)
 
 
@@ -173,7 +213,24 @@ def read_vault_registry(vault: SpecVault) -> dict[str, Any]:
     return read_registry_file(path)
 
 
-def _read_verified_document(vault: SpecVault, spec_id: str, entry: dict[str, Any]) -> tuple[Path, str | None, bytes]:
+def _visible_metadata(header: str) -> dict[str, str]:
+    """查阅时保留版本原字面值（19.10 与 19.1 不同），不让后一个字段覆盖前一个。"""
+    node = yaml.compose(header, Loader=yaml.SafeLoader)
+    if not isinstance(node, yaml.MappingNode):
+        raise yaml.YAMLError
+    fields: dict[str, str] = {}
+    for key, value in node.value:
+        if not isinstance(key, yaml.ScalarNode) or key.value in fields or key.value == "<<":
+            raise yaml.YAMLError
+        fields[key.value] = value.value if isinstance(value, yaml.ScalarNode) else ""
+    if "id" in fields and "spec_id" in fields and fields["id"] != fields["spec_id"]:
+        raise yaml.YAMLError
+    return fields
+
+
+def _read_verified_document(
+    vault: SpecVault, spec_id: str, entry: dict[str, Any], *, browsing: bool = False,
+) -> tuple[Path, str | None, bytes]:
     """核验登记版本及文件，兼容仅在登记表中记录版本的旧规范。"""
     version = entry.get("version")
     label = f"{spec_id}（登记版本 {version or '未知'}）"
@@ -181,6 +238,8 @@ def _read_verified_document(vault: SpecVault, spec_id: str, entry: dict[str, Any
         raise SpecDocumentError("unknown_version", f"{label}：无法核实登记版本")
     try:
         path = vault.resolve_document(entry.get("canonical_path", ""))
+        if browsing and path.suffix.lower() != ".md":
+            raise SpecVaultError("登记路径必须指向 Markdown 文件")
         if not path.is_file():
             raise FileNotFoundError(2, "规范文件不存在或不是普通文件", str(path))
         raw = path.read_bytes()
@@ -188,7 +247,8 @@ def _read_verified_document(vault: SpecVault, spec_id: str, entry: dict[str, Any
     except FileNotFoundError as exc:
         raise SpecDocumentError("missing_document", f"{label}：规范文件不存在 {exc.filename}") from exc
     except (OSError, ValueError) as exc:
-        raise SpecDocumentError("unreadable_document", f"{label}：无法读取规范文件，{exc}") from exc
+        status = "invalid_path" if browsing and isinstance(exc, SpecVaultError) else "unreadable_document"
+        raise SpecDocumentError(status, f"{label}：无法读取规范文件，{exc}") from exc
 
     if not content.strip():
         raise SpecDocumentError("missing_document", f"{label}：规范文件没有正文 {path}")
@@ -196,8 +256,13 @@ def _read_verified_document(vault: SpecVault, spec_id: str, entry: dict[str, Any
     if lines[0].strip() != "---":
         return path, None, raw
     try:
-        end = next(i for i in range(1, len(lines)) if lines[i].strip() in ("---", "..."))
-        metadata = yaml.safe_load("\n".join(lines[1:end])) or {}
+        # 全文查阅仅以顶格标记结束元数据，缩进标记可能是多行描述的一部分。
+        end = next(
+            i for i in range(1, len(lines))
+            if (lines[i].rstrip(" \t") if browsing else lines[i].strip()) in ("---", "...")
+        )
+        header = "\n".join(lines[1:end])
+        metadata = _visible_metadata(header) if browsing else (yaml.safe_load(header) or {})
     except (StopIteration, yaml.YAMLError) as exc:
         raise SpecDocumentError("unreadable_document", f"{label}：规范 frontmatter 不完整或格式错误") from exc
     if not any(line.strip() for line in lines[end + 1:]):
@@ -213,6 +278,63 @@ def _read_verified_document(vault: SpecVault, spec_id: str, entry: dict[str, Any
     if file_version is not None and file_version.strip().lstrip("Vv") != version.strip().lstrip("Vv"):
         raise SpecDocumentError("version_mismatch", f"{label}：文件版本为 {file_version}", file_version)
     return path, file_version, raw
+
+
+@dataclass(frozen=True)
+class VaultDocument:
+    vault: SpecVault
+    relative_path: str
+    version: str
+    document_version: str | None
+    sha256: str
+    text: str
+
+
+def read_selected_document(spec_id: str) -> VaultDocument:
+    """按登记编号查阅已选外部库。核验、摘要与显示使用同一份原始字节。"""
+    if not spec_id.isprintable() or not spec_id.strip() or "/" in spec_id or "\\" in spec_id:
+        raise SpecVaultError("请提供一个规范编号")
+    try:
+        root = _selected_root()
+        resolved = _resolved(root) if root is not None else None
+    except SpecVaultError as exc:
+        raise SpecVaultError("无法读取当前规范库选择") from exc
+    if root is None:
+        raise SpecVaultError("未选择规范库，请先用 spec vault set 选择只读规范库")
+    # 选库时保存的就是解析后的绝对路径，原目录被改成链接时不能静默跟随。
+    if resolved != root:
+        raise SpecVaultError("规范库位置已重定向，请重新核对来源")
+    vault = SpecVault(root, bound=True)
+    try:
+        entry = read_vault_registry(vault)["specs"].get(spec_id)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise SpecVaultError("所选规范库的登记表无法读取或条目有冲突") from exc
+    if entry is None:
+        raise SpecVaultError("当前规范库未登记该编号，请核对完整编号")
+    try:
+        path, file_version, raw = _read_verified_document(vault, spec_id, entry, browsing=True)
+    except SpecDocumentError as exc:
+        reason = {
+            "unknown_version": "规范版本缺失或无效",
+            "missing_document": "规范文件缺失或正文为空",
+            "invalid_path": "登记路径越界、有歧义或未指向库内 Markdown 文件",
+            "id_mismatch": "正文编号与登记表不符",
+            "version_mismatch": "正文版本与登记表不符",
+        }.get(exc.status, "无法读取规范文件，请检查编码和正文格式")
+        raise SpecVaultError(reason) from exc
+    except RecursionError as exc:
+        raise SpecVaultError("规范元数据嵌套过深") from exc
+    relative = path.relative_to(vault.root).as_posix()
+    text = raw.decode("utf-8-sig")
+    if (
+        re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", text)
+        or re.search(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]", relative)
+    ):
+        raise SpecVaultError("规范内容或路径含不安全的控制字符")
+    return VaultDocument(
+        vault, relative, entry["version"].strip(), file_version.strip() if file_version else None,
+        hashlib.sha256(raw).hexdigest(), text,
+    )
 
 
 def inspect_vault_document(vault: SpecVault, spec_id: str, entry: dict[str, Any]) -> tuple[Path, str | None]:

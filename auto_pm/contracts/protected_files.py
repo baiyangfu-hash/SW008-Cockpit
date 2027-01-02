@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime
 
 __all__ = [
+    "PROTECTED_APPROVER_REGISTRY_PATHS",
     "PROTECTED_BLOCK_FROM",
     "PROTECTED_FILE_ENFORCEMENT",
     "PROTECTED_PATTERNS",
@@ -28,6 +29,12 @@ __all__ = [
 # Run cannot relabel itself as old; a ``created_at`` that cannot be read counts as new (fail closed).
 PROTECTED_FILE_ENFORCEMENT = "warn"
 PROTECTED_BLOCK_FROM = "2026-10-30T00:00:00+00:00"
+
+# Protection only. The reserved path is not an enrollment or approval source.
+PROTECTED_APPROVER_REGISTRY_PATHS = (
+    "SYS-2026-001_WorkspaceGovernance/approvers.json",
+    ".auto-pm-governance/approvers.json",
+)
 
 # Shared in spirit with reviews/tools/audit_pr.py PROTECTED_PATTERNS (a test keeps that list a subset of this one), plus the places
 # where a test or a rule can be edited to make a check pass.
@@ -48,7 +55,7 @@ PROTECTED_PATTERNS = (
     ".claude/*",
     ".agents/skills.json",
     "docs/handover/*",
-    "SYS-2026-001_WorkspaceGovernance/approvers.json",
+    *PROTECTED_APPROVER_REGISTRY_PATHS,
     "*.mdc",
     "*CHG-*",
     "*DEC-*",

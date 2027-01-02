@@ -25,6 +25,7 @@ import os
 import re
 import shlex
 import sqlite3
+import stat
 import tempfile
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
@@ -76,6 +77,25 @@ def _project_service_root(service: ProjectService) -> str:
     return service.workspace_root
 
 
+def _plain_entry_exists(path: Path, *, directory: bool) -> bool:
+    """Only ENOENT proves absence. Never follow a roster link or junction."""
+    try:
+        meta = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise ProjectIdentityError("无法核实项目目录或团队名册，请检查访问权限。") from error
+    plain = stat.S_ISDIR(meta.st_mode) if directory else stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+    if not plain or getattr(meta, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ProjectIdentityError("无法核实项目目录或团队名册，请检查文件类型与链接。")
+    return True
+
+
+def _require_complete_ids(scanner: ProjectScanner) -> None:
+    if scanner.numbering_incomplete:
+        raise ProjectIdentityError("项目身份扫描不完整，无法核实编号，请检查目录和项目元数据。")
+
+
 class ProjectService:
     """项目 CRUD Service
 
@@ -122,7 +142,17 @@ class ProjectService:
         Returns:
             项目列表，按 project_id 排序；性质、状态从工作区登记表带上（CHG-SCPT-2026-650）
         """
-        projects = self._scanner.scan(scan_depth=scan_depth)
+        return self._scan_projects(scan_depth, identity_only=False)
+
+    def _scan_projects(
+        self, scan_depth: int = 4, *, identity_only: bool, for_write: bool = False
+    ) -> list[ProjectInfo]:
+        scanner = ProjectScanner(self.workspace_root, identity_only=True) if identity_only else self._scanner
+        projects = scanner.scan(scan_depth=scan_depth)
+        if for_write:
+            _require_complete_ids(scanner)
+            if not identity_only:  # A roster was positively identified. Never fall back to browsing.
+                return self.with_registry(projects, strict=True)
         root = Path(self.workspace_root)
         personal = personal_project_mapping(root)
         if personal is not None:
@@ -146,11 +176,12 @@ class ProjectService:
                     elif existing.project_id != mapping.project_id:
                         raise ValueError("所选工程与本地登记不一致")
             return projects
-        return self.with_registry(projects)
+        return projects if identity_only else self.with_registry(projects)
 
-    def with_registry(self, projects: list[ProjectInfo]) -> list[ProjectInfo]:
+    def with_registry(self, projects: list[ProjectInfo], *, strict: bool = False) -> list[ProjectInfo]:
         """给扫描出的项目带上登记表里的性质、状态；登记表读不出时两栏留空、registered 为 False，并记一条警告。
 
+        写前查重传入 strict=True，读不出时拒绝继续。
         只读：不改登记表。按项目编号对；同一编号以登记表为准（登记表是这两栏的唯一真源）。
         """
         from auto_pm.application.core.workspace_registry_service import (
@@ -161,6 +192,8 @@ class ProjectService:
         try:
             entries = {item.project_id: item for item in WorkspaceRegistryService(self.workspace_root).registry().projects}
         except (WorkspaceRegistryError, OSError) as error:
+            if strict:
+                raise ProjectIdentityError("无法核实团队名册，请先检查登记表。") from error
             log.warning("读不出工作区登记表，项目性质、状态显示为未登记: %s", error)
             return projects
         for project in projects:
@@ -409,10 +442,26 @@ class ProjectService:
         self, project_id: str, destination: str, *, replace: bool = False, moving_from: str | None = None
     ) -> None:
         """Reject independent same-ID roots, including projects at an explicit external destination."""
+        from auto_pm.infrastructure import native_registry
+
         dest = Path(destination).resolve()
-        existing = self.list_projects()
-        if not dest.is_relative_to(Path(self.workspace_root).resolve()) and dest.parent.is_dir():
-            existing.extend(ProjectScanner(str(dest.parent)).scan())
+        # Check IDs without loading display metadata. This never decides eligibility for personal creation.
+        strict = native_registry.ENABLED
+        identity_only = False
+        if strict:
+            roster = Path(self.workspace_root) / REGISTRY
+            _plain_entry_exists(roster.parent, directory=True)
+            identity_only = not _plain_entry_exists(roster, directory=False)
+            existing = self._scan_projects(identity_only=identity_only, for_write=True)
+        else:
+            existing = self.list_projects()
+        if not dest.is_relative_to(Path(self.workspace_root).resolve()):
+            present = _plain_entry_exists(Path(destination).parent, directory=True) if strict else dest.parent.is_dir()
+            if present:
+                scanner = ProjectScanner(str(dest.parent), identity_only=identity_only)
+                existing.extend(scanner.scan())
+                if strict:
+                    _require_complete_ids(scanner)
         allowed = {dest} if replace else set()
         if moving_from:
             allowed.add(Path(moving_from).resolve())
@@ -438,7 +487,13 @@ class ProjectService:
             yield
 
     def import_project_id(self, source: str) -> str:
-        project = self._scanner.try_identify_project(source)
+        from auto_pm.infrastructure import native_registry
+
+        # Do not let a subsequent destination scan reset an incomplete source result.
+        scanner = ProjectScanner(self.workspace_root, identity_only=True) if native_registry.ENABLED else self._scanner
+        project = scanner.try_identify_project(source)
+        if native_registry.ENABLED:
+            _require_complete_ids(scanner)
         return project.project_id if project else self._extract_id_from_dirname(source)
 
     def import_project(

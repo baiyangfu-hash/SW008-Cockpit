@@ -22,6 +22,7 @@ from pathlib import Path
 import click
 from rich.console import Console
 
+from auto_pm.application.core.project_specification import _source_id
 from auto_pm.domain.spec.core.checker_base import CheckResult, Severity
 from auto_pm.domain.spec.core.config import CHECK_SCOPES, WorkspaceConfig, load_config
 from auto_pm.domain.spec.core.scanner import SpecScanner
@@ -31,6 +32,7 @@ from auto_pm.domain.spec.core.vault import (
     bind_spec_vault,
     clear_spec_vault,
     read_registry_file,
+    read_selected_document,
     read_vault_registry,
     resolve_spec_vault,
 )
@@ -202,6 +204,30 @@ def show_vault(ctx: click.Context, as_json: bool) -> None:
     else:
         label = {"ready": "可读取", "unreadable": "无法读取", "unconfigured": "未配置"}[status]
         click.echo(f"{label}  {vault.registry_path}")
+
+
+@vault_group.command(name="read")
+@click.argument("spec_id")
+@click.option("--json", "as_json", is_flag=True, help="输出来源、版本、原文件摘要和完整 Markdown 文本")
+def read_vault_spec(spec_id: str, as_json: bool) -> None:
+    """按完整编号只读查阅已选规范库的原文，不判断工程适用性，不采纳或授权。"""
+    document = read_selected_document(spec_id)
+    source_id = _source_id(document.vault)
+    if as_json:
+        click.echo(json.dumps({
+            "spec_id": spec_id, "version": document.version, "document_version": document.document_version,
+            "source": "external", "source_id": source_id, "relative_path": document.relative_path,
+            "sha256": document.sha256, "text": document.text,
+            "read_only": True, "project_applicability": "not_evaluated",
+            "adoption_granted": False, "execution_granted": False,
+        }, ensure_ascii=False))
+        return
+    click.echo(f"{spec_id}  登记版本 {document.version}  文件版本 {document.document_version or '未声明'}")
+    click.echo(f"外部只读规范库 {source_id}  {document.relative_path}")
+    click.echo(f"原文件 SHA-256  {document.sha256}")
+    click.echo("仅供查阅，未判断工程适用性，不构成正式采用或工单授权。")
+    click.echo("── Markdown 全文 ──")
+    click.echo(document.text.replace("\r\n", "\n").replace("\r", "\n"), nl=False)
 
 
 @vault_group.command(name="clear")

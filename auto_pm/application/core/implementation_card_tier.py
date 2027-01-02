@@ -1,22 +1,19 @@
-"""Card tier gate (TD-SW008-124): a card may not declare a gate tier lower than the machine classifier computes.
+"""M2 card declarations may equal or exceed the highest risk of the changed paths.
 
-The rule document says the tier comes from the highest-risk real path and is never chosen by the executor. A hand-written card declares it in a header line
-``> 档次：文档档；…`` (also written ``**核心档**`` or just ``核心``). When that line is present, the card's path table (paths marked runtime state are not
-changes and are left out) is run through ``tests/tools/tier_classifier.py`` and a lower declared tier is refused. A card without the line is refused when it is new (not part of ``CARD_TIER_FROZEN_COMMIT``) and not judged when it is old.
-The classifier is loaded by file path so the product package does not import the test tree; if it cannot be loaded while a tier is declared, that is refused
-too (fail closed), never skipped.
+Use only the pinned package data. The separate L1/L2/L3 execution policy is not
+a substitute for this four-tier check (TD-SW008-124).
 """
 
 from __future__ import annotations
 
-import importlib.util
+import hashlib
+import json
 import re
 import subprocess
 from collections.abc import Iterable, Sequence
-from pathlib import Path
-from types import ModuleType
+from pathlib import Path, PurePosixPath
+from typing import TypedDict
 
-CLASSIFIER_RELATIVE = "01_Project自动化项目管理/Python自动化项目总库/02_在研项目/SW-2026-008_auto-pm_自动化项目管理工具/tests/tools/tier_classifier.py"
 _DECLARED = re.compile(r"^>\s*档次[：:]\s*[*`\s]*(文档|测试|产品|核心)")
 _TIER_OF = {"文档": "docs", "测试": "tests", "产品": "product", "核心": "core"}
 # Cards that exist in this frozen main commit are old and need not declare a tier; every other card is new and must (coordinator ruling, user's go-ahead
@@ -75,23 +72,88 @@ def frozen_commit_readable(card_file: Path) -> bool:
         return False
 
 
-def _load_classifier(workspace_root: Path) -> ModuleType:
-    source = workspace_root / CLASSIFIER_RELATIVE
-    spec = importlib.util.spec_from_file_location("_card_tier_classifier", source)
-    if spec is None or spec.loader is None or not source.is_file():
-        raise FileNotFoundError(str(source))
-    module = importlib.util.module_from_spec(spec)
-    import sys
+# M2 V1.1, version 1.0. Pin the reviewed bytes, not a workspace, caller or CI rules path.
+# Near-split rules blob 3066ba0562d46a4e27202816a2e280e18d82d910.
+_RULES_FILE = Path(__file__).with_name("tier_core_list.json")
+_RULES_SHA256 = "6953adc046e58c0d1179ab254514f584eb86d32ed3073838da3221137b9e1c3e"
+_TIERS = ("docs", "tests", "product", "core")
 
-    sys.modules.setdefault(spec.name, module)  # dataclasses resolve their module through sys.modules
-    spec.loader.exec_module(module)
-    return module
+
+class _Rules(TypedDict):
+    project_prefix: str
+    behavior_suffixes: list[str]
+    rules: list[dict[str, str]]
+
+
+def _load_rules() -> _Rules:
+    if _RULES_FILE.is_symlink() or not _RULES_FILE.is_file():
+        raise ValueError("missing packaged rules")
+    raw = _RULES_FILE.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _RULES_SHA256:
+        raise ValueError("unexpected M2 rules digest")
+    # The pin covers all rule IDs, patterns, suffixes, reasons and the legacy prefix.
+    data = json.loads(raw.decode("utf-8"))
+    if (
+        data["schema"] != "m2-tier-rules.v1"
+        or data["version"] != "1.0"
+        or data["rule_document_version"] != "V1.1"
+        or data["tiers"] != list(_TIERS)
+        or data["unknown_tier"] != "core"
+    ):
+        raise ValueError("incompatible M2 rules")
+    return _Rules(
+        project_prefix=data["project_prefix"],
+        behavior_suffixes=data["behavior_suffixes"],
+        rules=data["rules"],
+    )
+
+
+def normalized_relative(raw: str) -> str | None:
+    """Validate a table entry before joining it to any declared root."""
+    path = raw.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or path.startswith("/") or ":" in path or not path.isprintable():
+        return None
+    parts = PurePosixPath(path).parts
+    if not parts or ".." in parts or any(p != p.strip() or p.endswith(".") for p in parts):
+        return None
+    return "/".join(parts)
+
+
+def _matches(path: str, rule: dict[str, str]) -> bool:
+    kind = rule["kind"]
+    if kind in ("basename", "basename_prefix"):
+        path = path.rsplit("/", 1)[-1]
+    pattern = rule["pattern"].casefold()
+    if kind in ("exact", "basename"):
+        return path == pattern
+    if kind in ("prefix", "basename_prefix"):
+        return path.startswith(pattern)
+    raise ValueError("unknown M2 match kind")
+
+
+def _path_tier(raw: str, rules: _Rules) -> str:
+    normalized = normalized_relative(raw)
+    if normalized is None:
+        raise ValueError("invalid card path")
+    path = normalized.casefold()
+    # Match whole segments once. Never change the actual card path or its scope.
+    prefix = rules["project_prefix"].casefold()
+    if path == prefix.rstrip("/"):
+        raise ValueError("project root alone")
+    path = path.removeprefix(prefix)
+    matched = (rule["tier"] for rule in rules["rules"] if _matches(path, rule))
+    level = max(matched, key=_TIERS.index, default="core")
+    if level == "docs" and path.endswith(tuple(rules["behavior_suffixes"])):
+        return "product"
+    return level
 
 
 def tier_findings(
     lines: Sequence[str], change_paths: Iterable[str], *, workspace_root: Path, card_file: Path | None = None
 ) -> list[tuple[str, str, str]]:
-    """``(rule, subject, message)`` findings; empty when the card declares no tier or declares one that is not lower than the computed tier."""
+    """Preserve frozen-card membership and the existing workspace-independent findings API."""
 
     declared = declared_tiers(lines)
     if not declared:
@@ -113,12 +175,11 @@ def tier_findings(
     if not paths:
         return []
     try:
-        classifier = _load_classifier(workspace_root)
-        computed = classifier.classify_paths(paths, classifier.load_rules()).tier
-    except Exception as error:  # noqa: BLE001 - any failure to compute the tier must refuse, never pass
-        return [("tier", "档次", f"卡声明了档次，但分档器不可用，无法核对：{type(error).__name__}: {error}")]
-    tiers: tuple[str, ...] = classifier.TIERS
-    if tiers.index(declared[0]) < tiers.index(computed):
+        rules = _load_rules()
+        computed = max((_path_tier(path, rules) for path in paths), key=_TIERS.index)
+    except (OSError, ValueError, KeyError, TypeError):
+        return [("tier", "档次", "内置分档规则或变更路径无法核验，已停止。请核对安装包与实施卡路径表。")]
+    if _TIERS.index(declared[0]) < _TIERS.index(computed):
         return [
             (
                 "tier",
