@@ -36,6 +36,10 @@ _CLAIM_REF = "refs/heads/claims/"
 _LOCAL_REF = "refs/remotes/origin/claims/"
 _CARD = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 _CARD_FILE = re.compile(r"/02_规划/(\d{3})_[^/]+_PM\.md$")
+ACTIVE_STATUS = "active"
+CORRUPTED_STATUS = "corrupted"
+FREE_STATUSES: frozenset[str] = frozenset({"released", "reclaimed"})
+KNOWN_STATUSES: frozenset[str] = frozenset({ACTIVE_STATUS, *FREE_STATUSES})
 GIT_TIMEOUT_SECONDS = 120.0
 LEASE_HOURS = 4  # short on purpose: a holder that is still working renews (``claim renew``); one that went silent frees the card by itself
 LEASE_SECONDS_ENV = "AUTO_PM_CLAIM_LEASE_SECONDS"  # a shorter lease for tests and live drills (e.g. 120 = two minutes); never longer than a day
@@ -48,6 +52,34 @@ AUTO_RETRIES = 8
 # many times, before saying so (G 工位止血 1, card 280).  Seconds grow 0.2, 0.4, ... up to 1.6; about five seconds in all.
 LOCK_RETRIES = 6
 _sleep = time.sleep  # tests replace it
+
+
+def _parse_aware_utc(raw: str) -> datetime | None:
+    """Parse an explicit-timezone ISO-8601/RFC3339 timestamp and normalize it to UTC.
+
+    Naive timestamps (missing ``Z`` or ``±HH:MM`` offset), date-only strings, blanks, and malformed values return ``None``
+    so callers fail closed instead of mixing naive/aware datetimes or treating unreadable leases as free.
+    """
+
+    text = raw.strip()
+    if not text or ("T" not in text and " " not in text):
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _corrupted_claim_message(claim: Claim, action: str) -> str:
+    """Standard fail-closed diagnostic when a remote claim commit is corrupted or has unverified state."""
+
+    return (
+        f"卡 {claim.card} 的远程占位状态损坏或不可核验（提交 {claim.commit[:12] or 'unknown'}，原因：{claim.state_problem()}）；"
+        f"已按 fail-closed 保留现场、拒绝{action}。请核对原提交后由负责人或授权操作者显式恢复"
+    )
 
 
 def _lock_race(text: str) -> bool:
@@ -107,31 +139,70 @@ class Claim:
     goal: str
     claimed_at: str
     commit: str
-    status: str = "active"
+    status: str = ACTIVE_STATUS
     expires_at: str = ""
     renewed_at: str = ""  # the last *explicit* renewal; the keep-alive never writes it, so it cannot extend its own cap
     paths_added_at: str = ""  # the last time ``add_paths`` widened the claim; ``claimed_at`` and the lease stay as they were (D-125)
+    integrity_error: str = ""  # non-empty when the commit JSON or required metadata failed validation (always fail-closed)
     # True only on the value a write (release, reclaim, renew, add-paths) returns after it really pushed a commit; never read
     # from the remote, so a command can say "nothing was written" truthfully (TD-SW008-397, TD-SW008-485).
     written: bool = field(default=False, compare=False)
 
+    def state_problem(self) -> str:
+        """Non-empty reason when this claim's status or UTC lease metadata cannot be trusted (fail-closed)."""
+
+        if self.integrity_error:
+            return self.integrity_error
+        if self.status not in KNOWN_STATUSES:
+            return f"未知占位状态 {self.status!r}（仅允许 active/released/reclaimed）"
+        if self.status == ACTIVE_STATUS and _parse_aware_utc(self.expires_at) is None:
+            return f"到期时间 expires_at={self.expires_at!r} 缺失、缺少时区偏移或格式非法"
+        return ""
+
+    @property
+    def corrupted(self) -> bool:
+        """True when payload JSON, status enum, or UTC lease metadata is invalid; corrupted claims are never free."""
+
+        return bool(self.state_problem())
+
+    def is_expired(self, now: datetime | None = None) -> bool:
+        """True only for a structurally valid ``active`` claim whose verified UTC lease satisfies ``now_utc >= expires_at_utc``.
+
+        Clock-skew boundary: expiration compares against the caller's UTC clock; callers with severely skewed system clocks
+        cannot be distinguished locally, so leases are intentionally hours-long and remote pushes remain compare-and-swap.
+        """
+
+        if self.integrity_error or self.status != ACTIVE_STATUS:
+            return False
+        expires = _parse_aware_utc(self.expires_at)
+        if expires is None:
+            return False
+        current = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
+        return current >= expires
+
+    def is_free(self, now: datetime | None = None) -> bool:
+        """Closed-enum occupancy check: only structurally valid ``released``/``reclaimed`` or verified UTC-expired ``active`` claims are free."""
+
+        if self.integrity_error:
+            return False
+        if self.status in FREE_STATUSES:
+            return True
+        if self.status != ACTIVE_STATUS:
+            return False
+        return self.is_expired(now=now)
+
     @property
     def free(self) -> bool:
-        """Released, or past its lease: blocks nobody and its card may be taken over."""
+        """Released, reclaimed, or past its verified UTC lease; corrupted/unknown/unparseable claims always fail closed (False)."""
 
-        if self.status != "active":
-            return True
-        try:
-            return datetime.fromisoformat(self.expires_at) <= datetime.now(UTC)
-        except ValueError:
-            return True  # a claim with no readable lease cannot hold anything
+        return self.is_free()
 
     def age_days(self, now: datetime | None = None) -> int | None:
-        try:
-            then = datetime.fromisoformat(self.claimed_at)
-        except ValueError:
+        then = _parse_aware_utc(self.claimed_at)
+        if then is None:
             return None
-        return max(0, ((now or datetime.now(UTC)) - then).days)
+        current = (now if now is not None else datetime.now(UTC)).astimezone(UTC)
+        return max(0, (current - then).days)
 
     @property
     def stale(self) -> bool:
@@ -154,6 +225,8 @@ class Claim:
             "status": self.status,
             "expires_at": self.expires_at,
             "free": self.free,
+            "corrupted": self.corrupted,
+            "state_error": self.state_problem(),
         }
 
 
@@ -193,13 +266,20 @@ def claim_refusal(repo_root: str | Path, card: str, owner: str, machine: str | N
         claims = ClaimService(repo_root, machine=machine).all_claims()
     except ClaimError as error:
         return f"领卡占位未核实（{error}）；联网后再开 PR，或请用户决定"
-    mine = next((claim for claim in claims if claim.card == card and not claim.free), None)
+    match = next((claim for claim in claims if claim.card == card), None)
+    if match is not None and match.corrupted:
+        return _corrupted_claim_message(match, "基于损坏占位开 PR")
+    mine = match if match is not None and not match.free else None
     if mine is None:
         return f"卡 {card} 没有有效的领卡占位；先 `main.py claim open {card} --paths … --goal …`（占位过期或已放下的也要重领）"
     problem = holder_problem(mine, owner, machine)
     if problem:
         return f"{problem}；不能替别人的卡开 PR"
     return ""
+
+
+def _claim_service_root(service: ClaimService) -> Path:
+    return service._root
 
 
 class ClaimService:
@@ -227,22 +307,79 @@ class ClaimService:
 
     @staticmethod
     def _parse(card: str, commit: str, body: str) -> Claim:
+        def _corrupted(reason: str, *, status: str = CORRUPTED_STATUS, owner: str = "?", machine: str = "?", paths: tuple[str, ...] = (), goal: str = "", claimed_at: str = "", expires_at: str = "", renewed_at: str = "", paths_added_at: str = "") -> Claim:
+            return Claim(
+                card=card,
+                owner=owner,
+                machine=machine,
+                paths=paths,
+                goal=goal,
+                claimed_at=claimed_at,
+                commit=commit,
+                status=status,
+                expires_at=expires_at,
+                renewed_at=renewed_at,
+                paths_added_at=paths_added_at,
+                integrity_error=reason,
+            )
+
+        if "\n" not in body:
+            return _corrupted("占位提交缺少 JSON 载荷段")
+        raw_json = body.split("\n", 1)[1].strip()
+        if not raw_json:
+            return _corrupted("占位提交 JSON 载荷为空")
         try:
-            data = json.loads(body.split("\n", 1)[1]) if "\n" in body else {}
-        except json.JSONDecodeError:
-            data = {}
+            data = json.loads(raw_json)
+        except json.JSONDecodeError as error:
+            return _corrupted(f"占位提交 JSON 语法损坏：{error.msg}")
+        if not isinstance(data, dict):
+            return _corrupted(f"占位提交 JSON 顶层必须是对象，实际为 {type(data).__name__}")
+
+        raw_owner = data.get("owner")
+        if not isinstance(raw_owner, str) or not raw_owner.strip():
+            return _corrupted("缺少有效的 owner 字段")
+        raw_status = data.get("status")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            return _corrupted("缺少有效的 status 字段", owner=raw_owner.strip())
+        raw_paths = data.get("paths")
+        if not isinstance(raw_paths, list) or not all(isinstance(item, str) for item in raw_paths):
+            return _corrupted("paths 字段必须为字符串列表", status=raw_status, owner=raw_owner.strip())
+
+        optional_str_fields: dict[str, str] = {}
+        defaults = {"machine": "?", "goal": "", "claimed_at": "", "expires_at": "", "renewed_at": "", "paths_added_at": ""}
+        for key, default in defaults.items():
+            value = data.get(key, default)
+            if not isinstance(value, str):
+                return _corrupted(
+                    f"{key} 字段必须为字符串，实际为 {type(value).__name__}",
+                    status=raw_status,
+                    owner=raw_owner.strip(),
+                    paths=tuple(raw_paths),
+                )
+            optional_str_fields[key] = value
+
+        status = raw_status.strip()
+        owner = raw_owner.strip()
+        paths = tuple(raw_paths)
+        integrity_error = ""
+        if status not in KNOWN_STATUSES:
+            integrity_error = f"未知占位状态 {status!r}（仅允许 active/released/reclaimed）"
+        elif status == ACTIVE_STATUS and _parse_aware_utc(optional_str_fields["expires_at"]) is None:
+            integrity_error = f"到期时间 expires_at={optional_str_fields['expires_at']!r} 缺失、缺少时区偏移或格式非法"
+
         return Claim(
             card=card,
-            owner=str(data.get("owner", "?")),
-            machine=str(data.get("machine", "?")),
-            paths=tuple(str(item) for item in data.get("paths", ())),
-            goal=str(data.get("goal", "")),
-            claimed_at=str(data.get("claimed_at", "")),
+            owner=owner,
+            machine=optional_str_fields["machine"],
+            paths=paths,
+            goal=optional_str_fields["goal"],
+            claimed_at=optional_str_fields["claimed_at"],
             commit=commit,
-            status=str(data.get("status", "active")),
-            expires_at=str(data.get("expires_at", "")),
-            renewed_at=str(data.get("renewed_at", "")),
-            paths_added_at=str(data.get("paths_added_at", "")),
+            status=status,
+            expires_at=optional_str_fields["expires_at"],
+            renewed_at=optional_str_fields["renewed_at"],
+            paths_added_at=optional_str_fields["paths_added_at"],
+            integrity_error=integrity_error,
         )
 
     # ── claim ─────────────────────────────────────────────────────────
@@ -259,7 +396,7 @@ class ClaimService:
             raise ClaimError("领号必须写 --goal：一句话说明这个号用来做什么卡，别人看占位表才知道它是谁拿去做什么的")
         return self.open("auto", paths=(), goal=goal, owner=owner, machine=machine, allow_no_paths=True)
 
-    @studio_action(lambda self: self._root, ClaimError)
+    @studio_action(_claim_service_root, ClaimError)
     def open(
         self,
         card: str,
@@ -281,6 +418,15 @@ class ClaimService:
         existing = self.all_claims()
         for other in existing:
             if other.free:
+                continue
+            if other.corrupted:
+                if card != "auto" and other.card == card:
+                    raise ClaimError(_corrupted_claim_message(other, "自动覆盖或重新领卡"))
+                clash = claim_overlap(paths, other.paths)
+                if clash:
+                    raise ClaimError(
+                        f"要改的路径与损坏占位存在重叠：{'、'.join(clash[:5])} ↔ {_corrupted_claim_message(other, '抢占重叠路径')}"
+                    )
                 continue
             if card != "auto" and other.card == card:
                 raise ClaimError(f"卡 {card} 已被领走：{other.label()}，{other.claimed_at}；换一个卡号或找他确认")
@@ -310,11 +456,15 @@ class ClaimService:
         if card == "auto":  # there is no card called "auto": the numbers were taken by others every time
             return f"连续 {AUTO_RETRIES} 次领号都被别人抢先了（同时领的人太多）；没有写入任何占位，请稍后再运行一次"
         try:
-            winner = next((claim for claim in self.all_claims() if claim.card == card and not claim.free), None)
-        except ClaimError:
-            winner = None
+            refreshed = self.all_claims()
+        except ClaimError as error:
+            return f"卡 {card} 推送被远端拒绝，且重连核对失败（{error}）；未覆盖远端占位，请恢复联网后执行 `claim list` 核对现场"
+        match = next((claim for claim in refreshed if claim.card == card), None)
+        if match is not None and match.corrupted:
+            return _corrupted_claim_message(match, "自动覆盖远端变更")
+        winner = match if match is not None and not match.free else None
         if winner is None:
-            return f"卡 {card} 刚被别人领走（服务器拒绝了同名占位）；`claim list` 看是谁"
+            return f"卡 {card} 远端状态已变化（服务器拒绝了基于旧父提交的写入，未覆盖远端）；请先执行 `claim list` 核对最新状态"
         return f"卡 {card} 刚被别人领走：{winner.label()}，{winner.claimed_at}；换一个卡号或找他确认"
 
     @staticmethod
@@ -340,7 +490,7 @@ class ClaimService:
             "machine": machine,
             "paths": list(paths),
             "goal": goal,
-            "status": "active",
+            "status": ACTIVE_STATUS,
             "claimed_at": now.isoformat(timespec="seconds"),
             "expires_at": (now + lease_duration()).isoformat(timespec="seconds"),
         }
@@ -369,7 +519,7 @@ class ClaimService:
 
     # ── release ───────────────────────────────────────────────────────
 
-    @studio_action(lambda self: self._root, ClaimError)
+    @studio_action(_claim_service_root, ClaimError)
     def release(self, card: str, *, owner: str) -> bool:
         """Mark the holder's own claim released by pushing a commit on top of it (works where deleting a branch is refused).
 
@@ -380,10 +530,12 @@ class ClaimService:
 
         for claim in self.all_claims():
             if claim.card == card:
+                if claim.corrupted:
+                    raise ClaimError(_corrupted_claim_message(claim, "自动放下占位"))
                 problem = holder_problem(claim, owner, self._machine)
                 if problem:
                     raise ClaimError(f"{problem}；别人的占位只由用户决定放不放")
-                if claim.status != "active":
+                if claim.status in FREE_STATUSES:
                     return False  # already released or reclaimed: nothing to write
                 payload: dict[str, object] = {
                     "owner": claim.owner,
@@ -398,30 +550,43 @@ class ClaimService:
                 commit = self._commit(card, payload, claim.commit)
                 ref = f"{_CLAIM_REF}{card}"
                 result = self._run(["push", f"--force-with-lease={ref}:{claim.commit}", self._remote, f"{commit}:{ref}"])
-                if result.returncode != 0:
-                    raise ClaimError("放下占位没推成功：" + _decode(result.stderr).strip())
+                if result.returncode != 0 and not self._landed(card, commit):
+                    text = _decode(result.stderr).strip()
+                    if "stale info" in text or "rejected" in text or "fetch first" in text:
+                        raise ClaimError(
+                            f"放下占位冲突：卡 {card} 远端父提交 {claim.commit[:12]} 已变化，已阻断覆盖并保留远端现场；"
+                            f"请先执行 `claim list` 核对最新状态。git 原文：{text}"
+                        )
+                    raise ClaimError("放下占位没推成功：" + text)
+                self._refresh_after_push(card)
                 return True
         raise ClaimError(f"没有叫 {card} 的占位")
 
     # ── renew / reclaim ───────────────────────────────────────────────
 
-    @studio_action(lambda self: self._root, ClaimError)
+    @studio_action(_claim_service_root, ClaimError)
     def renew(self, card: str, *, owner: str) -> Claim:
         """The holder says "still working": push a commit that moves ``expires_at`` to now + ``LEASE_HOURS`` (never shortens it)."""
 
         claim = self._find(card)
+        if claim.corrupted:
+            raise ClaimError(_corrupted_claim_message(claim, "续租占位"))
         problem = holder_problem(claim, owner, self._machine)
         if problem:
             raise ClaimError(f"{problem}；只有持有者能续租")
         if claim.free:
             raise ClaimError(f"卡 {card} 的占位已放下、被收回或已到期，不能续租；重新 `claim open {card} --paths … --goal …`")
         now = datetime.now(UTC)
-        payload = self._payload(claim, "active")
-        payload["expires_at"] = max(claim.expires_at, (now + lease_duration()).isoformat(timespec="seconds"))
+        current_expires = _parse_aware_utc(claim.expires_at)
+        if current_expires is None:  # pragma: no cover - guarded by claim.corrupted
+            raise ClaimError(_corrupted_claim_message(claim, "续租占位"))
+        next_expires = max(current_expires, now + lease_duration())
+        payload = self._payload(claim, ACTIVE_STATUS)
+        payload["expires_at"] = next_expires.isoformat(timespec="seconds")
         payload["renewed_at"] = now.isoformat(timespec="seconds")
         return self._push_on_top(claim, payload, "续租没推成功")
 
-    @studio_action(lambda self: self._root, ClaimError)
+    @studio_action(_claim_service_root, ClaimError)
     def add_paths(self, card: str, *, owner: str, paths: Sequence[str]) -> Claim:
         """The holder widens the claim to more paths (D-125): the same overlap rule as ``open``, ``claimed_at`` and the lease unchanged.
 
@@ -436,6 +601,8 @@ class ClaimService:
         claim = next((item for item in existing if item.card == card), None)
         if claim is None:
             raise ClaimError(f"没有叫 {card} 的占位")
+        if claim.corrupted:
+            raise ClaimError(_corrupted_claim_message(claim, "追加占位路径"))
         problem = holder_problem(claim, owner, self._machine)
         if problem:
             raise ClaimError(f"{problem}；只有持有者能追加路径")
@@ -449,11 +616,15 @@ class ClaimService:
                 continue
             clash = claim_overlap(new, other.paths)
             if clash:
+                if other.corrupted:
+                    raise ClaimError(
+                        f"要追加的路径与损坏占位存在重叠：{'、'.join(clash[:5])} ↔ {_corrupted_claim_message(other, '抢占重叠路径')}"
+                    )
                 raise ClaimError(
                     f"要追加的路径和别人的占位重叠：{'、'.join(clash[:5])} ↔ {other.label()}。"
                     "两边不能同时改同一批文件；等对方放下，或请用户决定"
                 )
-        payload = self._payload(claim, "active")
+        payload = self._payload(claim, ACTIVE_STATUS)
         payload["paths"] = [*claim.paths, *new]
         payload["paths_added_at"] = datetime.now(UTC).isoformat(timespec="seconds")
         return self._push_on_top(claim, payload, "追加路径没推成功")
@@ -483,9 +654,14 @@ class ClaimService:
             now = datetime.now(UTC)
             lease = lease_duration()
             live = [claim for claim in self.all_claims(fetch=False) if not claim.free and claim_overlap(claim.paths, paths)]
-            mine = [claim for claim in live if not holder_problem(claim, owner, self._machine)]
+            mine = [claim for claim in live if not claim.corrupted and not holder_problem(claim, owner, self._machine)]
             # D-143: the same name on another computer is deliberately left alone, but say so, or the lease just runs out silently
-            elsewhere = [claim for claim in live if claim.owner == owner and holder_problem(claim, owner, self._machine)]
+            elsewhere = [
+                claim
+                for claim in live
+                if not claim.corrupted and claim.owner == owner and holder_problem(claim, owner, self._machine)
+            ]
+            corrupted_overlap = [claim for claim in live if claim.corrupted]
         except Exception as error:  # noqa: BLE001 - same reason
             if failure is None:  # the fetch worked but the claims could not be read; with the fetch also down there is nothing known to warn about
                 self.keepalive_warnings.append(f"领卡续租没做（{error}）；占位到期前请手动 `claim renew`")
@@ -495,28 +671,38 @@ class ClaimService:
             if mine:
                 self.keepalive_warnings.append(f"领卡续租没做（读不到远程占位：{failure}）；占位到期前请手动 `claim renew`")
             return renewed
+        for claim in corrupted_overlap:
+            self.keepalive_warnings.append(_corrupted_claim_message(claim, "自动续租"))
         for claim in elsewhere:
             self.keepalive_warnings.append(
                 f"领卡续租没做：{claim.label()} 是同一个名字在另一台机器 {claim.machine} 上领的，这里是 {self._machine}；请回领卡的那台机器续租，或确认这不是同一个对话"
             )
         for claim in mine:
             try:
-                anchor = max(filter(None, (claim.claimed_at, claim.renewed_at)))
-                ceiling = datetime.fromisoformat(anchor) + AUTO_RENEW_CAP
+                anchors = [parsed for raw in (claim.claimed_at, claim.renewed_at) if (parsed := _parse_aware_utc(raw)) is not None]
+                if not anchors:
+                    self.keepalive_warnings.append(f"{claim.label()} 缺少带时区的领卡/续租基准时间，已跳过自动续租；请核对原提交")
+                    continue
+                ceiling = max(anchors) + AUTO_RENEW_CAP
                 if now >= ceiling:
                     self.keepalive_warnings.append(f"{claim.label()} 已满 12 小时自动续租上限，需要显式 `claim renew {claim.card}`")
                     continue
-                if datetime.fromisoformat(claim.expires_at) > now + lease / 2:
+                current_expires = _parse_aware_utc(claim.expires_at)
+                if current_expires is None:
+                    self.keepalive_warnings.append(_corrupted_claim_message(claim, "自动续租"))
                     continue
-                payload = self._payload(claim, "active")
-                payload["expires_at"] = max(claim.expires_at, min(now + lease, ceiling).isoformat(timespec="seconds"))
+                if current_expires > now + lease / 2:
+                    continue
+                next_expires = max(current_expires, min(now + lease, ceiling))
+                payload = self._payload(claim, ACTIVE_STATUS)
+                payload["expires_at"] = next_expires.isoformat(timespec="seconds")
                 payload["auto_renewed_at"] = now.isoformat(timespec="seconds")
                 renewed.append(self._push_on_top(claim, payload, "自动续租没推成功", timeout=AUTO_RENEW_FETCH_SECONDS))
             except Exception as error:  # noqa: BLE001 - same reason; the explicit `claim renew` still reports errors
                 self.keepalive_warnings.append(f"{claim.label()} 自动续租没成功（{error}）；请手动 `claim renew {claim.card}`")
         return renewed
 
-    @studio_action(lambda self: self._root, ClaimError)
+    @studio_action(_claim_service_root, ClaimError)
     def reclaim(self, card: str, *, by: str, reason: str, approval_ref: str) -> Claim:
         """Take a card back from a holder that went silent (D-39).  Only on the user's word: ``approval_ref`` must be ``user-confirmation:<where>``.
 
@@ -535,7 +721,9 @@ class ClaimService:
         if problem := user_evidence_problem(approval_ref.strip()):
             raise ClaimError(f"收回别人的占位只听用户的：{problem}（--approval-evidence-ref）")
         claim = self._find(card)
-        if claim.status != "active":
+        if claim.corrupted:
+            raise ClaimError(_corrupted_claim_message(claim, "自动收回占位"))
+        if claim.status in FREE_STATUSES:
             return claim  # already released or reclaimed: nothing to write
         if not claim.free:
             last = _decode(self._git(["show", "-s", "--format=%cI", claim.commit], allow_failure=True)).strip() or claim.claimed_at
@@ -579,7 +767,13 @@ class ClaimService:
         ref = f"{_CLAIM_REF}{claim.card}"
         result = self._run(["push", f"--force-with-lease={ref}:{claim.commit}", self._remote, f"{commit}:{ref}"], timeout=timeout)
         if result.returncode != 0 and not self._landed(claim.card, commit):
-            raise ClaimError(f"{failure}：" + _decode(result.stderr).strip())
+            text = _decode(result.stderr).strip()
+            if "stale info" in text or "rejected" in text or "fetch first" in text:
+                raise ClaimError(
+                    f"{failure}：卡 {claim.card} 远端父提交 {claim.commit[:12]} 已变化，已阻断覆盖并保留远端现场；"
+                    f"请先执行 `claim list` 核对最新状态。git 原文：{text}"
+                )
+            raise ClaimError(f"{failure}：{text}")
         self._refresh_after_push(claim.card, timeout=timeout)
         return replace(self._parse(claim.card, commit, f"claim {claim.card}\n" + json.dumps(payload, ensure_ascii=False)), written=True)
 

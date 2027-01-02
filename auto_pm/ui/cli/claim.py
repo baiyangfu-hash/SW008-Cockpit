@@ -158,7 +158,12 @@ def list_claims(ctx: click.Context, as_json: bool, no_fetch: bool) -> None:
     if not claims:
         click.echo("没有占位。")
     for claim in claims:
-        mark = "（已放下或租约到期，视为空闲）" if claim.free else ""
+        if claim.corrupted:
+            mark = f"（状态损坏/不可核验，已按占用阻断：{claim.state_problem()}）"
+        elif claim.free:
+            mark = "（已放下或租约到期，视为空闲）"
+        else:
+            mark = ""
         paths = "、".join(claim.paths) if claim.paths else "（只占号，未补路径）"
         click.echo(f"{claim.label()} {claim.claimed_at} 路径：{paths}{mark}")
 
