@@ -27,7 +27,8 @@ from auto_pm.application.core.project_service import ProjectService
 from auto_pm.application.core.project_specification import _source_id
 from auto_pm.domain.models import ProjectInfo
 from auto_pm.domain.plc.spec_snapshot import parse_spec_snapshot
-from auto_pm.domain.spec.core.vault import resolve_spec_vault
+from auto_pm.domain.spec.core.adoption_ledger import has_adoption_ledger, load_adoption_ledger
+from auto_pm.domain.spec.core.vault import SpecVaultError, resolve_spec_vault
 from auto_pm.infrastructure.control_root_guard import clean_git_environment, is_link_like
 from auto_pm.infrastructure.git_timeout import run_git_bounded_strict_text
 
@@ -349,7 +350,9 @@ def _validate_projection(
         raise ValueError
 
 
-def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[str, Any] | None:
+def _verify_payload_with_document(
+    root: Path, expected: str, report: dict[str, Any]
+) -> tuple[dict[str, Any] | None, bytes | None, str]:
     _directory(root)
     root_stamp = _stamp(root.lstat())
     initial = _ordinary(root / _MANIFEST)
@@ -364,11 +367,11 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
                 "reason": "请从独立可信回执提供清单 SHA-256，不能从候选目录自取。",
             }
         )
-        return None
+        return None, None, ""
     if digest != expected:
         report["checks"].append({"item": "manifest", "status": "digest_mismatch"})
         report["content_status"] = "digest_mismatch"
-        return None
+        return None, None, ""
     report["checks"].append({"item": "manifest", "status": "verified"})
     manifest = _object(raw)
     versioned = "schema_version" in manifest
@@ -408,7 +411,7 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
     if (files, folders) != _inventory(root):
         raise ValueError
     if report["content_status"] == "digest_mismatch":
-        return None
+        return None, None, ""
     report["content_status"] = "verified"
     report["target_status"] = _target(manifest.get("target"), versioned=versioned)
     report["synthetic_only"] = manifest["synthetic_only"]
@@ -464,6 +467,12 @@ def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[s
         report["content_status"] = "unverified"
         report.pop("source_evidence", None)
         raise ValueError
+    doc_bytes = payload[doc]
+    return manifest, doc_bytes, hashlib.sha256(doc_bytes).hexdigest()
+
+
+def _verify_payload(root: Path, expected: str, report: dict[str, Any]) -> dict[str, Any] | None:
+    manifest, _, _ = _verify_payload_with_document(root, expected, report)
     return manifest
 
 
@@ -550,11 +559,8 @@ def _declared_domain(project: ProjectInfo) -> str:
     return project.stack if project.stack in {"python", "plc"} else ""
 
 
-def check_candidate(
-    workspace: Path, project_id: str, directory: Path, expected: str
-) -> dict[str, Any]:
-    """Never adopt a candidate. Content integrity, target and project locks are separate."""
-    report: dict[str, Any] = {
+def _base_candidate_report() -> dict[str, Any]:
+    return {
         "project_id": "",
         "source_id": "",
         "manifest_sha256": "",
@@ -572,6 +578,13 @@ def check_candidate(
         "dry_run": True,
         "updated": False,
     }
+
+
+def check_candidate(
+    workspace: Path, project_id: str, directory: Path, expected: str
+) -> dict[str, Any]:
+    """Never adopt a candidate. Content integrity, target and project locks are separate."""
+    report = _base_candidate_report()
     checks = report["checks"]
     try:
         vault = resolve_spec_vault(workspace)
@@ -581,8 +594,18 @@ def check_candidate(
         if project is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_id):
             raise ValueError
         report["project_id"] = project_id
-        session = select_pm_session(Path(project.path), project_id)
-        locks = parse_spec_snapshot(str(session))
+        project_root = Path(project.path)
+        from_ledger = has_adoption_ledger(project_root)
+        if from_ledger:
+            ledger = load_adoption_ledger(project_root)
+            if ledger is None or ledger.project_id != project_id:
+                raise ValueError
+            locks = {sid: binding.version for sid, binding in ledger.active_bindings.items()}
+            ledger_domain = ledger.declared_domain
+        else:
+            session = select_pm_session(project_root, project_id)
+            locks = parse_spec_snapshot(str(session))
+            ledger_domain = ""
     except (ValueError, OSError, RuntimeError):
         checks.append({"item": "project", "status": "unverified"})
         return report
@@ -594,11 +617,20 @@ def check_candidate(
         manifest = None
     if manifest:
         domain = _declared_domain(project)
-        if not report["source_id"] or not locks or not domain:
+        if (
+            not report["source_id"]
+            or not locks
+            or not domain
+            or (from_ledger and ledger_domain != domain)
+        ):
             status = "unverified"
         elif manifest["domain"] != domain:
             status = "domain_mismatch"
-        elif set(locks) != {manifest["spec_id"]}:
+        elif (
+            (manifest["spec_id"] not in locks)
+            if from_ledger
+            else (set(locks) != {manifest["spec_id"]})
+        ):
             status = "missing_spec"
         elif locks[manifest["spec_id"]] != manifest["version"]:
             status = "version_mismatch"
@@ -611,3 +643,73 @@ def check_candidate(
         report["project_status"] = status
     report["status"] = next((c["status"] for c in checks if c["status"] != "verified"), "passed")
     return report
+
+
+def verify_candidate_for_adoption(
+    workspace: Path, project_id: str, directory: Path, expected: str
+) -> dict[str, Any]:
+    """Run full TOCTOU-isolated candidate verification for explicit project adoption without PM_SESSION."""
+    report = _base_candidate_report()
+    try:
+        vault = resolve_spec_vault(workspace)
+        if vault.status() == "ready":
+            report["source_id"] = _source_id(vault)
+        project = ProjectService(str(workspace)).get_project(project_id)
+        if project is None or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", project_id):
+            raise SpecVaultError(f"无法识别或不存在工程：{project_id}")
+        report["project_id"] = project_id
+        project_root = Path(project.path)
+        domain = _declared_domain(project)
+        if not domain:
+            raise SpecVaultError("工程技术栈未明确声明或来源冲突，拒绝采用规范。")
+        if has_adoption_ledger(project_root):
+            ledger = load_adoption_ledger(project_root)
+            if ledger is None or ledger.project_id != project_id or ledger.declared_domain != domain:
+                raise SpecVaultError("工程采用台账与当前工程身份或声明域不一致")
+    except SpecVaultError:
+        raise
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise SpecVaultError(f"工程前置校验失败：{exc}") from exc
+
+    try:
+        manifest, doc_bytes, doc_sha256 = _verify_payload_with_document(
+            directory.absolute(), expected.lower(), report
+        )
+    except (OSError, RuntimeError, ValueError, yaml.YAMLError, OverflowError) as exc:
+        raise SpecVaultError(f"候选规范包结构或链接校验失败：{exc}") from exc
+
+    if manifest is None or doc_bytes is None or not doc_sha256:
+        failed = [
+            f"{c.get('item')}:{c.get('status')}"
+            for c in report["checks"]
+            if c.get("status") != "verified"
+        ]
+        raise SpecVaultError(f"候选规范包完整性校验未通过（{', '.join(failed) or 'unverified'}）")
+
+    if manifest["domain"] != domain:
+        raise SpecVaultError(
+            f"候选规范域 {manifest['domain']} 与工程声明域 {domain} 不匹配"
+        )
+    if report["content_status"] != "verified" or report["target_status"] != "verified":
+        raise SpecVaultError(
+            f"候选规范核验未通过：content={report['content_status']}, target={report['target_status']}"
+        )
+    unverified = [
+        f"{c.get('item')}:{c.get('status')}"
+        for c in report["checks"]
+        if c.get("status") != "verified"
+    ]
+    if unverified:
+        raise SpecVaultError(f"候选规范子项核验未通过：{', '.join(unverified)}")
+
+    return {
+        "report": report,
+        "project_root": project_root,
+        "declared_domain": domain,
+        "spec_id": str(manifest["spec_id"]),
+        "version": str(manifest["version"]),
+        "domain": str(manifest["domain"]),
+        "manifest_sha256": str(report["manifest_sha256"]),
+        "document_sha256": doc_sha256,
+        "document_bytes": doc_bytes,
+    }

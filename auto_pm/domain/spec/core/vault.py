@@ -342,6 +342,14 @@ def inspect_vault_document(vault: SpecVault, spec_id: str, entry: dict[str, Any]
     return path, version
 
 
+def read_verified_vault_document(
+    vault: SpecVault, spec_id: str, entry: dict[str, Any]
+) -> tuple[Path, str | None, bytes, str]:
+    """Read and verify one document from the vault, returning (path, file_version, raw_bytes, sha256)."""
+    path, file_version, raw = _read_verified_document(vault, spec_id, entry)
+    return path, file_version, raw, hashlib.sha256(raw).hexdigest()
+
+
 def read_agent_spec_documents(
     workspace: Path, spec_sources: tuple[tuple[str, str, str], ...],
     *, expected_sha256: tuple[tuple[str, str], ...] | None = None,
