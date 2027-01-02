@@ -15,6 +15,8 @@ from auto_pm.contracts.continuity import RunState, WorkState
 from auto_pm.contracts.interlock_matrix import STATES, AbnormalState, conflict_state
 from auto_pm.infrastructure.continuity_store import ContinuityStore, ContinuityStoreError
 
+from .continuity_resume_service import checked_run_park
+
 _FINISHED_WORK = frozenset({WorkState.ACCEPTED, WorkState.CLOSED, WorkState.CANCELLED})
 _TERMINAL_RUN = frozenset({RunState.SUCCEEDED, RunState.FAILED, RunState.CANCELLED})
 _PLACEHOLDER = re.compile(r"\{(\w+)\}")
@@ -48,6 +50,11 @@ class RecoveryPlanService:
             raise RecoveryPlanError(f"Run {run_id} 已是终态 {run.state.value}，没有要处理的异常")
         if work.state in _FINISHED_WORK:
             return "LIVE_RUN_UNDER_FINISHED_WORK"
+        try:
+            if checked_run_park(self._store, run, lease) is not None:
+                raise RecoveryPlanError("原 Run 尚有停工记录，请用 pm orient 核对原断点，由负责人决定是否拿回")
+        except ContinuityStoreError as error:
+            raise RecoveryPlanError(str(error)) from error
         now = self._now or datetime.now(UTC)
         if datetime.fromisoformat(lease.expires_at) <= now.astimezone(UTC):
             return "LEASE_EXPIRED"
