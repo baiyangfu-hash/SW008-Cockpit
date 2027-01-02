@@ -42,7 +42,7 @@ from auto_pm.domain.spec.services.frontmatter_svc import FrontmatterService
 from auto_pm.domain.spec.services.index_svc import IndexService
 from auto_pm.domain.spec.services.report_svc import ReportService
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
-from auto_pm.ui.cli.caller_path import CallerPath
+from auto_pm.ui.cli.caller_path import CallerPath, anchor_to_caller
 from auto_pm.ui.cli.runtime_identity_guard import check_selected_workspace
 
 console = Console()
@@ -955,3 +955,207 @@ def sync(
         warn_icon = "⚠️" if unicode_output else "[WARN]"
         console.print(f"[bold yellow]{warn_icon} 同步已完成，但存在部分需要整改的规范项。[/bold yellow]")
         raise SystemExit(1 if chk_output.error_count > 0 else 0)
+
+
+def _resolve_project_root_for_spec(
+    ctx: click.Context,
+    workspace: str | None,
+    project_id: str | None,
+    project_root: Path | None,
+) -> tuple[Path, Path]:
+    if project_root is None and not project_id:
+        raise SpecVaultError("必须指定 --project-root 或 --project-id")
+    ws = _resolve_workspace(workspace, ctx) if (workspace is not None or project_id) else None
+    resolved_root = project_root.absolute() if project_root is not None else None
+    if project_id:
+        from auto_pm.application.core.project_service import ProjectService
+
+        assert ws is not None
+        proj = ProjectService(str(ws)).get_project(project_id)
+        if proj is None:
+            raise SpecVaultError(f"工程不存在：{project_id}")
+        from_id = Path(proj.path).absolute()
+        if resolved_root is not None and resolved_root.resolve() != from_id.resolve():
+            raise SpecVaultError("--project-root 与 --project-id 指向的工程目录不一致")
+        resolved_root = from_id
+    assert resolved_root is not None
+    return (ws or resolved_root), resolved_root
+
+
+def _emit_spec_error(error: SpecVaultError, as_json: bool) -> None:
+    if as_json:
+        click.echo(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
+        raise SystemExit(1)
+    raise click.ClickException(str(error)) from error
+
+
+@spec_group.command(name="adopt")
+@click.option("--workspace", "-w", default=None, type=CallerPath(file_okay=False), help="工作空间根目录")
+@click.option("--project-id", required=True, help="目标工程编号")
+@click.option("--candidate-dir", required=True, help="经过核验的候选规范包目录")
+@click.option("--expected-manifest-sha256", required=True, help="独立可信回执中的清单 SHA-256")
+@click.option("--approval-ref", required=True, help="显式人工审批/工单引用")
+@click.option("--actor", required=True, help="执行采用操作的主办身份")
+@click.option("--reason", default="explicit_candidate_adoption", show_default=True, help="采用原因说明")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 输出采用结果")
+@click.pass_context
+def cmd_adopt_spec(
+    ctx: click.Context,
+    workspace: str | None,
+    project_id: str,
+    candidate_dir: str,
+    expected_manifest_sha256: str,
+    approval_ref: str,
+    actor: str,
+    reason: str,
+    as_json: bool,
+) -> None:
+    """明确采用已校验的候选规范包并写入工程不可变快照与台账。"""
+    from auto_pm.application.core.spec_adoption_service import adopt_candidate
+
+    ws = _resolve_workspace(workspace, ctx)
+    try:
+        receipt = adopt_candidate(
+            ws,
+            project_id,
+            Path(anchor_to_caller(candidate_dir)),
+            expected_manifest_sha256,
+            approval_ref=approval_ref,
+            actor=actor,
+            reason=reason,
+        )
+    except SpecVaultError as exc:
+        _emit_spec_error(exc, as_json)
+        return
+    if as_json:
+        click.echo(json.dumps(receipt, ensure_ascii=False))
+    else:
+        click.echo(
+            f"已采用规范 {receipt['spec_id']}@{receipt['version']} "
+            f"（SHA-256: {receipt['document_sha256']}，审批: {receipt['approval_ref']}）"
+        )
+
+
+@spec_group.command(name="read-pinned")
+@click.option("--workspace", "-w", default=None, type=CallerPath(file_okay=False), help="工作空间根目录")
+@click.option("--project-id", default=None, help="目标工程编号")
+@click.option("--project-root", default=None, type=CallerPath(file_okay=False, path_type=Path), help="目标工程根目录")
+@click.option("--spec-id", required=True, help="规范编号")
+@click.option("--version", "expected_version", required=True, help="工单绑定的预期版本")
+@click.option("--expected-sha256", default=None, help="可选：工单绑定的预期原文 SHA-256")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 输出回读结果与全文")
+@click.pass_context
+def cmd_read_pinned_spec(
+    ctx: click.Context,
+    workspace: str | None,
+    project_id: str | None,
+    project_root: Path | None,
+    spec_id: str,
+    expected_version: str,
+    expected_sha256: str | None,
+    as_json: bool,
+) -> None:
+    """按工程固定快照或精确活体版本只读回读历史批准规范，禁止串读新版。"""
+    from auto_pm.application.core.spec_adoption_service import read_pinned_specification
+
+    try:
+        ws, root = _resolve_project_root_for_spec(ctx, workspace, project_id, project_root)
+        doc = read_pinned_specification(
+            root,
+            spec_id,
+            expected_version,
+            expected_sha256,
+            workspace=ws,
+        )
+    except SpecVaultError as exc:
+        _emit_spec_error(exc, as_json)
+        return
+    if as_json:
+        click.echo(json.dumps({"ok": True, **doc}, ensure_ascii=False))
+    else:
+        click.echo(f"{doc['spec_id']}@{doc['version']}  来源: {doc['source']}  SHA-256: {doc['document_sha256']}")
+        click.echo(doc["text"], nl=False)
+
+
+@spec_group.command(name="rollback")
+@click.option("--workspace", "-w", default=None, type=CallerPath(file_okay=False), help="工作空间根目录")
+@click.option("--project-id", default=None, help="目标工程编号")
+@click.option("--project-root", default=None, type=CallerPath(file_okay=False, path_type=Path), help="目标工程根目录")
+@click.option("--spec-id", required=True, help="规范编号")
+@click.option("--to-version", required=True, help="目标回退版本号")
+@click.option("--reason", required=True, help="回退原因")
+@click.option("--approval-ref", required=True, help="显式人工审批/工单引用")
+@click.option("--actor", required=True, help="执行回退操作的主办身份")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 输出回退结果")
+@click.pass_context
+def cmd_rollback_spec(
+    ctx: click.Context,
+    workspace: str | None,
+    project_id: str | None,
+    project_root: Path | None,
+    spec_id: str,
+    to_version: str,
+    reason: str,
+    approval_ref: str,
+    actor: str,
+    as_json: bool,
+) -> None:
+    """将工程激活规范受控回退至已固定的历史版本并追加审计留痕。"""
+    from auto_pm.application.core.spec_adoption_service import rollback_adoption
+
+    try:
+        _, root = _resolve_project_root_for_spec(ctx, workspace, project_id, project_root)
+        receipt = rollback_adoption(
+            root,
+            spec_id,
+            to_version,
+            reason=reason,
+            approval_ref=approval_ref,
+            actor=actor,
+        )
+    except SpecVaultError as exc:
+        _emit_spec_error(exc, as_json)
+        return
+    if as_json:
+        click.echo(json.dumps(receipt, ensure_ascii=False))
+    else:
+        click.echo(
+            f"已回退规范 {receipt['spec_id']}：{receipt['from_version']} -> {receipt['to_version']} "
+            f"（审批: {receipt['approval_ref']}）"
+        )
+
+
+@spec_group.command(name="adoption-status")
+@click.option("--workspace", "-w", default=None, type=CallerPath(file_okay=False), help="工作空间根目录")
+@click.option("--project-id", default=None, help="目标工程编号")
+@click.option("--project-root", default=None, type=CallerPath(file_okay=False, path_type=Path), help="目标工程根目录")
+@click.option("--json", "as_json", is_flag=True, help="以 JSON 输出工程采用台账与快照核验状态")
+@click.pass_context
+def cmd_adoption_status(
+    ctx: click.Context,
+    workspace: str | None,
+    project_id: str | None,
+    project_root: Path | None,
+    as_json: bool,
+) -> None:
+    """只读查看工程级规范采用台账与本地不可变快照完整性状态。"""
+    from auto_pm.application.core.spec_adoption_service import get_adoption_status
+
+    try:
+        _, root = _resolve_project_root_for_spec(ctx, workspace, project_id, project_root)
+        status = get_adoption_status(root)
+    except SpecVaultError as exc:
+        _emit_spec_error(exc, as_json)
+        return
+    if as_json:
+        click.echo(json.dumps({"ok": True, **status}, ensure_ascii=False))
+    else:
+        if not status["exists"]:
+            click.echo("工程尚未建立规范采用台账")
+            return
+        click.echo(
+            f"工程 {status['project_id']}（域 {status['declared_domain']}）"
+            f"：核验={'通过' if status['verified'] else '未通过'}，历史记录 {status['history_count']} 条"
+        )
+        for sid, info in status["active_bindings"].items():
+            click.echo(f"  - {sid}@{info['version']} [{info['snapshot_status']}]")

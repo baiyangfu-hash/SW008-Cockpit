@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import TypedDict
 
 from auto_pm.contracts.business_type import get_business_type
+from auto_pm.domain.spec.core.adoption_ledger import (
+    has_adoption_ledger,
+    load_adoption_ledger,
+    read_verified_snapshot,
+)
 from auto_pm.domain.spec.core.vault import (
     SpecDocumentError,
     SpecVault,
@@ -45,13 +50,85 @@ def scope_spec_domains(stack: str, *, business_type: str = "") -> frozenset[str]
     return frozenset({"python", "plc"})
 
 
+def _path_source_id(root: Path) -> str:
+    return hashlib.sha256(os.fsencode(os.path.normcase(str(root.absolute())))).hexdigest()[:16]
+
+
+def _inspect_adoption_ledger(
+    project_root: Path, domains: frozenset[str], *, required: bool
+) -> SpecificationReport:
+    source_id = _path_source_id(project_root)
+    try:
+        ledger = load_adoption_ledger(project_root)
+    except SpecVaultError:
+        return {
+            "source": "adoption_ledger",
+            "source_id": source_id,
+            "source_status": "unreadable",
+            "verification": "unverified",
+            "applicable": [],
+            "missing": sorted(domains) if required else [],
+        }
+    if ledger is None:
+        return {
+            "source": "adoption_ledger",
+            "source_id": source_id,
+            "source_status": "unbound",
+            "verification": "unverified" if required else "not_applicable",
+            "applicable": [],
+            "missing": sorted(domains) if required else [],
+        }
+    items: list[SpecificationItem] = []
+    covered: set[str] = set()
+    for spec_id, binding in sorted(ledger.active_bindings.items()):
+        if binding.domain not in domains:
+            continue
+        pinned = ledger.pinned_snapshots.get(f"{spec_id}@{binding.version}")
+        if pinned is None:
+            status = "missing_snapshot"
+        else:
+            try:
+                read_verified_snapshot(project_root, pinned)
+                status = "verified"
+            except SpecVaultError:
+                status = "unreadable_document"
+        items.append(
+            {
+                "spec_id": spec_id,
+                "domain": binding.domain,
+                "version": binding.version,
+                "status": status,
+            }
+        )
+        covered.add(binding.domain)
+    missing = sorted(domains - covered) if required else []
+    missing.extend(item["spec_id"] for item in items if item["status"] != "verified")
+    return {
+        "source": "adoption_ledger",
+        "source_id": source_id,
+        "source_status": "readable",
+        "verification": (
+            "unverified" if missing else ("verified" if items else "not_applicable")
+        ),
+        "applicable": items,
+        "missing": missing,
+    }
+
+
 def inspect_project_specifications(
-    workspace: Path, domains: frozenset[str], *, required: bool = True,
+    workspace: Path,
+    domains: frozenset[str],
+    *,
+    required: bool = True,
+    project_root: Path | None = None,
 ) -> SpecificationReport:
     items: list[SpecificationItem] = []
     if not domains:
         return {"source": "none", "source_id": "", "source_status": "unbound",
                 "verification": "not_applicable", "applicable": items, "missing": []}
+    effective_root = project_root if project_root is not None else workspace
+    if has_adoption_ledger(effective_root):
+        return _inspect_adoption_ledger(effective_root, domains, required=required)
     try:
         vault = resolve_spec_vault(workspace)
     except SpecVaultError:
@@ -106,10 +183,34 @@ def order_specification_status(
     workspace: Path,
     sources: tuple[tuple[str, str, str], ...],
     hashes: tuple[tuple[str, str], ...],
+    *,
+    project_root: Path | None = None,
 ) -> tuple[str, list[dict[str, str]]]:
     items = [{"spec_id": spec_id, "version": version} for spec_id, _, version in sources]
     if not items:
         return "unverified", items
+    effective_root = project_root if project_root is not None else workspace
+    if has_adoption_ledger(effective_root):
+        from auto_pm.application.core.spec_adoption_service import read_pinned_specification
+
+        hash_map = dict(hashes)
+        if hashes and len(hash_map) != len(hashes):
+            return "unverified", items
+        for spec_id, _, version in sources:
+            if hashes and spec_id not in hash_map:
+                return "unverified", items
+            expected_sha = hash_map.get(spec_id)
+            try:
+                read_pinned_specification(
+                    effective_root,
+                    spec_id,
+                    version,
+                    expected_sha,
+                    workspace=workspace,
+                )
+            except SpecVaultError:
+                return "unverified", items
+        return ("verified" if hashes else "version_verified"), items
     try:
         read_agent_spec_documents(workspace, sources, expected_sha256=hashes or None)
     except SpecVaultError:
@@ -123,7 +224,12 @@ def specification_summary(report: SpecificationReport) -> str:
         return "未绑定规范库 · 未核验"
     if report["source_status"] == "unreadable":
         return "规范库不可读 · 未核验"
-    source = "外部只读规范库" if report["source"] == "external" else "工作空间规范库"
+    if report["source"] == "adoption_ledger":
+        source = "工程采用台账"
+    elif report["source"] == "external":
+        source = "外部只读规范库"
+    else:
+        source = "工作空间规范库"
     verification = {"verified": "适用项已核验", "unverified": "有缺项 · 未核验",
                     "not_applicable": "不适用"}[report["verification"]]
     return f"{source} {report['source_id']} · {verification}"
