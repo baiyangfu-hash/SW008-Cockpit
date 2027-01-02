@@ -11,10 +11,21 @@ Rectangle {
     property string projectId: ""
     property var summary: null
     property var reportPayload: ({})
+    property bool stackConfirmBusy: false
+    property string stackConfirmFeedback: ""
+    property bool stackConfirmError: false
 
     readonly property bool hasProject: root.projectId !== ""
     readonly property bool hasSummary: root.summary !== null && root.summary !== undefined
     readonly property bool isVerified: hasSummary && root.summary.ok === true
+    readonly property bool canConfirmPersonalStack: (
+        hasSummary
+        && isVerified
+        && root.summary.source === "personal-workspace"
+        && root.summary.is_personal_root === true
+        && root.summary.stack === "unknown"
+        && !(root.summary.business_type)
+    )
     readonly property var blockedItems: hasSummary && root.summary.blocked_items ? root.summary.blocked_items : []
     readonly property var warningItems: hasSummary && root.summary.warning_items ? root.summary.warning_items : []
     readonly property string warningSummary: hasSummary && root.summary.warning_summary ? root.summary.warning_summary : ""
@@ -37,6 +48,26 @@ Rectangle {
         if (typeof pmCockpitBridge === "undefined")
             return
         pmCockpitBridge.requestOnboardingSummary(pid)
+    }
+
+    function confirmPersonalStack(stackName) {
+        if (!root.projectId || typeof pmCockpitBridge === "undefined" || root.stackConfirmBusy)
+            return
+        if (!root.canConfirmPersonalStack)
+            return
+        stackConfirmBusy = true
+        stackConfirmError = false
+        stackConfirmFeedback = ""
+        var outcome = pmCockpitBridge.confirmPersonalStack(root.projectId, stackName)
+        stackConfirmBusy = false
+        if (outcome && outcome.success) {
+            stackConfirmError = false
+            stackConfirmFeedback = outcome.message || ("已确认当前个人工程技术栈为 " + stackName)
+            root.reload(root.projectId)
+        } else {
+            stackConfirmError = true
+            stackConfirmFeedback = (outcome && outcome.message) ? outcome.message : "技术栈确认失败。"
+        }
     }
 
     function clearReport() {
@@ -69,6 +100,9 @@ Rectangle {
 
     onProjectIdChanged: {
         summary = null
+        stackConfirmBusy = false
+        stackConfirmFeedback = ""
+        stackConfirmError = false
         if (reportDialog.visible) {
             clearReport()
             reportDialog.close()
@@ -231,6 +265,13 @@ Rectangle {
             visible: root.hasSummary
 
             StatusChip {
+                objectName: "onboardingStackStatus"
+                labelText: "技术栈：" + (root.hasSummary ? (root.summary.stack || "unknown") : "")
+                tone: root.hasSummary
+                      ? ((root.summary.stack && root.summary.stack !== "unknown") || root.summary.business_type ? "pass" : "warn")
+                      : "unchecked"
+            }
+            StatusChip {
                 objectName: "onboardingGitStatus"
                 labelText: "Git：" + (root.hasSummary ? (root.summary.git_status || "未核验") : "")
                 tone: root.hasSummary ? (root.summary.git_tone || "unchecked") : "unchecked"
@@ -244,6 +285,69 @@ Rectangle {
                 objectName: "onboardingApprovalStatus"
                 labelText: "审批：" + (root.hasSummary ? (root.summary.approval_status || "未核验") : "")
                 tone: root.hasSummary ? (root.summary.approval_tone || "unchecked") : "unchecked"
+            }
+        }
+
+        Rectangle {
+            objectName: "personalStackConfirmBox"
+            Layout.fillWidth: true
+            visible: root.canConfirmPersonalStack || !!root.stackConfirmFeedback
+            color: root.stackConfirmError ? "#2c1518" : (root.canConfirmPersonalStack ? "#2b2822" : "#0f2922")
+            border.color: root.stackConfirmError ? Theme.error : (root.canConfirmPersonalStack ? "#514330" : Theme.success)
+            border.width: 1
+            radius: Theme.radiusSm
+            implicitHeight: visible ? stackConfirmBody.implicitHeight + 12 : 0
+
+            ColumnLayout {
+                id: stackConfirmBody
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.top: parent.top
+                anchors.leftMargin: 8
+                anchors.rightMargin: 8
+                anchors.topMargin: 6
+                spacing: 6
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spacingSm
+                    visible: root.canConfirmPersonalStack
+
+                    Text {
+                        objectName: "personalStackConfirmPrompt"
+                        Layout.fillWidth: true
+                        color: "#f5d499"
+                        font.pixelSize: Theme.fontSizeSm
+                        wrapMode: Text.WordWrap
+                        textFormat: Text.PlainText
+                        text: "尚未确认技术栈（当前为 unknown，暂不能领单）。请显式确认（仅写入个人工作区，不改原工程文件）："
+                    }
+                    WizardButton {
+                        objectName: "confirmPersonalStackPythonButton"
+                        text: "确认为 Python"
+                        Accessible.name: text
+                        enabled: root.canConfirmPersonalStack && !root.stackConfirmBusy
+                        onClicked: root.confirmPersonalStack("python")
+                    }
+                    WizardButton {
+                        objectName: "confirmPersonalStackPlcButton"
+                        text: "确认为 PLC"
+                        Accessible.name: text
+                        enabled: root.canConfirmPersonalStack && !root.stackConfirmBusy
+                        onClicked: root.confirmPersonalStack("plc")
+                    }
+                }
+
+                Text {
+                    objectName: "personalStackConfirmFeedback"
+                    Layout.fillWidth: true
+                    visible: !!root.stackConfirmFeedback
+                    color: root.stackConfirmError ? Theme.error : Theme.textPrimary
+                    font.pixelSize: Theme.fontSizeSm
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: root.stackConfirmFeedback
+                }
             }
         }
 
