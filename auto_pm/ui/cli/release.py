@@ -32,7 +32,7 @@ from auto_pm.application.core.update_check_service import (
 )
 from auto_pm.contracts.user_evidence import user_evidence_problem
 from auto_pm.ui.cli.approval_pin import refuse_agent_approval
-from auto_pm.ui.cli.caller_path import CallerPath
+from auto_pm.ui.cli.caller_path import CallerPath, check_workspace_selection
 from auto_pm.ui.cli.runtime_identity_guard import (
     require_runtime_identity_for_workspace,
     warn_runtime_identity,
@@ -47,6 +47,8 @@ def _root(ctx: click.Context) -> Path:
 def _read_only_root(ctx: click.Context) -> Path:
     root_ctx = ctx.find_root()
     app_ctx = root_ctx.obj if isinstance(root_ctx.obj, AppContext) else None
+    if app_ctx is not None and app_ctx.paths.stale_install_preference:
+        app_ctx = None  # Never promote implicit discovery to an explicit workspace/control root.
     workspace_arg = str(
         (app_ctx.workspace_root if app_ctx is not None else None)
         or root_ctx.params.get("workspace")
@@ -58,6 +60,7 @@ def _read_only_root(ctx: click.Context) -> Path:
         or ""
     )
     resolved = WorkspacePaths.resolve(workspace_arg, control_arg)
+    check_workspace_selection(ctx, resolved)
     return resolved.control_root
 
 

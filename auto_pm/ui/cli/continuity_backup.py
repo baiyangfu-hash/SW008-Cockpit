@@ -18,7 +18,7 @@ from auto_pm.infrastructure.continuity_backup import (
 )
 from auto_pm.infrastructure.continuity_store import ContinuityStoreError
 from auto_pm.infrastructure.isolated_backup import inspect_backup_copy
-from auto_pm.ui.cli.caller_path import CallerPath, anchor_to_caller
+from auto_pm.ui.cli.caller_path import CallerPath, anchor_to_caller, check_workspace_selection
 
 
 def _service(ctx: click.Context) -> ContinuityBackupService:
@@ -117,6 +117,7 @@ def inspect_copy_command(ctx: click.Context, backup_file: str, sha256: str, outp
     """在独立目录复制并核验指定的封存备份。"""
     root = ctx.find_root()
     paths = WorkspacePaths.resolve(root.params.get("workspace") or "", root.params.get("control_root") or "")
+    check_workspace_selection(ctx, paths)
     source = Path(anchor_to_caller(backup_file))
     target = Path(anchor_to_caller(output_dir))
     try:

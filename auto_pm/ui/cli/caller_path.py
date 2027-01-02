@@ -7,13 +7,33 @@ checks that it exists.  Without the variable (a direct ``python main.py`` run) n
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any
 
 import click
 
+from auto_pm.application.core.paths import WorkspacePaths
+
 CALLER_CWD_ENV = "AUTO_PM_CALLER_CWD"
+
+
+def check_workspace_selection(ctx: click.Context, paths: WorkspacePaths) -> None:
+    """Only an explicit read-only listing may use discovery after a stale install preference."""
+    if not paths.stale_install_preference:
+        return
+    problem = "旧安装记录的工作区不可用。"
+    remedy = "请用 auto-pm -w <实际工程目录> project list --json 核对工程。"
+    if ctx.meta.get("workspace_list_only"):
+        click.echo(f"警告：{problem}本次仅以只读方式列出从启动目录向上发现的工作区，未更改偏好。{remedy}", err=True)
+        return
+    message = f"{problem}未执行命令，避免误用启动目录所在的工作区。{remedy}"
+    click.echo(message, err=True)
+    if ctx.meta.get("workspace_json"):
+        error = {"ok": False, "code": "STALE_INSTALL_WORKSPACE", "message": message}
+        click.echo(json.dumps(error, ensure_ascii=False))
+    ctx.exit(1)
 
 
 def anchor_to_caller(value: str | os.PathLike[str]) -> str | os.PathLike[str]:

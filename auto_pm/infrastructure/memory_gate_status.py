@@ -20,6 +20,10 @@ HEARTBEAT_STALE_SECONDS = 30.0  # the same limit memory_gate.py status uses
 _PIN_RELATIVE = Path("scripts") / "memory_gate.pin.json"
 _PROJECT_RELATIVE = Path("01_Project自动化项目管理") / "Python自动化项目总库" / "02_在研项目" / "SW-2026-008_auto-pm_自动化项目管理工具"
 _MAX_BYTES = 64 * 1024
+GATE_REVIEW_HINT = (
+    "请暂停依赖总闸的任务，由维护者核对后再查 pm orient。"
+    "仅当旧环境随附同版维护工具时，才按原说明排查。"
+)
 
 
 @dataclass(frozen=True)
@@ -38,22 +42,25 @@ class GateStatus:
 
     def line(self) -> str:
         if self.state == "not_installed":
-            return "总闸: 未安装。想装请运行 setup_env.bat 的第 5 步（用户点一次 Windows 的“是”）；本命令只读，不会自动安装。"
+            return f"总闸: 未检测到安装，运行状态未核验。本命令只读。{GATE_REVIEW_HINT}"
         if self.state == "unreadable":
-            return f"总闸: 已安装，但状态读不出（{self.detail}）。排查: powershell -File scripts\\install_memory_gate.ps1 -Status；残留用 -Repair。"
+            return f"总闸: 状态未核验，未读到完整的安装或运行记录。{GATE_REVIEW_HINT}"
         if self.state == "stale":
-            age = "未知" if self.heartbeat_age is None else f"{self.heartbeat_age:.0f}"
-            return f"总闸: 已安装但看门狗没有心跳（{age} 秒前）。排查: powershell -File scripts\\install_memory_gate.ps1 -Status；残留用 -Repair。{self._version_note()}"
-        return f"总闸: 运行中。{self._version_note()}"
+            beat = "未读到有效心跳" if self.heartbeat_age is None else f"心跳超时（距上次 {self.heartbeat_age:.0f} 秒）"
+            return f"总闸: {beat}，运行状态未核验。{self._version_note()}{GATE_REVIEW_HINT}"
+        line = f"总闸: 运行中。{self._version_note()}"
+        if not self.pinned_bundle or not self.installed_bundle or self.update_available:
+            line += "如任务要求指定版本，请暂停该任务并联系维护者核对。"
+        return line
 
     def _version_note(self) -> str:
         if not self.pinned_bundle:
-            return "未能核对已装版本是否等于仓库钉住的版本（没找到 scripts/memory_gate.pin.json）。"
+            return "版本未核验，未读到版本基准。"
         if not self.installed_bundle:
-            return "已装版本记录读不出，无法核对。"
+            return "版本未核验，未读到已装版本记录。"
         if self.update_available:
-            return "已装版本不等于仓库钉住的版本: 有新版本，请重跑 setup_env.bat（用户点一次 UAC，不会自动更新）。"
-        return "已装版本与仓库钉住的一致。"
+            return "已装版本与指定版本不一致。"
+        return "已装版本与指定版本一致。"
 
 
 def default_install_dir() -> Path:
