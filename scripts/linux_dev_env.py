@@ -12,10 +12,12 @@ import argparse
 import importlib.util
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,7 @@ PROFILES = ("cli", "gui")
 LOCKFILE_BY_PROFILE: dict[str, str] = {
     "cli": "requirements/linux-py312-cli.txt",
     "gui": "requirements/linux-py312-gui.txt",
+    "source": "requirements/linux-py312-source.txt",
 }
 
 RUFF_BASELINE_TARGETS: tuple[str, ...] = (
@@ -249,13 +252,14 @@ def _list_changed_python(repo_root: Path, python_exe: Path, base_ref: str) -> li
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
 
-def _inspect_installed_packages(python_exe: Path, repo_root: Path) -> dict[str, str]:
+def _inspect_installed_packages(python_exe: Path, repo_root: Path, *, isolated: bool = False) -> dict[str, str]:
     probe = (
         "import importlib.metadata as md, json, sys; "
         "pkgs = {d.metadata['Name']: d.version for d in md.distributions() if d.metadata.get('Name')}; "
         "print(json.dumps({'python': sys.version.split()[0], 'packages': pkgs}))"
     )
-    proc = _run([str(python_exe), "-c", probe], cwd=repo_root, env=_sanitized_env(), capture=True)
+    flags = ["-I", "-B"] if isolated else []
+    proc = _run([str(python_exe), *flags, "-c", probe], cwd=repo_root, env=_sanitized_env(), capture=True)
     if proc.returncode != 0:
         raise DevEnvError(f"无法读取虚拟环境已安装包清单：{proc.stderr.strip()}")
     payload = json.loads(proc.stdout)
@@ -361,21 +365,14 @@ def setup_environment(
     return run_checks(repo_root, profile=profile, python_exe=py_exe, base_ref=base_ref)
 
 
-def run_checks(
-    repo_root: Path,
-    *,
-    profile: str,
-    python_exe: Path,
-    base_ref: str = "",
-) -> dict[str, Any]:
-    """Run read-only dependency, hygiene, headless Qt (gui), ruff, mypy, and fast unit checks."""
+def _checked_packages(repo_root: Path, python_exe: Path, profile: str) -> dict[str, str]:
     check_prerequisites(require_venv_module=False)
     if not python_exe.is_file():
         raise DevEnvError(f"指定的 Python 解释器不存在：{python_exe}。请先运行 `setup`。")
 
     lock_rel = LOCKFILE_BY_PROFILE[profile]
     expected_pins = parse_lockfile(repo_root / lock_rel)
-    installed = _inspect_installed_packages(python_exe, repo_root)
+    installed = _inspect_installed_packages(python_exe, repo_root, isolated=profile == "source")
 
     # 1. Verify exact lockfile versions (no drift).
     drift: list[str] = []
@@ -384,18 +381,39 @@ def run_checks(
         if actual_ver != expected_ver:
             drift.append(f"{pkg}: expected=={expected_ver}, installed={actual_ver or 'MISSING'}")
     if drift:
+        remedy = (
+            "请用 source --setup --venv <新目录> 重建独立环境。"
+            if profile == "source"
+            else f"请重新执行 `python3 scripts/linux_dev_env.py setup --profile {profile}`。"
+        )
         raise DevEnvError(
             f"已安装依赖与锁清单 {lock_rel} 不一致：\n  "
             + "\n  ".join(drift)
-            + f"\n补救：请重新执行 `python3 scripts/linux_dev_env.py setup --profile {profile}`。"
+            + f"\n补救：{remedy}"
         )
 
     # 2. Verify pip check consistency.
-    pip_check = _run([str(python_exe), "-m", "pip", "check"], cwd=repo_root, env=_sanitized_env(), capture=True)
+    flags = ["-I", "-B"] if profile == "source" else []
+    pip_check = _run([str(python_exe), *flags, "-m", "pip", "check"], cwd=repo_root, env=_sanitized_env(), capture=True)
     combined_pip_out = (pip_check.stdout + "\n" + pip_check.stderr).strip()
     broken = evaluate_pip_check_output(combined_pip_out, profile=profile)
     if broken:
         raise DevEnvError("依赖一致性检查（pip check）失败：\n  " + "\n  ".join(broken))
+    if profile == "source" and pip_check.returncode:
+        raise DevEnvError(f"pip check 退出码 {pip_check.returncode}")
+    return installed
+
+
+def run_checks(
+    repo_root: Path,
+    *,
+    profile: str,
+    python_exe: Path,
+    base_ref: str = "",
+) -> dict[str, Any]:
+    """Run read-only dependency, hygiene, headless Qt (gui), ruff, mypy, and fast unit checks."""
+    installed = _checked_packages(repo_root, python_exe, profile)
+    lock_rel = LOCKFILE_BY_PROFILE[profile]
 
     commit = _git_head(repo_root)
     py_ver_proc = _run([str(python_exe), "-c", "import sys; print(sys.version.split()[0])"], cwd=repo_root, capture=True)
@@ -489,6 +507,84 @@ def run_checks(
     return summary
 
 
+def check_source(repo_root: Path, venv_dir: Path, *, setup: bool) -> dict[str, Any]:
+    """Start the actual source QML window in a disposable workspace, independently of CI."""
+    if platform.system() != "Linux" or sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 12):
+        raise DevEnvError("源码短检需要 Linux CPython 3.12，请用 python3.12 运行。")
+    check_prerequisites(require_venv_module=False)
+    commit = _git_head(repo_root)
+    if commit == "unknown":
+        raise DevEnvError("无法确认源码提交，请在 Git 检出中运行。")
+    if setup and not os.path.lexists(venv_dir):
+        setup_environment(repo_root, profile="source", venv_dir=venv_dir, skip_check=True)
+    python_exe = venv_python_path(venv_dir)
+    if not (venv_dir / "pyvenv.cfg").is_file() or not python_exe.is_file() or not os.access(python_exe, os.X_OK):
+        raise DevEnvError("独立虚拟环境不存在或不完整，请用 source --setup --venv <新目录> 创建。")
+    installed = _checked_packages(repo_root, python_exe, "source")
+    # -I outside the source tree ensures an unrelated installed wheel cannot stand in for this checkout.
+    probe = """
+import json, sys, tomllib
+from importlib.metadata import version
+from pathlib import Path
+root = Path(sys.argv[1])
+if sys.prefix == sys.base_prefix or sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython":
+    sys.exit("请选择 CPython 3.12 独立虚拟环境。")
+cfg = (Path(sys.prefix) / 'pyvenv.cfg').read_text().lower().replace(' ', '')
+if 'include-system-site-packages=false' not in cfg.splitlines():
+    sys.exit("请使用不继承系统包的独立虚拟环境。")
+import auto_pm
+if Path(auto_pm.__file__).resolve() != root / "auto_pm" / "__init__.py":
+    sys.exit("当前虚拟环境未指向此源码检出，请用新目录执行 source --setup。")
+product = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+if not (auto_pm.__version__ == version("auto-pm") == product):
+    sys.exit("源码与安装版本不同，请重建独立环境。")
+from PySide6 import __version__ as pyside
+from PySide6.QtCore import QTimer, qVersion
+from PySide6.QtGui import QGuiApplication
+from PySide6.QtQuick import QQuickWindow
+from auto_pm.ui.boss_qml_window import run_boss_cockpit
+app = QGuiApplication([])
+seen = []
+def inspect_window():
+    seen.extend(w.title() for w in app.topLevelWindows() if isinstance(w, QQuickWindow) and w.isVisible())
+    app.quit()
+QTimer.singleShot(250, inspect_window)
+work = Path.cwd() / "empty"
+work.mkdir()
+rc = run_boss_cockpit(str(work), debug=True, control_root=str(work))
+if rc or seen != ["我的驾驶舱"] or app.platformName() != "offscreen" or QQuickWindow.sceneGraphBackend() != "software":
+    sys.exit(f"驾驶舱源码离屏启动或关闭失败，退出码 {rc}，可见窗口 {seen}")
+print(json.dumps(dict(python=sys.version.split()[0], product=product, pyside6=pyside, qt=qVersion(),
+                      platform=app.platformName(), backend=QQuickWindow.sceneGraphBackend(), window=seen[0])))
+"""
+    with tempfile.TemporaryDirectory(prefix="sw008-source-") as tmp:
+        env = {
+            "PATH": os.environ.get("PATH", os.defpath), "HOME": tmp, "TMPDIR": tmp,
+            "XDG_RUNTIME_DIR": tmp, "LANG": "C.UTF-8",
+            "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software",
+        }
+        try:
+            proc = subprocess.run(
+                [str(python_exe), "-I", "-B", "-c", probe, str(repo_root)],
+                cwd=tmp, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise DevEnvError("源码离屏启动或关闭超过 30 秒，请检查 Qt 环境。") from exc
+    if proc.returncode or not proc.stdout.strip():
+        raise DevEnvError(f"源码短检失败，请检查当前检出、Qt 共享库及插件。\n{proc.stderr.strip()}")
+    try:
+        info = json.loads(proc.stdout.strip().splitlines()[-1])
+    except ValueError as exc:
+        raise DevEnvError("离屏窗口未返回可识别的启动结果。") from exc
+    if info["pyside6"] != installed["pyside6"] or info["qt"] != installed["pyside6"]:
+        raise DevEnvError("Qt 实际加载版本与 PySide6 锁定版本不同。")
+    lockfile = LOCKFILE_BY_PROFILE["source"]
+    return {
+        "ok": True, "commit": commit, "profile": "source", "lockfile": lockfile,
+        "pins": len(parse_lockfile(repo_root / lockfile)), **info,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
@@ -518,10 +614,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_check.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     p_check.add_argument("--json", dest="as_json", action="store_true", help="输出 JSON 摘要")
 
+    p_source = sub.add_parser("source", help="核对锁定环境并离屏启动本检出的驾驶舱，独立于完整 check")
+    p_source.add_argument("--setup", action="store_true", help="仅在目录不存在时建环境，已有目录只检查")
+    p_source.add_argument("--venv", type=Path, default=Path(".venv"))
+    p_source.set_defaults(root=Path(__file__).resolve().parents[1], as_json=True)
+
     args = parser.parse_args(list(argv) if argv is not None else None)
     repo_root = args.root.resolve()
     try:
-        if args.command == "setup":
+        if args.command == "source":
+            result = check_source(repo_root, repo_root / args.venv, setup=args.setup)
+        elif args.command == "setup":
             venv_dir = args.venv if args.venv.is_absolute() else (repo_root / args.venv)
             result = setup_environment(
                 repo_root,
