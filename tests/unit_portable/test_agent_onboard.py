@@ -4100,6 +4100,7 @@ def _check_onboard_domain(
         **source, "verification": "unverified" if offline or missing else "verified",
         "applicable": [] if offline else items,
         "missing": [domain] if offline else ([missing] if missing else []),
+        "baseline": {"status": "not_recorded", "source": "none", "items": []},
     }
     assert data["handoff_specifications"] == {
         **source, "verification": "unverified" if offline else "not_applicable",
